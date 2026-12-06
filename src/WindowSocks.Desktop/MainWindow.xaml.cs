@@ -20,13 +20,13 @@ public partial class MainWindow : Window
 {
     private async void InspectFirewallClick(object sender,RoutedEventArgs e)
     {
-        try {var state=await backend.InspectSandboxFirewall();MessageBox.Show(this,$"持久封鎖：{state.Blocks} 條\n動態放行：{state.Permits} 條\n{state.Detail}","xa sk5 防火牆封鎖");}
+        try {var state=await backend.InspectSandboxFirewall();MessageBox.Show(this,$"沙盒防直連封鎖規則：{state.Blocks} 條\n目前放行（服務正常時）：{state.Permits} 條\n{state.Detail}","沙盒連網封鎖");}
         catch(Exception ex){StatusText.Text=ex.Message;}
     }
     private async void ClearFirewallClick(object sender,RoutedEventArgs e)
     {
-        if(MessageBox.Show(this,"僅在停止並移除所有沙盒後清除本產品的持久封鎖。清除後原副本可直接連線。是否繼續？","清除 xa sk5 防火牆封鎖",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
-        try {await backend.ClearSandboxFirewall();StatusText.Text="已清除 xa sk5 防火牆封鎖。";}catch(Exception ex){StatusText.Text=ex.Message;}
+        if(MessageBox.Show(this,"只在停止並移除所有沙盒、或準備降版到舊版前使用（解除安裝會自動清除）。清除後沙盒副本可不經代理直接連網。是否繼續？","清除沙盒連網封鎖",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+        try {await backend.ClearSandboxFirewall();StatusText.Text="已清除沙盒連網封鎖。";}catch(Exception ex){StatusText.Text=ex.Message;}
     }
     private readonly Backend backend;
     private readonly IDesktopStartupController startup;
@@ -77,17 +77,17 @@ public partial class MainWindow : Window
         this.confirmBulkAction = confirmBulkAction ?? ((message, title) => MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
         this.startup = startup ?? new PreviewStartupController();
         this.serviceSession = serviceSession ?? (integrateShell ? new DesktopProxySession(backend) : new PreviewProxySession());
-        InitializeComponent(); LdPath.Text = backend.ConsolePath; ProductVersionText.Text = AboutVersionText.Text = AppReleasePackage.CurrentVersion + " · 預覽版";
+        InitializeComponent(); InitializeExperience(); LdPath.Text = backend.ConsolePath; ProductVersionText.Text = AboutVersionText.Text = AppReleasePackage.CurrentVersion + " · 預覽版";
         RenderStartup();
         Activated += async (_, _) => { if (this.integrateShell && !taskbarRequesting) await RefreshTaskbar(); };
         trayIcon = LoadTrayIcon();
         tray = new() { Icon = trayIcon, Visible = integrateShell, Text = "xa sk5" };
         var menu = new System.Windows.Forms.ContextMenuStrip();
-        menu.Items.Add("開啟 xa sk5", null, (_, _) => Dispatcher.Invoke(Restore));
-        menu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(RequestExit));
+        BuildTrayMenu(menu);
         tray.ContextMenuStrip = menu; tray.DoubleClick += (_, _) => Dispatcher.Invoke(Restore);
         Loaded += async (_, _) => {
             if (closingService || quitting) return;
+            if (preferencesLoaded && preferences.LastPage is > 0 and <= 3) SelectWorkspace(preferences.LastPage);
             if (this.integrateShell) try { DesktopTaskbar.RegisterExit(DesktopExecutable); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException) { ShellHint.Text = "工作列選單未完成，仍可從右下角圖示選擇退出。"; }
             await Run("正在啟動代理元件並讀取節點…", async () => {
@@ -119,7 +119,7 @@ public partial class MainWindow : Window
             else if (WindowState != WindowState.Minimized) lastBackgroundHint = DateTimeOffset.MinValue;
         };
     }
-    private void Restore() { Show(); WindowState = WindowState.Normal; Activate(); }
+    private void Restore() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
     private void RenderStartup()
     {
         if (startupChanging) return;
@@ -184,7 +184,9 @@ public partial class MainWindow : Window
         if (quitting) { CleanupExit(); return; }
         e.Cancel = true;
         if (closingService) return;
-        if (WindowState != WindowState.Minimized) WindowState = WindowState.Minimized;
+        SavePlacement();
+        if (preferences.CloseToTray && integrateShell) HideToTray();
+        else if (WindowState != WindowState.Minimized) WindowState = WindowState.Minimized;
         else ShowBackgroundHint();
     }
     private void ShowBackgroundHint()
@@ -201,6 +203,7 @@ public partial class MainWindow : Window
     public void RequestExit()
     {
         if (quitting || closingService) return;
+        SavePlacement();
         Restore();
         closingService = true; IsEnabled = false; timer.Stop(); durationTimer.Stop(); backend.StopProbes();
         startupRequest.Cancel();
@@ -240,8 +243,9 @@ public partial class MainWindow : Window
     private void CleanupExit()
     {
         if (exitCleaned) return; exitCleaned = true;
+        SavePlacement(); searchTimer.Stop();
         timer.Stop(); durationTimer.Stop(); probeSchedule.Stop(); lifetime.Cancel(); startupRequest.Dispose(); backend.StopProbes();
-        tray.Visible = false; tray.Dispose(); trayIcon.Dispose();
+        tray.Visible = false; tray.Dispose(); DisposeTrayStatusIcons(); trayIcon.Dispose();
     }
     private static System.Drawing.Icon LoadTrayIcon()
     {
@@ -259,7 +263,7 @@ public partial class MainWindow : Window
         }
         busy = true; if (message.Length > 0) StatusText.Text = message;
         try { await action(); if (message.Length > 0 && !closingService && !quitting) StatusText.Text = "完成 · " + DateTime.Now.ToString("HH:mm:ss") + (probeSchedule.ActiveCount == 0 ? "" : $" · 實際 IP 自動檢測中（{probeSchedule.ActiveCount} 條並行）"); }
-        catch (Exception ex) { if (!closingService && !quitting) StatusText.Text = ex.Message; if (showError && !closingService && !quitting) MessageBox.Show(this, ex.Message, "xa sk5", MessageBoxButton.OK, MessageBoxImage.Information); }
+        catch (Exception ex) { if (!closingService && !quitting) StatusText.Text = ex.Message; if (showError && !closingService && !quitting) MessageBox.Show(this, ex.Message, "xa sk5", MessageBoxButton.OK, MessageBoxImage.Warning); }
         finally { busy = false; }
     }
     private async Task Refresh(bool discover, bool skipDiscovery = false)
@@ -322,29 +326,26 @@ public partial class MainWindow : Window
     {
         if (snapshot is null) return;
         var selectedRules = RuleGrid.SelectedItems.Cast<ProxyRuleItem>().Select(r => r.Key).ToHashSet();
-        RuleGrid.ItemsSource = ProxyRules.List(snapshot);
-        foreach (var row in RuleGrid.Items.Cast<ProxyRuleItem>()) if (selectedRules.Contains(row.Key)) RuleGrid.SelectedItems.Add(row);
+        SyncRows(ruleItems, ProxyRules.List(snapshot).ToArray(), r => r.Key, r => r.ToString());
+        foreach (var row in ruleItems.ToArray()) if (selectedRules.Contains(row.Key) && !RuleGrid.SelectedItems.Contains(row)) RuleGrid.SelectedItems.Add(row);
         RenderStartup();
-        var selectedProxy = ProxyGrid.SelectedItems.Cast<ProxyRow>().Select(x => x.Profile.Id).ToHashSet();
         windowRows = BuildWindowRows(snapshot);
         RenderWindowList();
-        var query = ProxySearch.Text.Trim();
-        var rows = snapshot.Proxies.Select(p => new ProxyRow(p, snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id), snapshot.Bindings.Count(b => b.ProxyId == p.Id) + windowRows.Count(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id), string.Join("、", snapshot.Bindings.Where(b => b.ProxyId == p.Id).Select(b => b.Name).Concat(windowRows.Where(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id).Select(r => r.Name))), probeSchedule.IsActive(p.Id), probeSchedule.IsQueued(p.Id))).ToArray();
-        ProxyGrid.ItemsSource = rows.Where(r => query.Length == 0 || new[] { r.Name, r.EntryIp, r.Profile.Username, r.Probe?.TcpExit, r.Probe?.UdpExit }.Any(value => value?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).ToArray();
-        foreach (ProxyRow row in ProxyGrid.Items) if (selectedProxy.Contains(row.Profile.Id)) ProxyGrid.SelectedItems.Add(row);
-        UpdateProxyDetails();
+        RenderProxyList();
         ProxyCount.Text = snapshot.Proxies.Length.ToString();
         ReadyCount.Text = snapshot.Probes.Count(p => p.Ready && !ProbeTiming.IsStale(p.At, DateTimeOffset.UtcNow) && snapshot.Proxies.Any(profile => profile.Id == p.ProxyId)).ToString();
         ReadyCount.ToolTip = "最近 30 分鐘內 TCP 與 UDP 皆實測通過的節點數。";
         ModeText.Text = !backend.Online ? "離線模式" : "服務已連線";
-        ModeBadge.ToolTip = !backend.Online ? "可匯入與檢測節點；安裝背景服務後才能代理窗口。" : snapshot.Diagnostics.EngineRunning ? "代理規則已啟用，實際出口請從目標程式內確認。" : snapshot.Diagnostics.Detail;
+        ModeBadge.ToolTip = !backend.Online ? (lastConnectedSnapshot?.SandboxInstances.Length > 0 ? "背景服務未連線：沙盒遊戲副本目前無法連網（防直連保護）。請到「設定」啟動背景服務。" : "可匯入與檢測節點；安裝背景服務後才能代理窗口。") : snapshot.Diagnostics.EngineRunning ? "代理規則已啟用，實際出口請從目標程式內確認。" : snapshot.Diagnostics.Detail;
         ModeIndicator.Fill = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(!backend.Online ? "#D89A38" : snapshot.Diagnostics.EngineRunning ? "#218552" : "#3563E9"));
         ServiceValue.Text = backend.Online ? "已連線" : "未連線";
         CoreValue.Text = snapshot.Diagnostics.CorePresent ? "已就緒" : "未安裝";
         DriverValue.Text = snapshot.Diagnostics.DriverPresent ? "檔案就緒" : "未安裝";
         DiagnosticsText.Text = $"背景服務：{(backend.Online ? "已連線" : "未連線")}\n原生核心：{(snapshot.Diagnostics.CorePresent ? "已就緒" : "缺少檔案")}\nWinDivert：{(snapshot.Diagnostics.DriverPresent ? "檔案存在，載入結果以核心狀態為準" : "缺少官方驅動檔案")}\n{snapshot.Diagnostics.Detail}\n\nWindows x64／IPv4 TCP、UDP：雷電 NAT、一般程序與子程序、全局代理。\n不同遊戲及模擬器仍需逐一驗收。核心及驅動崩潰時不保證零直連。";
-        Logs.Text = string.Join(Environment.NewLine, snapshot.Diagnostics.Logs);
-        NetworkEvents.Text = snapshot.FlowEvents.Length == 0 ? "尚無連線事件。需要 0.1.7 以上背景服務；啟動遊戲後自動收集。" : string.Join(Environment.NewLine, snapshot.FlowEvents.TakeLast(40).Select(e => e.Label));
+        SetLogText(Logs, string.Join(Environment.NewLine, snapshot.Diagnostics.Logs));
+        SetLogText(NetworkEvents, snapshot.FlowEvents.Length == 0 ? "尚無連線事件。啟動遊戲或代理中的程式後會自動收集。" : string.Join(Environment.NewLine, snapshot.FlowEvents.TakeLast(40).Select(e => e.Label)));
+        BatchSandboxButton.Content = SandboxBatchLabel;
+        if (MuMuPath.Text != backend.MuMuConsolePath) MuMuPath.Text = backend.MuMuConsolePath;
         AutoStatus.Text = snapshot.AutoProxy.Enabled ? "自動代理已開啟" : "手動模式";
         AutoStatus.ToolTip = snapshot.AutoProxyStatus;
         RenderGlobalProxy();
@@ -352,11 +353,6 @@ public partial class MainWindow : Window
         StopProbe.Visibility = probeSchedule.Paused ? Visibility.Collapsed : Visibility.Visible;
         ResumeProbe.Visibility = probeSchedule.Paused ? Visibility.Visible : Visibility.Collapsed;
         RenderWorkspaceCounters();
-        ProxyEmpty.Visibility = ProxyGrid.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        ProxyEmptyTitle.Text = query.Length > 0 ? "找不到符合的節點" : "匯入你的第一個節點";
-        ProxyEmptyHint.Text = query.Length > 0 ? "試試其他 IP、帳號或名稱。" : "貼上代理資料，實際 IP 會自動檢測。";
-        ProxyListSummary.Text = query.Length > 0 ? $"{ProxyGrid.Items.Count} / {rows.Length} 個節點" : $"{rows.Length} 個節點";
-        if (ProxyGrid.SelectedItems.Count > 0) ProxyListSummary.Text += $" · 已選 {ProxyGrid.SelectedItems.Count}";
         ManualProbe.IsEnabled = snapshot.Proxies.Length > 0;
         RenderBulkActions();
         MainRefresh.ToolTip = Pages.SelectedIndex == 2 ? "立即檢測並更新節點" : "重新整理";
@@ -372,18 +368,34 @@ public partial class MainWindow : Window
             }
         }
         ProbeStateText.ToolTip = backend.Online && !snapshot.SupportsLowFrequencyProbes
-            ? "清單成功後每 30 分鐘複測、失敗後 5 分鐘重試。目前舊版背景服務仍有較頻繁的健康檢查，更新至 0.1.12 後會同步降低頻率。"
+            ? "清單成功後每 30 分鐘複測、失敗後 5 分鐘重試。目前的背景服務版本較舊，健康檢查較頻繁；" + UiText.ServiceUpdateRequired("降低檢測頻率")
             : "開啟與匯入時檢測一次；成功後 30 分鐘複測，失敗後 5 分鐘重試。需要最新結果可按「立即檢測」。";
+    }
+    private void RenderProxyList()
+    {
+        if (snapshot is null) return;
+        var selectedProxy = ProxyGrid.SelectedItems.Cast<ProxyRow>().Select(x => x.Profile.Id).ToHashSet();
+        var query = ProxySearch.Text.Trim();
+        var rows = snapshot.Proxies.Select(p => new ProxyRow(p, snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id), snapshot.Bindings.Count(b => b.ProxyId == p.Id) + windowRows.Count(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id), string.Join("、", snapshot.Bindings.Where(b => b.ProxyId == p.Id).Select(b => b.Name).Concat(windowRows.Where(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id).Select(r => r.Name))), probeSchedule.IsActive(p.Id), probeSchedule.IsQueued(p.Id)) { StaleAtBuild = snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id) is { } built && ProbeTiming.IsStale(built.At, DateTimeOffset.UtcNow) }).ToArray();
+        var visible = rows.Where(r => query.Length == 0 || new[] { r.Name, r.EntryIp, r.Profile.Username, r.Probe?.TcpExit, r.Probe?.UdpExit }.Any(value => value?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).ToArray();
+        SyncProxyRows(visible);
+        foreach (ProxyRow row in proxyItems) if (selectedProxy.Contains(row.Profile.Id) && !ProxyGrid.SelectedItems.Contains(row)) ProxyGrid.SelectedItems.Add(row);
+        UpdateProxyDetails();
+        ProxyEmpty.Visibility = ProxyGrid.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ProxyEmptyTitle.Text = query.Length > 0 ? "找不到符合的節點" : "匯入你的第一個節點";
+        ProxyEmptyHint.Text = query.Length > 0 ? "試試其他 IP、帳號或名稱。" : "貼上代理資料，實際 IP 會自動檢測。";
+        ProxyListSummary.Text = query.Length > 0 ? $"{ProxyGrid.Items.Count} / {rows.Length} 個節點" : $"{rows.Length} 個節點";
+        if (ProxyGrid.SelectedItems.Count > 0) ProxyListSummary.Text += $" · 已選 {ProxyGrid.SelectedItems.Count}";
     }
     private void RenderBulkActions()
     {
         if (snapshot is null) return;
         bool supported = backend.Online && snapshot.SupportsBulkActions;
         ClearAllProxyIps.IsEnabled = !bulkActionPending && snapshot.Proxies.Length > 0 && (!backend.Online || supported);
-        ClearAllProxyIps.ToolTip = backend.Online && !supported ? "請先套用 0.1.22 以上背景服務。" : "清除全部節點，不受搜尋或選取影響。使用中的節點會阻止整批清除。";
+        ClearAllProxyIps.ToolTip = backend.Online && !supported ? UiText.ServiceUpdateRequired("刪除全部節點") : "刪除全部節點，不受搜尋或選取影響。有節點正在使用時會整批取消。";
         CloseAllProxyProcesses.IsEnabled = !bulkActionPending && supported &&
             (snapshot.Bindings.Any(b => b.Processes.Length > 0 || b.Descendants.Length > 0) || snapshot.Vmware?.Machines.Any(m => m.Process.HasValue && m.ProxyId != Guid.Empty && !m.UseLocalNetwork) == true);
-        CloseAllProxyProcesses.ToolTip = !supported ? "請先連線並套用 0.1.22 以上背景服務。" : "結束所有個別綁定的程式及子程序；全局代理與僅使用全局代理的其他程式不受影響。";
+        CloseAllProxyProcesses.ToolTip = !supported ? UiText.ServiceUpdateRequired("關閉所有代理進程") : "結束所有個別綁定的程式及子程序；全局代理與僅使用全局代理的其他程式不受影響。";
     }
     private async void ClearAllProxyIpsClick(object sender, RoutedEventArgs e)
     {
@@ -394,13 +406,13 @@ public partial class MainWindow : Window
                 await Refresh(false, skipDiscovery: true);
                 int count = snapshot?.Proxies.Length ?? 0;
                 if (count == 0) return;
-                if (!confirmBulkAction($"清除全部 {count} 個 IP 節點？此操作包含目前搜尋未顯示及未選取的節點。\n\n使用中的節點會阻止整批清除，請先解除相關綁定或分配；不會關閉程式或自動停用全局代理。", "清除所有 IP")) return;
-                StatusText.Text = "正在清除所有 IP…";
+                if (!confirmBulkAction($"刪除全部 {count} 個節點？包含目前搜尋未顯示及未選取的節點，刪除後無法復原。\n\n有節點正分配給窗口或全局代理時會整批取消，請先解除分配；不會關閉程式或自動停用全局代理。", "刪除全部節點")) return;
+                StatusText.Text = "正在刪除全部節點…";
                 try {
                     var result = await backend.ClearProxyPool();
                     foreach (Guid id in result.RemovedIds) probeSchedule.Invalidate(id);
                     await Refresh(false, skipDiscovery: true);
-                    StatusText.Text = $"已清除全部 {result.RemovedIds.Length} 個 IP 節點。";
+                    StatusText.Text = $"已刪除全部 {result.RemovedIds.Length} 個節點。";
                 } catch { await Refresh(false, skipDiscovery: true); throw; }
             });
         } finally { bulkActionPending = false; RenderBulkActions(); }
@@ -454,8 +466,8 @@ public partial class MainWindow : Window
         TargetEmptyTitle.Text = WindowFilter.SelectedIndex == 0 ? "目前沒有執行中的窗口" : "尚無管理中的窗口";
         TargetEmptyHint.Text = snapshot.GlobalProxy.Enabled ? "全局模式會依上方狀態處理其餘程式流量。" : "已儲存設定可在「規則管理」查看；切換「全部窗口」可看未啟動項目。";
         Title = state.ShowBanner ? "xa sk5 · " + state.Title : "xa sk5";
-        tray.Text = "xa sk5 · " + state.Title;
         UpdateSummaryCards();
+        ObserveProblems(state);
     }
     private void RenderExpiryNotices()
     {
@@ -467,7 +479,7 @@ public partial class MainWindow : Window
         notifiedExpirations.IntersectWith(notices.Select(n => (n.Id, n.Date, n.Stage)));
         var fresh = notices.Where(n => notifiedExpirations.Add((n.Id, n.Date, n.Stage))).ToArray();
         if (fresh.Length == 0) return;
-        const string title = "xa sk5 線路到期提醒";
+        const string title = "xa sk5 節點到期提醒";
         string text = ProxyExpiryNotice.Summary(fresh);
         if (backgroundNotification is not null) backgroundNotification(title, text, 8000);
         else if (integrateShell) tray.ShowBalloonTip(8000, title, text, System.Windows.Forms.ToolTipIcon.Warning);
@@ -477,7 +489,9 @@ public partial class MainWindow : Window
     private void UpdateSummaryCards()
     {
         if (SummaryCards is null || Pages is null || GlobalBanner is null) return;
-        SummaryCards.Visibility = Pages.SelectedIndex == 3 || GlobalBanner.Visibility == Visibility.Visible && Workspace.ActualHeight is > 0 and < 650 ? Visibility.Collapsed : Visibility.Visible;
+        // Small screens: give the table the room instead of the subtitle and summary cards.
+        PageSubtitle.Visibility = Workspace.ActualHeight is > 0 and < 600 ? Visibility.Collapsed : Visibility.Visible;
+        SummaryCards.Visibility = Pages.SelectedIndex == 3 || Workspace.ActualHeight is > 0 and < 560 || GlobalBanner.Visibility == Visibility.Visible && Workspace.ActualHeight is > 0 and < 650 ? Visibility.Collapsed : Visibility.Visible;
     }
     private static string Size(long n) => n >= 1048576 ? $"{n / 1048576d:F1} MB" : $"{n / 1024d:F1} KB";
     private void WindowFilterChanged(object sender, SelectionChangedEventArgs e)
@@ -488,8 +502,8 @@ public partial class MainWindow : Window
     private void RenderWindowList()
     {
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().Select(r => r.Target.Key).ToHashSet();
-        TargetGrid.ItemsSource = windowRows.Where(r => WindowFilter.SelectedIndex == 1 || r.Target.Running).ToArray();
-        foreach (TargetRow row in TargetGrid.Items) if (selected.Contains(row.Target.Key)) TargetGrid.SelectedItems.Add(row);
+        SyncRows(targetItems, windowRows.Where(r => WindowFilter.SelectedIndex == 1 || r.Target.Running).ToArray(), r => r.Target.Key, TargetSignature);
+        foreach (TargetRow row in targetItems) if (selected.Contains(row.Target.Key) && !TargetGrid.SelectedItems.Contains(row)) TargetGrid.SelectedItems.Add(row);
         TargetEmpty.Visibility = TargetGrid.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         TargetSelectionChanged(this, null!);
     }
@@ -500,7 +514,7 @@ public partial class MainWindow : Window
         TargetCountLabel.Text = rules ? "已儲存規則" : WindowFilter.SelectedIndex == 0 ? "執行中窗口" : "全部窗口";
         TargetCount.Text = (rules ? RuleGrid.Items.Count : TargetGrid.Items.Count).ToString();
         RuleListSummary.Text = $"共 {RuleGrid.Items.Count} 條規則 · 右鍵可啟動沙盒、編輯或刪除規則";
-        AutoStatus.Text = $"{TargetGrid.Items.Count} 個窗口 · 每 5 秒更新 · VM 顯示目前分配的線路，客體實際出口仍需核對";
+        AutoStatus.Text = $"{TargetGrid.Items.Count} 個窗口 · 每 5 秒更新 · 虛擬機顯示目前分配的節點，客體內實際 IP 仍需核對 · 右鍵或按兩下可分配節點";
     }
     private void TargetSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -508,7 +522,7 @@ public partial class MainWindow : Window
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().ToArray();
         EnableTargetAction.IsEnabled = PauseTargetAction.IsEnabled = UnbindTargetAction.IsEnabled = selected.Length > 0 && selected.All(r => r.Target.Kind is not ("VMware" or "Sandbox"));
         RuntimeBind.IsEnabled = selected.Length > 0 && (selected.All(r => r.Target.Kind == "VMware") || selected.All(r => r.Target.Kind != "VMware"));
-        RuntimeBind.Content = selected.Length > 0 && selected.All(r => r.Target.Kind == "VMware") ? "調整 VM 線路" : "分配節點";
+        RuntimeBind.Content = selected.Length > 0 && selected.All(r => r.Target.Kind == "VMware") ? "調整 VM 節點" : "分配節點";
     }
     private TargetRow[] BuildWindowRows(Snapshot state) => WindowInventory.List(state, vmwareDiscovered).Select(item => {
         var target = item.Target; var binding = state.Bindings.FirstOrDefault(b => b.TargetKey == target.Key);
@@ -552,6 +566,8 @@ public partial class MainWindow : Window
     private void RuleGridKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Apps || e.Key == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift) ruleContextFromPointer = false;
+        if (e.Key == Key.Delete && !busy && RuleGrid.SelectedItem is ProxyRuleItem item) { contextRuleKey = item.Key; DeleteRuleClick(sender, e); e.Handled = true; }
+        if (e.Key == Key.Enter && RuleGrid.SelectedItem is ProxyRuleItem) { EditRuleClick(sender, e); e.Handled = true; }
     }
     private void RuleContextOpening(object sender, ContextMenuEventArgs e)
     {
@@ -578,6 +594,7 @@ public partial class MainWindow : Window
         if (key.StartsWith("sandbox:", StringComparison.Ordinal) && Guid.TryParseExact(key[8..], "N", out var id)) {
             var dialog = new SandboxStorageWindow(backend, id) { Owner = this }; dialog.ShowDialog(); await Run("", () => Refresh(false, skipDiscovery: true), showError: false); return;
         }
+        if (!ConfirmRuleDelete(key)) return;
         await Run("正在刪除規則…", async () => { await backend.DeleteRule(key); await Refresh(false, skipDiscovery: true); StatusText.Text = "規則已刪除。"; });
     }
     private void Navigate(object sender, RoutedEventArgs e)
@@ -593,8 +610,9 @@ public partial class MainWindow : Window
             button.Foreground = (System.Windows.Media.Brush)FindResource(active ? "Accent" : "Muted");
             button.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
         }
+        preferences.LastPage = index;
         PageTitle.Text = new[] { "窗口列表", "規則管理", "代理與檢測", "設定" }[index];
-        PageSubtitle.Text = new[] { "正在執行的窗口、虛擬機與目前使用的 IP 線路。", "已儲存的分配規則、網路準備與啟用狀態。", "節點、實際 IP 與連線狀態。", "服務、模擬器與資料。" }[index];
+        PageSubtitle.Text = new[] { "正在執行的窗口、虛擬機與目前使用的節點。", "已儲存的分配規則、網路準備與啟用狀態。", "節點、實際 IP 與連線狀態。", "服務、模擬器與資料。" }[index];
         RenderWorkspaceCounters();
         UpdateSummaryCards();
         MainRefresh.ToolTip = index == 2 ? "立即檢測並更新節點" : "重新整理";
@@ -607,18 +625,22 @@ public partial class MainWindow : Window
     }
     private async void ImportClick(object sender, RoutedEventArgs e)
     {
-        var text = AskText("匯入節點", "每行一組，匯入後自動檢測實際 IP。\nhost/port/user/password/到期日期（選填）", "", true);
-        if (text is not null) await Run("正在匯入…", () => ImportAndProbe(text));
+        if (ShowImportDialog() is { } inspection) await Run("正在匯入…", () => ImportInspected(inspection));
     }
     private async void ImportFileClick(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFileDialog { Filter = "代理清單|*.txt;*.csv|所有檔案|*.*" };
-        if (dialog.ShowDialog(this) == true) await Run("正在匯入…", async () => { if (new FileInfo(dialog.FileName).Length > 1024 * 1024) throw new InvalidOperationException("檔案超過 1 MB。"); await ImportAndProbe(await File.ReadAllTextAsync(dialog.FileName)); });
-    }
-    private async Task ImportAndProbe(string text)
-    {
-        var ids = await backend.Import(text); await Refresh(false, skipDiscovery: true);
-        probeSchedule.Request(ids); RenderSnapshot(); StartProbeWorker();
+        if (dialog.ShowDialog(this) != true) return;
+        ImportInspection inspection;
+        try {
+            if (new FileInfo(dialog.FileName).Length > 1024 * 1024) { MessageBox.Show(this, "檔案超過 1 MB，請分批匯入。", "匯入節點", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+            inspection = ProxyImport.Inspect(await File.ReadAllTextAsync(dialog.FileName));
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            MessageBox.Show(this, "無法讀取檔案：" + ex.Message + "\n若檔案正在 Excel 等程式中開啟，請先關閉再匯入。", "匯入節點", MessageBoxButton.OK, MessageBoxImage.Warning); return;
+        }
+        if (inspection.Valid.Count == 0) { MessageBox.Show(this, inspection.InvalidRows.Length == 0 ? "檔案中沒有節點資料。" : $"沒有可匯入的節點：第 {RowList(inspection.InvalidRows)} 行格式不正確。", "匯入節點", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+        if (inspection.InvalidRows.Length > 0 && !confirmBulkAction($"第 {RowList(inspection.InvalidRows)} 行格式不正確，會略過。\n\n要匯入其餘 {inspection.Valid.Count} 個有效節點嗎？", "匯入節點")) return;
+        await Run("正在匯入…", () => ImportInspected(inspection));
     }
     private async void ExportClick(object sender, RoutedEventArgs e)
     {
@@ -626,7 +648,7 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog(this) == true) await Run("正在匯出…", async () => await File.WriteAllTextAsync(dialog.FileName, await backend.Export()));
     }
     private async void DeleteClick(object sender, RoutedEventArgs e) => await DeleteProxies(ProxyGrid.SelectedItems.Cast<ProxyRow>().Select(row => row.Profile.Id).ToArray());
-    private Task DeleteProxies(Guid[] ids) => Run("正在刪除…", async () => {
+    private Task DeleteProxies(Guid[] ids) => !ConfirmProxyDelete(ids) ? Task.CompletedTask : Run("正在刪除…", async () => {
         try { foreach (var id in ids) await backend.Delete(id); }
         finally { await Refresh(false, skipDiscovery: true); }
     });
@@ -680,7 +702,7 @@ public partial class MainWindow : Window
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         probeRequests.Add(job, request);
-        bool ready = false;
+        bool ready = false, serviceBusy = false;
         ProbeResult? measured = null;
         try {
             StopProbe.IsEnabled = true;
@@ -696,12 +718,21 @@ public partial class MainWindow : Window
             }
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (ServiceBusyException) { serviceBusy = true; }
         catch (Exception ex) when (ex is not OutOfMemoryException) { probeStatusIncomplete = true; }
         finally {
             probeRequests.Remove(job);
             probeSchedule.Complete(job, ready, DateTimeOffset.UtcNow, measured?.CheckId ?? Guid.Empty, measured?.UdpPending ?? false);
         }
+        if (serviceBusy && !lifetime.IsCancellationRequested) _ = RetryProbeSoon(job.ProxyId);
         if (!lifetime.IsCancellationRequested) RenderSnapshot();
+    }
+    // The service turned the check away because many checks were already running: that is not a
+    // failed node, so ask again shortly instead of waiting for the 5-minute failure interval.
+    private async Task RetryProbeSoon(Guid id)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(3), lifetime.Token); } catch (OperationCanceledException) { return; }
+        probeSchedule.Request([id]); StartProbeWorker();
     }
     private void StopProbeClick(object sender, RoutedEventArgs e) { probeSchedule.Stop(); RenderSnapshot(); StatusText.Text = "自動檢測已暫停；目前檢測完成後停止，仍可按「立即檢測」。"; }
     private void ResumeProbeClick(object sender, RoutedEventArgs e)
@@ -710,7 +741,7 @@ public partial class MainWindow : Window
         if (snapshot is not null) probeSchedule.Synchronize(backend.Online ? "service" : "local", snapshot.Proxies.Select(p => p.Id), DateTimeOffset.UtcNow);
         RenderSnapshot(); StartProbeWorker(); StatusText.Text = "已恢復自動檢測；成功節點每 30 分鐘複測。";
     }
-    private void ProxySearchChanged(object sender, TextChangedEventArgs e) { if (ProxyGrid is not null) RenderSnapshot(); }
+    private void ProxySearchChanged(object sender, TextChangedEventArgs e) { if (ProxyGrid is null) return; searchTimer.Stop(); searchTimer.Start(); }
     private void ProxyPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         // Keep a usable table above the expanded details at the minimum window size.
@@ -743,6 +774,7 @@ public partial class MainWindow : Window
     {
         if (e.Key == Key.Apps || e.Key == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift) contextFromPointer = false;
         if (e.Key == Key.Escape && ProxyGrid.SelectedItems.Count > 0) { ProxyGrid.UnselectAll(); e.Handled = true; }
+        if (e.Key == Key.Delete && !busy && ProxyGrid.SelectedItems.Count > 0) { DeleteClick(sender, e); e.Handled = true; }
     }
     private void ProxyGridRightMouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -790,17 +822,17 @@ public partial class MainWindow : Window
     public sealed record DetailFact(string Label, string Value);
     private void RequireProcessHandoffSupport()
     {
-        if (snapshot?.SupportsProcessHandoffs != true) throw new InvalidOperationException("請先安裝遊戲接續修正版，更新主程式與背景服務後再套用。原有 IP 配置會保留。");
+        if (snapshot?.SupportsProcessHandoffs != true) throw new InvalidOperationException(UiText.ServiceUpdateRequired("接續遊戲與子程序"));
     }
     private void RequireServiceVersion(Version minimum, string feature)
     {
         if (!backend.Online || !Version.TryParse(snapshot?.Diagnostics.Version.Split(' ')[0], out var version) || version < minimum)
-            throw new InvalidOperationException($"{feature}需要 {minimum} 以上背景服務，請先安裝新版。");
+            throw new InvalidOperationException(UiText.ServiceVersionRequired(feature, minimum, backend.Online ? snapshot?.Diagnostics.Version : null));
     }
     private async void GlobalProxyClick(object sender, RoutedEventArgs e) {
         var state = snapshot ?? backend.EditorState;
         if (state.Proxies.Length == 0) { StatusText.Text = "請先匯入代理。"; return; }
-        var dialog = new GlobalProxyWindow(state.Proxies, state.GlobalProxy, state.Probes) { Owner = this };
+        var dialog = new GlobalProxyWindow(state.Proxies, state.GlobalProxy, state.Probes, serviceVersion: backend.Online ? state.Diagnostics.Version : null, remoteBypassSupported: backend.Online ? state.SupportsRemoteControlBypass : null) { Owner = this };
         if (dialog.ShowDialog() != true || dialog.Settings is null) return;
         await Run("正在套用全局代理…", async () => {
             await Refresh(false, skipDiscovery: true); RequireServiceVersion(new(0, 1, 9), "全局代理");
@@ -837,18 +869,17 @@ public partial class MainWindow : Window
                 bool applied = await backend.ConfigureAutomatic(dialog.Rule);
                 await Refresh(false, skipDiscovery: true);
                 SelectWorkspace(1);
-                if (!applied) MessageBox.Show(this, $"模擬器配置已儲存在本機。請更新至 {(dialog.Rule.Kind == "EmulatorSequence" ? "0.1.13" : "0.1.10")} 背景服務，再開啟自動代理按「儲存配置」套用。現有代理繼續執行。", "配置已儲存", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (!applied) MessageBox.Show(this, "模擬器配置已儲存在本機。" + UiText.ServiceUpdateRequired("套用此模擬器配置") + "更新後開啟「自動代理規則」按「儲存配置」即可；現有代理繼續執行。", "配置已儲存", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             if (dialog.Rule.IncludeChildren) RequireProcessHandoffSupport();
             string serviceVersionText = snapshot?.Diagnostics.Version.Split(' ')[0] ?? "";
-            if (dialog.Rule.Kind == "GameGroup" && !Version.TryParse(serviceVersionText, out var serviceVersion)) throw new InvalidOperationException("無法確認背景服務版本，請安裝 0.1.6 以上版本。");
-            if (dialog.Rule.Kind == "GameGroup" && Version.Parse(serviceVersionText) < new Version(0, 1, 6)) throw new InvalidOperationException("遊戲組需要 0.1.6 以上背景服務，請先安裝新版。");
-            if (!backend.Online || !Version.TryParse(serviceVersionText, out var automaticVersion) || automaticVersion < new Version(0, 1, 3)) throw new InvalidOperationException("自動分配需要 0.1.3 以上背景服務，請先安裝新版。");
+            if (dialog.Rule.Kind == "GameGroup") RequireServiceVersion(new(0, 1, 6), "遊戲組");
+            RequireServiceVersion(new(0, 1, 3), "自動代理規則");
             await backend.ConfigureAutomatic(dialog.Rule); await Refresh(false, skipDiscovery: true); SelectWorkspace(1);
             });
         }
-        catch (Exception ex) { StatusText.Text = ex.Message; }
+        catch (Exception ex) { StatusText.Text = ex.Message; MessageBox.Show(this, ex.Message, "自動代理規則", MessageBoxButton.OK, MessageBoxImage.Warning); }
         finally { ruleDialogOpen = false; }
     }
     private async void VmwareClick(object sender, RoutedEventArgs e) {
@@ -903,7 +934,7 @@ public partial class MainWindow : Window
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().Select(r => r.Target).ToArray();
         if (selected.Any(t => t.Kind == "Sandbox")) { SandboxClick(sender, e); return; }
         if (selected.Any(t => t.Kind == "VMware")) { VmwareClick(sender, e); return; }
-        if (selected.Length == 0) { MessageBox.Show(this, "請先選取目標，或使用「自動分配並代理」設定持續匹配規則。", "xa sk5"); return; }
+        if (selected.Length == 0) { MessageBox.Show(this, "請先在清單中選取窗口，或用「自動代理規則」設定持續套用的規則。", "xa sk5"); return; }
         var state = snapshot ?? backend.EditorState;
         if (state.Proxies.Length == 0) { StatusText.Text = "請先匯入代理。"; return; }
         var dialog = new AssignmentWindow(state.Proxies, selected, backend.Online, true, state.AutoProxy.PerProxy, state.Probes) { Owner = this };
@@ -952,20 +983,7 @@ public partial class MainWindow : Window
     }
     private async void ProcessClick(object sender, RoutedEventArgs e)
     {
-        var dialog = new Window { Owner = this, Title = "選取一般程序", Width = 820, Height = 540, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        using var query = new CancellationTokenSource();
-        var grid = new DataGrid { Margin = new Thickness(18), AutoGenerateColumns = false };
-        dialog.Closed += (_, _) => query.Cancel();
-        dialog.Loaded += async (_, _) => {
-            dialog.Title = "選取一般程序 · 正在載入…";
-            try { var found = await Task.Run(() => ProcessCatalog.List(), query.Token); if (!query.IsCancellationRequested) { grid.ItemsSource = found; dialog.Title = "選取一般程序"; } }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { if (!query.IsCancellationRequested) dialog.Title = "程序載入失敗：" + ex.Message; }
-        };
-        grid.Columns.Add(new DataGridTextColumn { Header = "窗口／程序", Binding = new System.Windows.Data.Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) }); grid.Columns.Add(new DataGridTextColumn { Header = "程序身分", Binding = new System.Windows.Data.Binding("Detail"), Width = 250 });
-        var panel = new DockPanel(); var button = new Button { Content = "加入窗口管理", Margin = new Thickness(18), HorizontalAlignment = HorizontalAlignment.Right }; DockPanel.SetDock(button, Dock.Bottom); panel.Children.Add(button); panel.Children.Add(grid); dialog.Content = panel;
-        button.Click += (_, _) => { if (grid.SelectedItem is TargetInstance) dialog.DialogResult = true; };
-        if (dialog.ShowDialog() == true && grid.SelectedItem is TargetInstance target) { extraTargets.Add(target); await Run("正在加入程序…", () => Refresh(true)); }
+        if (PickProcess() is { } target) await AddProcessAndAssign(target);
     }
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
@@ -975,7 +993,9 @@ public partial class MainWindow : Window
     private async void PickUp(object sender, MouseButtonEventArgs e)
     {
         if (!picking) return; picking = false; Mouse.Capture(null); Mouse.OverrideCursor = null; GetCursorPos(out var point); GetWindowThreadProcessId(WindowFromPoint(point), out var pid);
-        await Run("正在辨識窗口…", async () => { var target = (await Task.Run(() => ProcessCatalog.List())).FirstOrDefault(t => t.Processes.Any(p => p.Pid == pid)); if (target is null) throw new InvalidOperationException("無法辨識此窗口，請改用程序清單。"); extraTargets.Add(target); await Refresh(true); });
+        TargetInstance? target = null;
+        await Run("正在辨識窗口…", async () => { target = (await Task.Run(() => ProcessCatalog.List())).FirstOrDefault(t => t.Processes.Any(p => p.Pid == pid)); if (target is null) throw new InvalidOperationException("無法辨識此窗口，請改用「更多 → 加入一般程序」。"); });
+        if (target is not null) await AddProcessAndAssign(target);
     }
     private async void BrowseLdClick(object sender, RoutedEventArgs e)
     {
@@ -986,7 +1006,7 @@ public partial class MainWindow : Window
     private async void RepairComponentsClick(object sender, RoutedEventArgs e)
     {
         string helper = Path.Combine(AppContext.BaseDirectory, "WindowSocks.Maintenance.exe");
-        if (!File.Exists(helper)) { MessageBox.Show(this, "缺少安裝元件，請解壓縮完整的 0.1.1 以上可攜版，或使用新版安裝包。", "xa sk5"); return; }
+        if (!File.Exists(helper)) { MessageBox.Show(this, "缺少安裝元件（WindowSocks.Maintenance.exe）。請解壓縮完整的可攜版全部檔案，或改用安裝包。", "xa sk5"); return; }
         if (MessageBox.Show(this, "將要求 Windows 管理員授權，安裝／修復背景服務，並從官方 GitHub 下載 WinDivert。\n\n請先關閉受管遊戲／模擬器，修復時會重新啟動服務。\n\nWindows 安全性若阻擋驅動，流程會停止並顯示原因；管理員授權不會解除該攔截。", "安裝／修復代理元件", MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
         DateTime? failedAttempt = null;
         await Run("請在 Windows 授權視窗按「是」，完成後關閉元件安裝視窗…", async () => {
@@ -1022,7 +1042,7 @@ public partial class MainWindow : Window
     }
     private void HelpClick(object sender, RoutedEventArgs e)
     {
-        string path = Path.Combine(AppContext.BaseDirectory, "操作說明.html"); if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); else MessageBox.Show(this, "請開啟交付資料夾內的 docs／操作說明.html。", "xa sk5");
+        string path = Path.Combine(AppContext.BaseDirectory, "操作說明.html"); if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); else MessageBox.Show(this, "找不到操作說明。請開啟安裝或解壓縮資料夾內的 docs／操作說明.html。", "xa sk5");
     }
     private async void DiagnosticsClick(object sender, RoutedEventArgs e)
     {
@@ -1037,25 +1057,6 @@ public partial class MainWindow : Window
         var dialog = new SaveFileDialog { Filter = "DPAPI 加密備份|*.dpapi", FileName = backend.Online ? "xa-sk5-service.dpapi" : "xa-sk5-local.dpapi" };
         if (dialog.ShowDialog(this) == true) await Run("正在備份加密設定…", async () => await File.WriteAllBytesAsync(dialog.FileName, await backend.Backup()));
     }
-    private string? AskText(string title, string description, string initial, bool multiline)
-    {
-        var dialog = new Window { Owner = this, Title = title, Width = 660, Height = multiline ? 480 : 280, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        var panel = new Grid { Margin = new Thickness(28) };
-        panel.RowDefinitions.Add(new() { Height = GridLength.Auto }); panel.RowDefinitions.Add(new()); panel.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        var header = new StackPanel { Margin = new Thickness(0, 0, 0, 20) };
-        header.Children.Add(new TextBlock { Text = title, FontSize = 24, FontWeight = FontWeights.SemiBold });
-        header.Children.Add(new TextBlock { Text = description, TextWrapping = TextWrapping.Wrap, Foreground = (System.Windows.Media.Brush)FindResource("Muted"), FontSize = 12, Margin = new Thickness(0, 8, 0, 0) });
-        panel.Children.Add(header);
-        var box = new TextBox { Text = initial, AcceptsReturn = multiline, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 13, Padding = new Thickness(14), Tag = "貼上代理資料…", ToolTip = "支援 host:port、host:port:user:password、host/port/user/password/日期、SOCKS5 URI，以及 host,port,username,password,name,expiresOn CSV。到期日期使用 yyyy-MM-dd，可留空。" };
-        Grid.SetRow(box, 1); panel.Children.Add(box);
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 20, 0, 0) };
-        footer.Children.Add(new Button { Content = "取消", IsCancel = true });
-        var button = new Button { Content = "匯入節點", Style = (Style)FindResource("PrimaryButton"), IsDefault = true, Margin = new Thickness(0) };
-        footer.Children.Add(button); Grid.SetRow(footer, 2); panel.Children.Add(footer); dialog.Content = panel;
-        button.Click += (_, _) => dialog.DialogResult = true;
-        dialog.Loaded += (_, _) => box.Focus();
-        return dialog.ShowDialog() == true ? box.Text : null;
-    }
     public sealed record TargetRow(TargetInstance Target, string Name, string Proxy, string Exit, string State, string Traffic, string Protocols) : INotifyPropertyChanged
     {
         public DateTimeOffset? ConnectedAt { get; init; }
@@ -1065,8 +1066,8 @@ public partial class MainWindow : Window
         public void UpdateDuration() => PropertyChanged?.Invoke(this, new(nameof(ConnectionDuration)));
         public string Uploaded => "↑ " + Traffic.Split('/')[0].Trim();
         public string Downloaded => Traffic.Contains('/') ? "↓ " + Traffic.Split('/')[1].Trim() : "—";
-        public string StateLabel => State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
-        public string Tone => State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
+        public string StateLabel => State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
+        public string Tone => State.Contains("UDP 異常") || State.Contains("網路恢復中") ? "warning" : State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
         public string Connections { get; init; } = "—";
         public string Members { get; init; } = "";
         public ProxyNodeDisplay? Node { get; init; }
@@ -1076,6 +1077,8 @@ public partial class MainWindow : Window
     }
     public sealed record ProxyRow(ProxyProfile Profile, ProbeResult? Probe, int Count, string Owners, bool Probing, bool Queued = false)
     {
+        // Captured when the row is built so a result that merely ages into "待複測" still changes the row.
+        public bool StaleAtBuild { get; init; }
         public override string ToString() => Name;
         public string Name => Profile.Name;
         public string Endpoint => Profile.Endpoint;

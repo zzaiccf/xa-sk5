@@ -18,7 +18,7 @@ public sealed partial class Controller
         config.Proxies = next.Proxies; config.LastProbes = next.LastProbes; config.ServiceProxyExpirations = next.ServiceProxyExpirations;
         config.AutoProxy = next.AutoProxy; config.PendingEmulatorRule = next.PendingEmulatorRule;
         foreach (Guid id in ids) {
-            epochs[id] = ++epoch; probes.Remove(id); probeViews.Remove(id); retries.Remove(id); lastReady.Remove(id);
+            epochs[id] = ++epoch; probes.Remove(id); probeViews.Remove(id); health.Forget(id);
             activeChecks.Remove((id, false)); activeChecks.Remove((id, true)); supplementalChecks.Remove(id);
         }
         Log($"已清除全部 {ids.Length} 個 IP 節點；沒有關閉程式。");

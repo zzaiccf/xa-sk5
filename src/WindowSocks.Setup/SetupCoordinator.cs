@@ -70,14 +70,23 @@ internal static partial class Program
             throw new ArgumentException("安裝工作參數無效。");
         using var pipe = new NamedPipeClientStream(".", args[1], PipeDirection.InOut, PipeOptions.Asynchronous);
         pipe.Connect(30000); // A visible coordinator must be listening before anything is installed.
-        bool logReady = false;
+        bool logReady = false; int lastPercent = 0;
+        void Log(string line)
+        {
+            if (logReady) try { File.AppendAllText(Path.Combine(DataDirectory, "setup-install.log"), $"{DateTimeOffset.Now:O} {line}{Environment.NewLine}", Encoding.UTF8); }
+                catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         void Report(SetupProgress progress)
         {
-            if (logReady) try { File.AppendAllText(Path.Combine(DataDirectory, "setup-install.log"), $"{DateTimeOffset.Now:O} [{progress.Percent}%] {progress.Message}{Environment.NewLine}", Encoding.UTF8); }
-                catch (IOException) { } catch (UnauthorizedAccessException) { }
+            if (progress.Success is null) lastPercent = progress.Percent;
+            Log($"[{progress.Percent}%] {progress.Message}");
             try { PipeTransport.WriteAsync(pipe, progress, CancellationToken.None).GetAwaiter().GetResult(); }
             catch (IOException) { } // A lost UI must not interrupt a transaction or its rollback.
         }
+        // This worker is hidden and elevated: before a force-stop prompt appears, tell the wizard
+        // to look for it, and keep the complete process list in the install log.
+        WindowSocks.Recovery.ForceStopDialog.StatusSink = message => Report(new(lastPercent, message));
+        WindowSocks.Recovery.ForceStopDialog.LogSink = Log;
         try {
             if (args.Contains("--update") && !File.Exists(Path.Combine(InstallDirectory, "WindowSocks.Service.exe")))
                 throw new IOException("找不到可更新的安裝，請重新開啟安裝程式進行一般安裝。");
@@ -89,6 +98,7 @@ internal static partial class Program
         catch (Exception ex) {
             Report(new(0, "安裝未完成：" + ex.Message, false)); return 1;
         }
+        finally { WindowSocks.Recovery.ForceStopDialog.StatusSink = null; WindowSocks.Recovery.ForceStopDialog.LogSink = null; }
     }
 
     internal static void LaunchInstalledDesktop()

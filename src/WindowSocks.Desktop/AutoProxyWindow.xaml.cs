@@ -28,6 +28,11 @@ public partial class AutoProxyWindow : Window
     private bool ready;
     private bool importingProgram;
     private readonly CancellationTokenSource lifetime = new();
+    // The service keeps a single program auto-rule. Saving a different scope pauses every
+    // window the current rule has taken over, so compare against the rule passed in.
+    private readonly AutoProxyRule original;
+    private readonly InstanceBinding[] bindings;
+    private string pristine = "";
     public TargetInstance[] DiscoveredTargets => discovered.Values.ToArray();
     public string MuMuConsolePath => vendorKind == "MuMu" ? EmulatorPath.Text.Trim() : mumuPath;
     public string LdConsolePath => vendorKind == "LDPlayer" ? EmulatorPath.Text.Trim() : ldPath;
@@ -35,24 +40,23 @@ public partial class AutoProxyWindow : Window
     public bool VmwareRequested { get; private set; }
     public bool SandboxRequested { get; private set; }
     public string SandboxLauncherPath => ProgramRuleInput.Normalize(Pattern.Text);
-    private void OpenSandboxMode(object sender, RoutedEventArgs e) { SandboxRequested = true; DialogResult = true; }
+    private void OpenSandboxMode(object sender, RoutedEventArgs e) { if (!ConfirmDiscard()) return; SandboxRequested = true; DialogResult = true; }
+    private void OpenVmwareMode(object sender, RoutedEventArgs e) { if (!ConfirmDiscard()) return; VmwareRequested = true; DialogResult = true; }
     public AutoProxyWindow(AutoProxyRule rule, string consolePath, int proxyCount, ProxyProfile[]? profiles = null,
         ProbeResult[]? probes = null, TargetInstance[]? targets = null, string mumuConsole = "", InstanceBinding[]? bindings = null)
     {
+        original = rule; this.bindings = bindings ?? [];
         this.consolePath = consolePath; programConsolePath = rule.ConsolePath; ldPath = consolePath; mumuPath = mumuConsole; this.profiles = profiles ?? [];
-        options = new[] { new ProxyOption(Guid.Empty, "未指定 · 不代理") }.Concat(this.profiles.Select(p => {
-            var node = new ProxyNodeDisplay(p, probes?.FirstOrDefault(r => r.ProxyId == p.Id));
-            return new ProxyOption(p.Id, $"{node.ExitIp} · {node.AccountPort}");
-        })).ToArray();
+        options = new[] { new ProxyOption(Guid.Empty, "未指定 · 不代理") }.Concat(this.profiles.Select(p => new ProxyOption(p.Id, ProxyNodeDisplay.PickerLabelFor(p, probes)))).ToArray();
         InitializeComponent(); MappingGrid.ItemsSource = mappings;
+        WindowFit.Attach(this);
+        HighContrastFallback.Note(ModeNoteBorder, ModeNote); HighContrastFallback.Note(ScopeWarning, ScopeWarningText); HighContrastFallback.Text(Error);
         CapacityGrid.ItemsSource = capacities;
-        foreach (var profile in this.profiles) {
-            var node = new ProxyNodeDisplay(profile, probes?.FirstOrDefault(p => p.ProxyId == profile.Id));
-            capacities.Add(new(profile.Id, $"{profile.Name} · {node.ExitIp} · {node.AccountPort}",
+        foreach (var profile in this.profiles)
+            capacities.Add(new(profile.Id, ProxyNodeDisplay.PickerLabelFor(profile, probes),
                 ProxyCapacity.For(profile.Id, rule.PerProxy, rule.ProxyCapacities), bindings?.Count(b => b.ProxyId == profile.Id) ?? 0));
-        }
-        CapacityHint.Text = $"未個別設定的線路預設 {rule.PerProxy} 個；0＝不再分配新目標。降低數量會保留既有窗口 IP，待名額釋放後再分配。目前最多同時管理 10 個目標。";
-        PoolSummary.Text = $"{proxyCount} 個節點 · 儲存後依規則分配 IP。";
+        CapacityHint.Text = $"未個別設定的節點預設 {rule.PerProxy} 個；0＝不再分配新窗口。降低數量會保留既有窗口 IP，待名額釋放後再分配。目前最多同時管理 10 個窗口。";
+        PoolSummary.Text = $"{proxyCount} 個節點 · 儲存後依規則分配 IP。只能有一條自動規則，儲存會取代目前規則。";
         foreach (var item in rule.EmulatorAssignments) {
             var rowOptions = options.Any(o => o.Id == item.ProxyId) ? options : options.Append(new ProxyOption(item.ProxyId, "節點未移交或已移除 · 請重新指定")).ToArray();
             mappings.Add(new(item.Kind, item.ConsolePath, item.Index, item.Name, item.ProxyId, rowOptions));
@@ -71,15 +75,60 @@ public partial class AutoProxyWindow : Window
         UpdateMode();
         EmulatorPath.Text = vendorKind == "MuMu" ? mumuPath : ldPath;
         if (rule.Kind is "Emulator" or "EmulatorSequence" or "LDPlayer") EnableRule.IsChecked = rule.Enabled;
-        ready = true;
+        ready = true; pristine = Fingerprint(); UpdateScopeWarning();
         Closed += (_, _) => lifetime.Cancel();
     }
-    private void ModeChanged(object sender, SelectionChangedEventArgs e) {
-        if (ready && Mode.SelectedIndex == 2) { VmwareRequested = true; DialogResult = true; return; }
-        if (ClientPanel is not null) UpdateMode();
-    }
+    private void ModeChanged(object sender, SelectionChangedEventArgs e) { if (ClientPanel is not null) UpdateMode(); }
     private void AllocationChanged(object sender, SelectionChangedEventArgs e) { if (ClientPanel is not null) UpdateMode(); }
     private void ProgramChanged(object sender, RoutedEventArgs e) { if (ClientPanel is not null) UpdateMode(); }
+    private void ScopeInputChanged(object sender, TextChangedEventArgs e) => UpdateScopeWarning();
+    // Everything the user can edit here, used to warn before leaving with unsaved changes.
+    private string Fingerprint() => string.Join("\u001F", new[] {
+        Mode.SelectedIndex.ToString(), AllocationMode.SelectedIndex.ToString(), Vendor.SelectedIndex.ToString(), EmulatorPath.Text.Trim(),
+        Pattern.Text.Trim(), (SpecifyClient.IsChecked == true).ToString(), ClientPath.Text.Trim(), Limit.Text.Trim(), (EnableRule.IsChecked == true).ToString(),
+        string.Join(",", capacities.Select(c => c.CountText.Trim())), string.Join(",", mappings.Select(m => m.TargetKey + "=" + m.ProxyId)) });
+    private bool ConfirmDiscard() => !ready || Fingerprint() == pristine ||
+        MessageBox.Show(this, "此規則有尚未儲存的變更，開啟其他設定會放棄這些變更。確定繼續？", "放棄未儲存的變更", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+    // Rule the current inputs describe, without validation, for comparing scopes while typing.
+    private AutoProxyRule DraftRule()
+    {
+        if (Mode.SelectedIndex == 1) {
+            bool paired = SpecifyClient.IsChecked == true; string pattern = ProgramRuleInput.Normalize(Pattern.Text);
+            return new AutoProxyRule { Enabled = true, Kind = paired ? "GameGroup" : "Process", Match = paired ? TargetMatch.ExecutablePath : ProgramRuleInput.Match(pattern),
+                Pattern = pattern, ClientPath = paired ? ProgramRuleInput.Normalize(ClientPath.Text) : "", IncludeChildren = !paired, ConsolePath = programConsolePath };
+        }
+        bool sequential = AllocationMode.SelectedIndex == 0;
+        return new AutoProxyRule { Enabled = true, Kind = sequential ? "EmulatorSequence" : "Emulator", EmulatorKind = vendorKind, ConsolePath = sequential ? EmulatorPath.Text.Trim() : consolePath };
+    }
+    // Number of auto-managed windows the service would pause and keep blocked if this rule
+    // replaced the current one (mirrors the service's scope comparison for each rule kind).
+    private int PausedBySaving(AutoProxyRule next)
+    {
+        static bool Same(string a, string b) => a.Trim().Equals(b.Trim(), StringComparison.OrdinalIgnoreCase);
+        var managed = bindings.Where(b => b.AutoManaged).ToArray();
+        if (managed.Length == 0) return 0;
+        if (next.Kind == "EmulatorSequence") return managed.Count(b => !(b.Kind == next.EmulatorKind && Same(b.Path, next.ConsolePath)));
+        if (next.Kind == "Emulator") return original.Kind == "Emulator" ? 0 : managed.Length;
+        bool before = original.Kind == "Process" || original.IncludeChildren, after = next.Kind == "Process" || next.IncludeChildren;
+        bool changed = next.Kind != original.Kind || next.Match != original.Match || before != after || !Same(next.Pattern, original.Pattern)
+            || !Same(next.ClientPath, original.ClientPath) || !Same(next.ConsolePath, original.ConsolePath);
+        return changed ? managed.Length : 0;
+    }
+    private static string Describe(AutoProxyRule rule) => rule.Kind switch {
+        "Process" => string.IsNullOrWhiteSpace(rule.Pattern) ? "遊戲／程式" : rule.Pattern,
+        "GameGroup" => $"{System.IO.Path.GetFileName(rule.Pattern)} + {System.IO.Path.GetFileName(rule.ClientPath)}",
+        "EmulatorSequence" => $"{EmulatorCatalog.Name(rule.EmulatorKind)} · 依啟動順序",
+        "Emulator" => "模擬器 · 固定實例編號",
+        _ => EmulatorCatalog.Name(rule.Kind)
+    };
+    private void UpdateScopeWarning()
+    {
+        if (!ready || ScopeWarning is null) return;
+        int paused = PausedBySaving(DraftRule());
+        ScopeWarning.Visibility = paused > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ScopeWarningText.Text = paused > 0 ? $"儲存後將取代目前規則「{Describe(original)}」，已接管的 {paused} 個窗口會暫停並保持封鎖，直到重新分配。" : "";
+    }
+    private void ShowStatus(string text) { StatusLine.Text = text; StatusLine.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed; }
     private void UpdateMode()
     {
         bool fixedMode = AllocationMode?.SelectedIndex == 1;
@@ -105,6 +154,7 @@ public partial class AutoProxyWindow : Window
             1 when paired => "登入器與指定遊戲視為一組，共用同一個 IP 與名額。關閉進階指定後，改為自動接續登入器啟動的遊戲與子程序。",
             _ => "先儲存規則，再開啟登入器或程式。登入後自動接續它啟動的遊戲與子程序，共用同一個 IP 與名額。"
         };
+        UpdateScopeWarning();
     }
     private void BrowseProgram(object sender, RoutedEventArgs e) => BrowseExecutable(Pattern);
     private void CapacityGridSizeChanged(object sender, SizeChangedEventArgs e)
@@ -120,7 +170,7 @@ public partial class AutoProxyWindow : Window
         try {
             if (!int.TryParse(BatchCapacity.Text, out int count) || count is < 0 or > 10) throw new InvalidOperationException("批量數量請填 0–10。");
             var selected = capacities.Where(c => c.Selected).ToArray();
-            if (selected.Length == 0) throw new InvalidOperationException("請先勾選要調整的線路。");
+            if (selected.Length == 0) throw new InvalidOperationException("請先勾選要調整的節點。");
             foreach (var row in selected) row.CountText = count.ToString();
             Error.Text = "";
         } catch (InvalidOperationException ex) { Error.Text = ex.Message; }
@@ -152,14 +202,14 @@ public partial class AutoProxyWindow : Window
     private async Task<bool> ImportProgramFiles(string[] paths, TextBox target)
     {
         if (importingProgram) return false;
-        importingProgram = true; SaveRuleButton.IsEnabled = false; Error.Text = "正在讀取遊戲位置…";
+        importingProgram = true; SaveRuleButton.IsEnabled = false; Error.Text = ""; ShowStatus("正在讀取遊戲位置…");
         try {
             string path = await Task.Run(() => ProgramFileImport.Resolve(paths), lifetime.Token);
             if (lifetime.IsCancellationRequested) return false;
-            Mode.SelectedIndex = 1; target.Text = path; Error.Text = ""; return true;
+            Mode.SelectedIndex = 1; target.Text = path; return true;
         } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return false; }
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) Error.Text = ex.Message; return false; }
-        finally { importingProgram = false; if (!lifetime.IsCancellationRequested) SaveRuleButton.IsEnabled = true; }
+        finally { importingProgram = false; if (!lifetime.IsCancellationRequested) { SaveRuleButton.IsEnabled = true; ShowStatus(""); } }
     }
     private void VendorChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -167,6 +217,7 @@ public partial class AutoProxyWindow : Window
         if (vendorKind == "MuMu") mumuPath = EmulatorPath.Text.Trim(); else ldPath = EmulatorPath.Text.Trim();
         vendorKind = Vendor.SelectedIndex == 1 ? "MuMu" : "LDPlayer";
         EmulatorPath.Text = vendorKind == "MuMu" ? mumuPath : ldPath;
+        UpdateScopeWarning();
     }
     private void BrowseEmulator(object sender, RoutedEventArgs e)
     {
@@ -186,26 +237,26 @@ public partial class AutoProxyWindow : Window
     {
         if (!ReadInstances.IsEnabled) return;
         var ct = lifetime.Token; string kind = vendorKind, path = EmulatorPath.Text.Trim();
-        ReadInstances.IsEnabled = false; Error.Text = "正在讀取窗口…";
-        try { var found = await System.Threading.Tasks.Task.Run(() => EmulatorCatalog.DiscoverAsync(kind, path, ct), ct); if (!ct.IsCancellationRequested) { MergeTargets(found); Error.Text = ""; } }
+        ReadInstances.IsEnabled = false; Error.Text = ""; ShowStatus("正在讀取模擬器實例…");
+        try { var found = await System.Threading.Tasks.Task.Run(() => EmulatorCatalog.DiscoverAsync(kind, path, ct), ct); if (!ct.IsCancellationRequested) MergeTargets(found); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) { if (!ct.IsCancellationRequested) Error.Text = ex.Message; }
-        finally { if (!ct.IsCancellationRequested) ReadInstances.IsEnabled = true; }
+        finally { if (!ct.IsCancellationRequested) { ReadInstances.IsEnabled = true; ShowStatus(""); } }
     }
     private void AddEmulator(object sender, RoutedEventArgs e)
     {
         try {
             string path = EmulatorPath.Text.Trim(); EmulatorCatalog.ValidateConsole(vendorKind, path);
-            if (!int.TryParse(WindowIndex.Text, out int index) || index < 0) throw new InvalidOperationException("請填寫模擬器原始窗口編號（可從 0 開始）。");
+            if (!int.TryParse(WindowIndex.Text, out int index) || index < 0) throw new InvalidOperationException("請填寫模擬器原始實例編號（可從 0 開始）。");
             MergeTargets([new(EmulatorCatalog.Key(vendorKind, path, index), $"{EmulatorCatalog.Name(vendorKind)} {index}", vendorKind, path, index, false, [])]); Error.Text = "";
         } catch (Exception ex) { Error.Text = ex.Message; }
     }
     private void DistributeEmulators(object sender, RoutedEventArgs e)
     {
         try {
-            if (!int.TryParse(Limit.Text, out int count) || count is < 1 or > 10) throw new InvalidOperationException("每個節點請填 1–10 個窗口。");
-            if (mappings.Count is < 1 or > 10) throw new InvalidOperationException("請先讀取或加入 1–10 個窗口；更多窗口可在表格逐條指定。");
-            if (mappings.Count > profiles.Length * count) throw new InvalidOperationException("節點容量不足，請增加每個節點的窗口數或匯入更多節點。");
+            if (!int.TryParse(Limit.Text, out int count) || count is < 1 or > 10) throw new InvalidOperationException("每個節點請填 1–10 個實例。");
+            if (mappings.Count is < 1 or > 10) throw new InvalidOperationException("請先讀取或加入 1–10 個實例；更多實例可在表格逐列指定。");
+            if (mappings.Count > profiles.Length * count) throw new InvalidOperationException("節點容量不足，請增加每個節點的實例數或匯入更多節點。");
             var sorted = mappings.OrderBy(m => m.Kind).ThenBy(m => m.ConsolePath, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.Index).ToArray();
             for (int i = 0; i < sorted.Length; i++) sorted[i].ProxyId = profiles[i / count].Id;
             Error.Text = "";
@@ -223,12 +274,16 @@ public partial class AutoProxyWindow : Window
                 var counts = new Dictionary<Guid, int>();
                 foreach (var row in capacities) {
                     if (!int.TryParse(row.CountText, out int capacity) || capacity is < 0 or > 10)
-                        throw new InvalidOperationException($"線路「{row.Label}」的可分配數量請填 0–10。");
+                        throw new InvalidOperationException($"節點「{row.Label}」的可分配數量請填 0–10。");
                     if (capacity != count) counts.Add(row.ProxyId, capacity);
                 }
                 rule = rule with { ProxyCapacities = counts };
             }
-            AutoProxyPlanner.Validate(rule); Rule = rule; DialogResult = true;
+            AutoProxyPlanner.Validate(rule);
+            int paused = PausedBySaving(rule);
+            if (paused > 0 && MessageBox.Show(this, $"將取代目前規則「{Describe(original)}」，已接管的 {paused} 個窗口會暫停並保持封鎖，直到重新分配。確定儲存？",
+                    "取代自動代理規則", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            Rule = rule; DialogResult = true;
         } catch (InvalidOperationException ex) { Error.Text = ex.Message; }
     }
     public sealed record ProxyOption(Guid Id, string Label);

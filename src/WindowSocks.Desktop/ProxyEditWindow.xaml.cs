@@ -12,6 +12,7 @@ public partial class ProxyEditWindow : Window
     public ProxyEditWindow(ProxyProfile profile)
     {
         this.profile = profile; InitializeComponent();
+        WindowFit.Attach(this); HighContrastFallback.Surface(PasswordFrame); HighContrastFallback.Text(Error);
         NodeName.Text = profile.Name; Host.Text = profile.Host; Port.Text = profile.Port.ToString(CultureInfo.InvariantCulture);
         Username.Text = profile.Username; Expiration.SelectedDate = profile.ExpiresOn?.ToDateTime(TimeOnly.MinValue);
     }

@@ -29,7 +29,8 @@ public sealed class P0GlobalExemptionTests
             T Field<T>(string name)=>(T)typeof(Controller).GetField(name,BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(controller)!;
             Field<Dictionary<string,TargetInstance>>("targets")[target.Key]=target;
             if(type=="Overflow")Field<HashSet<string>>("automaticUnassigned").Add(target.Key);
-            if(global==1)Field<Dictionary<Guid,ProbeResult>>("probes")[proxy.Id]=new(proxy.Id,true,true,true,true,"192.0.2.1","192.0.2.1",1,"fixture",DateTimeOffset.UtcNow);
+            // Health is recorded through the service's own result path (it feeds the routing health tracker).
+            if(global==1)typeof(Controller).GetMethod("RecordProbe",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(controller,[proxy,new ProbeResult(proxy.Id,true,true,true,true,"192.0.2.1","192.0.2.1",1,"fixture",DateTimeOffset.UtcNow),ProbeSource.OnDemand]);
             typeof(Controller).GetMethod("ApplyRules",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(controller,null);
             Assert.Equal(global==0?0:global==1?1:2,NativeEngine.Core_RouteForTest((uint)p.Pid,(ulong)p.CreatedFileTime,0,out _));
             Assert.Equal(global==0?0:2,NativeEngine.Core_RouteForTest((uint)p.Pid,(ulong)p.CreatedFileTime,1,out _));

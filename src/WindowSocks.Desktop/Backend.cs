@@ -22,6 +22,9 @@ public partial class Backend
     private readonly SemaphoreSlim supplementalGate = new(ProbeTiming.MaxSupplementalProbes, ProbeTiming.MaxSupplementalProbes);
     private CancellationTokenSource supplementalLifetime = new();
     public bool Online { get; protected set; }
+    private const int OfflineAfterFailures = 3;
+    private int snapshotFailures;
+    private Snapshot? lastServiceSnapshot;
     public bool HasLocalProxies => config.Proxies.Count > 0;
     public Snapshot EditorState => new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), [], probes.Values.ToArray(), [],
         new(false, false, false, false, AppReleasePackage.CurrentVersion, "正在讀取服務狀態", [])) { AutoProxy = config.AutoProxy, SandboxInstances = config.SandboxInstances.ToArray(), GlobalProxy = config.GlobalProxy };
@@ -47,7 +50,7 @@ public partial class Backend
         {
             var snapshot = await Call<Snapshot>(Command.Create("snapshot", new { }));
             if (!Online) StopProbes();
-            Online = true; supportsTcpFirst = snapshot.SupportsTcpFirstProbes;
+            Online = true; supportsTcpFirst = snapshot.SupportsTcpFirstProbes; snapshotFailures = 0;
             if (snapshot.SupportsGlobalExpiryFallback && config.ServiceProxyExpirations.Count > 0) {
                 var dates = new Dictionary<Guid,DateOnly>(config.ServiceProxyExpirations);
                 await Call<bool>(Command.Create("restoreMissingProxyDates", dates));
@@ -61,12 +64,21 @@ public partial class Backend
             if (snapshot.Vmware is { } vmware && System.Text.Json.JsonSerializer.Serialize(config.Vmware, Json.Options) != System.Text.Json.JsonSerializer.Serialize(vmware.Settings, Json.Options)) {
                 config.Vmware = vmware.Settings; store.Save(config);
             }
-            return snapshot with { Proxies = ProxyExpirationMetadata.Apply(snapshot.Proxies, config.ServiceProxyExpirations), Targets = targets.Concat(snapshot.Targets).DistinctBy(t => t.Key).ToArray(),
+            var result = snapshot with { Proxies = ProxyExpirationMetadata.Apply(snapshot.Proxies, config.ServiceProxyExpirations), Targets = targets.Concat(snapshot.Targets).DistinctBy(t => t.Key).ToArray(),
                 AutoProxy = PendingForService(snapshot.Proxies) ?? snapshot.AutoProxy,
                 HasPendingEmulatorConfiguration = config.PendingEmulatorRule is not null,
                 AutoProxyStatus = config.PendingEmulatorRule is null ? snapshot.AutoProxyStatus : "模擬器配置已儲存在本機 · 更新背景服務後請開啟自動代理套用" };
+            lastServiceSnapshot = result;
+            return result;
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException) { Online = false; }
+        catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException) {
+            // One slow pipe connect (busy service, brief CPU spike) must not flip the whole UI to
+            // offline mode, reset probe scheduling and re-probe everything. Keep the last service
+            // view for a couple of refreshes and only then fall back to offline mode.
+            if (Online && lastServiceSnapshot is { } last && ++snapshotFailures < OfflineAfterFailures)
+                return last with { Targets = targets.Concat(last.Targets).DistinctBy(t => t.Key).ToArray() };
+            Online = false; snapshotFailures = 0; lastServiceSnapshot = null;
+        }
         var savedTargets = config.Bindings.Select(b => new TargetInstance(b.TargetKey, b.Name, b.Kind, b.Path, b.Index, b.Processes.Any(p => LdPlayer.Identity(p.Pid) == p), b.Processes));
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), targets.Concat(savedTargets).DistinctBy(t => t.Key).ToArray(), probes.Values.ToArray(), config.Bindings.Select(b => new RuntimeStatus(b.TargetKey, "待服務套用 · 未代理", b.IncludeChildren ? "僅儲存分配；啟用後涵蓋子程序" : "僅儲存分配，不含子程序", 0, 0)).ToArray(),
             new(false, NativeEngine.DriverPresent, NativeEngine.Present, false, AppReleasePackage.CurrentVersion + " 預覽版", "離線設定模式：可管理與檢測代理，尚未攔截任何窗口流量。", [])) {
@@ -169,8 +181,9 @@ public partial class Backend
     private async Task RequireBulkActions()
     {
         if (!Online) throw new InvalidOperationException("背景服務未連線，無法關閉代理進程。");
-        if (!(await Call<Snapshot>(Command.Create("snapshot", new { }))).SupportsBulkActions)
-            throw new InvalidOperationException("請先套用 0.1.22 以上背景服務，才能使用批次清除及關閉進程。");
+        var bulkState = await Call<Snapshot>(Command.Create("snapshot", new { }));
+        if (!bulkState.SupportsBulkActions)
+            throw new InvalidOperationException(UiText.ServiceVersionRequired("批次清除及關閉進程", new Version(0, 1, 22), bulkState.Diagnostics.Version));
     }
     public virtual async Task<CloseProxyProcessesPlan> PrepareCloseProxyProcesses()
     {
@@ -197,8 +210,8 @@ public partial class Backend
     public async Task Assign(BatchBindRequest request)
     {
         if (Online) {
-            if (request.Items.Any(i => i.Target.Kind == "MuMu") && !(await Call<Snapshot>(Command.Create("snapshot", new { }))).SupportsFixedEmulators)
-                throw new InvalidOperationException("MuMu 代理需要 0.1.10 以上背景服務，請先更新；固定配置可先儲存在本機。");
+            if (request.Items.Any(i => i.Target.Kind == "MuMu") && await Call<Snapshot>(Command.Create("snapshot", new { })) is { SupportsFixedEmulators: false } mumuState)
+                throw new InvalidOperationException(UiText.ServiceVersionRequired("MuMu 代理", new Version(0, 1, 10), mumuState.Diagnostics.Version) + "固定配置可先儲存在本機。");
             await Act("bindBatch", request); return;
         }
         foreach (var item in request.Items)
@@ -227,7 +240,7 @@ public partial class Backend
         if (rule.ProxyCapacities.Count > 0) {
             var capacitiesState = Online ? await Call<Snapshot>(Command.Create("snapshot", new { })) : null;
             if (capacitiesState?.SupportsProxyCapacities != true)
-                throw new InvalidOperationException("各線路分配數量需要 0.1.26 以上背景服務，請先到設定安裝／修復新版元件後再儲存。");
+                throw new InvalidOperationException(UiText.ServiceVersionRequired("各節點分配數量", new Version(0, 1, 26), capacitiesState?.Diagnostics.Version));
         }
         if (rule.Kind is "Emulator" or "EmulatorSequence") {
             var state = Online ? await Call<Snapshot>(Command.Create("snapshot", new { })) : null;
@@ -242,7 +255,7 @@ public partial class Backend
     {
         if (Online) {
             var state = await Call<Snapshot>(Command.Create("snapshot", new { }));
-            if (!state.SupportsRuleManagement) throw new InvalidOperationException("請先安裝新版私人測試版，才能刪除保存的代理規則。");
+            if (!state.SupportsRuleManagement) throw new InvalidOperationException(UiText.ServiceUpdateRequired("刪除保存的規則"));
             await Call<bool>(Command.Create("deleteRule", new DeleteRuleRequest(key)));
             if (key == "automatic") { config.PendingEmulatorRule = null; store.Save(config); }
             return;
@@ -277,10 +290,10 @@ public partial class Backend
         if (action == "setGlobalProxy" && data is GlobalProxySettings { Enabled: true } g) {
             var state = await Call<Snapshot>(Command.Create("snapshot", new { }));
             if ((g.BypassRemoteControl || g.RdHostDirect) && !state.SupportsRemoteControlBypass)
-                throw new InvalidOperationException("遠端控制直連需要 0.1.11 以上背景服務與原生核心，請先更新元件。");
+                throw new InvalidOperationException(UiText.ServiceVersionRequired("遠端控制直連", new Version(0, 1, 11), state.Diagnostics.Version) + "更新前請先不要啟用全局代理，以免中斷遠端連線。");
             if (!state.SupportsGlobalExpiryFallback && (g.RdHostDirect != g.BypassRemoteControl ||
                 state.Proxies.Any(p => p.Id == g.ProxyId && p.ExpiresOn.HasValue) || config.ServiceProxyExpirations.ContainsKey(g.ProxyId)))
-                throw new InvalidOperationException("到期切換本地網路與獨立 Host 直連需要 0.1.38 以上背景服務，請先更新元件。");
+                throw new InvalidOperationException(UiText.ServiceVersionRequired("到期切換本地網路與獨立 Host 直連", new Version(0, 1, 38), state.Diagnostics.Version));
         }
         await Call<bool>(Command.Create(action, data));
     }
@@ -290,7 +303,7 @@ public partial class Backend
     public async Task SetupVmware(VmwareSettings settings)
     {
         if ((settings.OverflowToLocal || settings.Machines.Any(m => m.UseLocalNetwork)) && !(await Call<Snapshot>(Command.Create("snapshot", new { }))).SupportsVmwareLocalNetwork)
-            throw new InvalidOperationException("本地網路需要新版代理元件，請安裝新版私人測試安裝包。");
+            throw new InvalidOperationException(UiText.ServiceUpdateRequired("VMware 本地網路"));
         await Act("setupVmware", settings);
     }
     public Task PauseVmware() => Act("pauseVmware", new { });
@@ -301,7 +314,7 @@ public partial class Backend
         if (config.Bindings.Any(b => b.IncludeChildren)) {
             var service = await Call<Snapshot>(Command.Create("snapshot", new { }));
             if (!Version.TryParse(service.Diagnostics.Version.Split(' ')[0], out var version) || version < new Version(0, 1, 9))
-                throw new InvalidOperationException("涵蓋子程序的離線分配需要 0.1.9 以上背景服務，請先安裝新版再移交。");
+                throw new InvalidOperationException(UiText.ServiceVersionRequired("移交涵蓋子程序的離線分配", new Version(0, 1, 9), service.Diagnostics.Version));
         }
         if (config.Proxies.Count == 0) throw new InvalidOperationException("沒有離線代理可移交。");
         await ImportToService(ProxyImport.ExportForServiceTransfer(config.Proxies), config.Proxies);

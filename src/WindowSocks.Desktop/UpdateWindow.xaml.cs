@@ -23,21 +23,27 @@ public partial class UpdateWindow : Window
     private string? localManifest;
     private bool working;
     private bool initialCheckStarted;
+    // Installed builds always update the background service with the program (the updater
+    // refuses otherwise); portable copies never do. Shown as a fact, not a checkbox.
+    private readonly bool includeService;
     public bool ReadyToExit { get; private set; }
     public UpdateWindow() : this(new ReleaseClient()) { }
     public UpdateWindow(ReleaseClient client, string? preferencesFile = null, Func<UpdateJob, string, CancellationToken, Task>? handoff = null)
     {
         this.client = client; this.handoff = handoff; this.preferencesFile = preferencesFile ?? UpdatePaths.Preferences; InitializeComponent(); CurrentVersionText.Text = AppReleasePackage.CurrentVersion;
-        UpdateService.Visibility = UpdatePaths.ServiceInstalled ? Visibility.Visible : Visibility.Collapsed;
-        UpdateService.IsChecked = UpdatePaths.ServiceInstalled && Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory).Equals(UpdatePaths.Installed, StringComparison.OrdinalIgnoreCase);
-        UpdateService.IsEnabled = false;
+        WindowFit.Attach(this); HighContrastFallback.Note(ImpactNote, ImpactText);
+        bool installedCopy = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory).Equals(UpdatePaths.Installed, StringComparison.OrdinalIgnoreCase);
+        includeService = UpdatePaths.ServiceInstalled && installedCopy;
+        ServiceScope.Text = includeService ? "將一併更新背景服務（需管理員授權）。"
+            : UpdatePaths.ServiceInstalled ? "此為可攜版：只更新這個資料夾的程式，不會變更已安裝的背景服務；背景服務請用官方安裝程式更新。"
+            : "此為可攜版：只更新這個資料夾的程式。";
         try {
             string file = File.Exists(this.preferencesFile) ? this.preferencesFile : Path.Combine(AppContext.BaseDirectory, "update-source.json");
             if (File.Exists(file)) SourceText.Text = JsonSerializer.Deserialize<SourcePreference>(File.ReadAllText(file), Json.Options)?.ManifestUrl ?? "";
             else SourceText.Text = ReleaseClient.DefaultSource;
             if (SourceText.Text.Equals(ReleaseClient.LegacyDefaultSource, StringComparison.OrdinalIgnoreCase)) SourceText.Text = ReleaseClient.DefaultSource;
         } catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { UpdateStatus.Text = "無法讀取更新來源，請在下方重新設定。"; }
-        Closing += (_, e) => { if (working) { cancellation?.Cancel(); e.Cancel = true; UpdateStatus.Text = "正在取消準備，請稍候…"; } };
+        Closing += (_, e) => { if (working) { cancellation?.Cancel(); e.Cancel = true; UpdateStatus.Text = CancelDownload.IsEnabled ? "正在取消準備，請稍候…" : "更新程式正在接手，完成後會自動關閉。"; } };
         Closed += (_, _) => { cancellation?.Dispose(); client.Dispose(); };
         Loaded += async (_, _) => {
             if (initialCheckStarted) return;
@@ -51,21 +57,21 @@ public partial class UpdateWindow : Window
         try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/zzaiccf/xa-sk5/releases/latest") { UseShellExecute = true })?.Dispose(); }
         catch (Exception ex) { UpdateStatus.Text = "無法開啟下載頁：" + ex.Message; }
     }
-    private void ServiceSelectionChanged(object sender, RoutedEventArgs e) { if (ImpactText is not null) UpdateImpact(); }
-    private void UpdateImpact() => ImpactText.Text = UpdateService.IsChecked == true
-        ? "已安裝版本透過受保護更新器取得官方套件，停止受管遊戲後更新。需要 0.1.31 以上服務；可攜版、離線包及回復請使用受信任安裝程式處理服務元件。"
-        : "以一般權限更新此可攜版。程式與背景元件需要分別更新；代理帳密、到期日及配置保留。";
+    private void CloseClick(object sender, RoutedEventArgs e) => Close();
+    private void UpdateImpact() => ImpactText.Text = includeService
+        ? "按「升級」後會中斷代理並停止受管遊戲，由受保護的更新程式下載官方套件，更新程式與背景服務，完成後重新開啟 xa sk5。代理帳密、到期日及各項配置保留。"
+        : "按「升級」以一般權限更新此可攜版，完成後重新開啟 xa sk5。代理帳密、到期日及各項配置保留。";
     private void SourceChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
         candidate = null; checkedSource = null; localManifest = null;
-        if (UpgradeButton is not null) { UpgradeButton.IsEnabled = false; AvailableVersionText.Text = "尚未檢查"; ReleaseNotes.Visibility = Visibility.Collapsed; ReleaseDetails.Text = ""; }
+        if (UpgradeButton is not null) { UpgradeButton.IsEnabled = false; AvailableVersionText.Text = "尚未檢查"; ReleaseNotes.Visibility = Visibility.Collapsed; ReleaseDetails.Text = ""; TechnicalExpander.Visibility = Visibility.Collapsed; }
     }
     private void SetWorking(bool value)
     {
         working = value; CheckButton.IsEnabled = !value; LocalCheck.IsEnabled = !value; SourceText.IsEnabled = !value; RecoverButton.IsEnabled = !value;
         CancelDownload.IsEnabled = true;
         UpgradeButton.IsEnabled = !value && candidate is not null; CancelDownload.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
-        UpdateService.IsEnabled = false;
+        CloseButton.IsEnabled = !value; CloseButton.ToolTip = value ? "更新準備中；可按「取消準備」中止。" : null;
         if (!value) DownloadProgress.Visibility = Visibility.Collapsed;
     }
     private async Task Operation(Func<CancellationToken, Task> action)
@@ -78,7 +84,7 @@ public partial class UpdateWindow : Window
     }
     private async void CheckClick(object sender, RoutedEventArgs e) => await CheckForUpdates();
     private Task CheckForUpdates() => Operation(async ct => {
-        candidate = null; localManifest = null; ReleaseNotes.Visibility = Visibility.Collapsed; ReleaseDetails.Text = ""; UpdateStatus.Text = "正在檢查最新發布版本…"; AvailableVersionText.Text = "檢查中";
+        candidate = null; localManifest = null; ReleaseNotes.Visibility = Visibility.Collapsed; ReleaseDetails.Text = ""; TechnicalExpander.Visibility = Visibility.Collapsed; UpdateStatus.Text = "正在檢查最新發布版本…"; AvailableVersionText.Text = "檢查中";
         var source = ReleaseClient.SourceUri(SourceText.Text); var release = await client.CheckAsync(source, ct); checkedSource = source;
         Directory.CreateDirectory(Path.GetDirectoryName(preferencesFile)!); File.WriteAllText(preferencesFile, JsonSerializer.Serialize(new SourcePreference(source.AbsoluteUri), Json.Options)); DisplayRelease(release);
     });
@@ -86,7 +92,8 @@ public partial class UpdateWindow : Window
     {
         bool newer = AppReleasePackage.IsNewer(release.Version, AppReleasePackage.CurrentVersion); candidate = newer ? release : null;
         AvailableVersionText.Text = release.Version; ReleaseNotes.Text = release.Notes; ReleaseNotes.Visibility = Visibility.Visible;
-        ReleaseDetails.Text = $"發布時間：{release.PublishedAt.ToLocalTime():yyyy-MM-dd HH:mm}　下載：{release.Portable.Size / 1024d / 1024:0.0} MB\nSHA-256：{release.Portable.Sha256}";
+        ReleaseDetails.Text = $"發布時間：{release.PublishedAt.ToLocalTime():yyyy-MM-dd HH:mm}　下載：{release.Portable.Size / 1024d / 1024:0.0} MB";
+        TechnicalDetails.Text = $"套件 SHA-256：{release.Portable.Sha256}\n套件位置：{release.Portable.Url}"; TechnicalExpander.Visibility = Visibility.Visible;
         UpdateStatus.Text = newer ? "有可用的新版本。確認更新內容後按「升級」。" : release.Version == AppReleasePackage.CurrentVersion ? "目前已是最新發布版本。" : "目前版本比此來源的發布版本新，無需更新。";
     }
     private async void LocalCheckClick(object sender, RoutedEventArgs e)
@@ -129,7 +136,7 @@ public partial class UpdateWindow : Window
         string helper = Path.Combine(work, "helper");
         // Run the existing trusted updater outside the directory that will be replaced.
         using var parent = Process.GetCurrentProcess();
-        var job = new UpdateJob(payload, Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), version, Environment.ProcessPath!, parent.Id, parent.StartTime.ToUniversalTime().Ticks, UpdateService.IsChecked == true, recover) { Download = download };
+        var job = new UpdateJob(payload, Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), version, Environment.ProcessPath!, parent.Id, parent.StartTime.ToUniversalTime().Ticks, includeService, recover) { Download = download };
         if(job.IncludeService)ProtectedUpdateRunner.ValidateJob(job);
         if (handoff is not null) { await handoff(job, work, ct); ReadyToExit = true; return; }
         UpdateRunnerTicket? ticket=null;

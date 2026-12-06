@@ -17,7 +17,7 @@ public partial class SandboxStorageWindow : Window
     private CancellationTokenSource? operation;
     public SandboxStorageWindow(Backend backend, Guid? selected = null)
     {
-        this.backend = backend; preferred = selected; InitializeComponent(); ready = true;
+        this.backend = backend; preferred = selected; InitializeComponent(); WindowFit.Attach(this); ready = true;
         Loaded += async (_, _) => await Scan();
         Closed += (_, _) => { lifetime.Cancel(); operation?.Cancel(); };
     }

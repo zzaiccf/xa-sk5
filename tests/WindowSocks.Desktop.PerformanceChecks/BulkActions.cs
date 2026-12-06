@@ -43,6 +43,7 @@ internal static partial class Program
             Check(clear.ActualWidth > 80 && clearAt.X + clear.ActualWidth <= searchAt.X + 1 && searchAt.X + search.ActualWidth <= page.ActualWidth + 1, "Minimum-width toolbar clips or overlaps the bulk action.");
             SaveBulkImage(main, Path.Combine(output, "proxy-toolbar-minimum.png"));
             search.Text = "203.0.113.1";
+            await Until(() => ((DataGrid)main.FindName("ProxyGrid")).Items.Count == 1); // search is debounced
             Check(((DataGrid)main.FindName("ProxyGrid")).Items.Count == 1, "Synthetic proxy search did not filter to one row.");
             Invoke(main, "ClearAllProxyIpsClick"); await Until(() => confirmations == 1 && !Pending());
             Check(confirmation.Contains("全部 3 個") && fixture.Clears == 0 && fixture.State.Proxies.Length == 3, "Cancel deleted nodes or confirmation used only visible rows.");

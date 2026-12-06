@@ -25,8 +25,9 @@ public sealed class ReviewGlobalTests : IDisposable
         new ConfigStore(root).Save(config);
         controller = new(root, sandboxRuntime: new EmptyRuntime());
         config = Field<SavedConfig>("config");
-        Field<Dictionary<Guid, ProbeResult>>("probes")[global.Id] = Probe(global.Id, "192.0.2.1");
-        Field<Dictionary<Guid, ProbeResult>>("probes")[assigned.Id] = Probe(assigned.Id, sameExit ? "192.0.2.1" : "192.0.2.2");
+        // Results go through the service's own path so routing health and exit checks see the same data.
+        Invoke("RecordProbe", global, Probe(global.Id, "192.0.2.1"), ProbeSource.OnDemand);
+        Invoke("RecordProbe", assigned, Probe(assigned.Id, sameExit ? "192.0.2.1" : "192.0.2.2"), ProbeSource.OnDemand);
     }
     private static ProbeResult Probe(Guid id, string exit) => new(id, true, true, true, true, exit, exit, 1, "fixture", DateTimeOffset.UtcNow);
     [Fact] public void R1_PreexistingGlobalAndDifferentSandboxNodeKeepGlobalEnabled()

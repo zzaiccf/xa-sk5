@@ -52,6 +52,11 @@ public sealed record ProbeResult(Guid ProxyId, bool Reachable, bool Authenticate
     public Guid CheckId { get; init; }
     public bool UdpPending { get; init; }
     public bool UdpChecked { get; init; } = true;
+    // None for passed or older results. Soft: the node accepted SOCKS but the exit-IP service failed; it never blocks routing.
+    public ProbeFailureKind TcpFailure { get; init; }
+    public bool SoftFailure => !Tcp && TcpFailure == ProbeFailureKind.Soft;
+    // TCP verified but UDP failed: TCP routing continues and the window shows "UDP 異常".
+    public bool UdpDegraded => Tcp && UdpChecked && !UdpPending && !Udp;
     public string StatusLabel => UdpPending ? "TCP 通過 · UDP 背景檢測中" : Ready ? "TCP／UDP 可用" : Tcp ? "僅 TCP 可用" : !Reachable ? "無法連線" : !Authenticated ? "驗證未通過" : "出口檢測失敗";
     public string LatencyLabel => ConnectLatencyMs is { } connected ? $"{connected} ms" : "—";
     public bool Ready => Tcp && Udp && !UdpPending;
@@ -64,6 +69,8 @@ public sealed record RuntimeStatus(string TargetKey, string State, string Detail
     public uint TcpConnections { get; init; }
     public uint UdpAssociations { get; init; }
     public DateTimeOffset? ConnectedAt { get; init; }
+    // Routing continues over TCP while the node's UDP check fails.
+    public bool UdpDegraded { get; init; }
 }
 public sealed record Diagnostics(bool ServiceOnline, bool DriverPresent, bool CorePresent, bool EngineRunning,
     string Version, string Detail, string[] Logs);
@@ -102,6 +109,10 @@ public sealed record Snapshot(ProxyProfile[] Proxies, InstanceBinding[] Bindings
     // Null for older services; Enabled alone does not confirm that traffic can be routed.
     public bool? GlobalProxyRouting { get; init; }
     public DateTimeOffset? GlobalProxyConnectedAt { get; init; }
+    // Service-side routing health per node (empty for older services).
+    public ProxyHealthStatus[] ProxyHealthStatuses { get; init; } = [];
+    // Set while the service keeps verified routes alive after resume or a network change.
+    public DateTimeOffset? NetworkRecoveryUntil { get; init; }
 }
 public sealed record SavedConfig
 {

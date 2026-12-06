@@ -87,7 +87,7 @@ internal static partial class Program
             blocker = new(TaskCreationOptions.RunContinuationsAsynchronously);
             busy = (Task)typeof(MainWindow).GetMethod("Run", Private)!.Invoke(main, ["", new Func<Task>(() => blocker.Task), false])!;
             Invoke(main, "AutoProxyClick"); editor = await Editor<AutoProxyWindow>();
-            watch.Restart(); ((ComboBox)editor.FindName("Mode")).SelectedIndex = 2;
+            watch.Restart(); ((Button)editor.FindName("VmwareRuleButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var vmware = await Editor<VmwareWindow>(); watch.Stop(); report["vmwareFromAddMenuMs"] = watch.Elapsed.TotalMilliseconds;
             await Until(() => fixture.AdapterEntered > 0);
             Check(!fixture.Adapters.Task.IsCompleted, "Synthetic slow adapter lookup completed unexpectedly.");
@@ -105,7 +105,7 @@ internal static partial class Program
             vmware.Close(); blocker.TrySetResult(); await busy;
             Check(fixture.Saves == 1 && fixture.VmwareWrites == 0, "Opening/cancelling VMware changed configuration.");
             report["passed"] = true; report["version"] = AppReleasePackage.CurrentVersion;
-            report["checks"] = new[] { "cached open while queue and discovery are blocked", "no service RPC to open", "duplicate open suppressed", "all target types switch", "cancel does not save", "save retains path/handoff/quota on 0.1.20", "save does not await discovery", "VMware opens before slow adapter scan", "read-only discovery can be cancelled", "cached VM name retained", "network lookup failure prevents incomplete saves but preserves recovery", "no live service, registry, game or network mutation" };
+            report["checks"] = new[] { "cached open while queue and discovery are blocked", "no service RPC to open", "duplicate open suppressed", "all target types switch", "VMware opens from its own button", "cancel does not save", "save retains path/handoff/quota on 0.1.20", "save does not await discovery", "VMware opens before slow adapter scan", "read-only discovery can be cancelled", "cached VM name retained", "network lookup failure prevents incomplete saves but preserves recovery", "no live service, registry, game or network mutation" };
             await File.WriteAllTextAsync(Path.Combine(Output, "summary.json"), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
             Console.WriteLine(JsonSerializer.Serialize(report));
         } finally {

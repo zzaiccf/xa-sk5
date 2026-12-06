@@ -45,24 +45,27 @@ static void gatewayCapture(HANDLE handle,bool inbound) {
         RouteRule rule{};int action=gatewayRoute(key.src,rule);if(action!=1&&action!=3){count(rule.pid,0,0,length,rule.created);continue;}
         std::shared_ptr<Flow> f;bool fresh=false;
         {std::lock_guard lk(flowMutex);auto it=flows.find(key);
-            if(it!=flows.end()){f=it->second;if(!f->gatewayInterface||!stillBound(*f)||(!f->alive&&GetTickCount64()-f->last>1000)){f->close();if(f->alias)aliases.erase(f->alias);flows.erase(it);f.reset();}}
+            if(it!=flows.end()){f=it->second;if(!f->gatewayInterface||!stillBoundCached(*f)||(!f->alive&&GetTickCount64()-f->last>1000)){f->close();if(f->alias)aliases.erase(f->alias);flows.erase(it);f.reset();}}
             if(!f){
-                if(liveFlowCount.load()>=2048||workers>=256)continue;
+                if(liveFlowCount.load()>=maxLiveFlows||workers>=maxWorkers){++packetMetrics.flowCapHits;continue;}
                 if(protocol==6&&(offset+20>(int)length||!(p[offset+13]&2)))continue;
                 f=std::make_shared<Flow>();f->key=key;f->rule=rule;f->gatewayHost=host;f->gatewayInterface=index;f->address=addr;
-                if(protocol==6){for(unsigned n=0;n<40000;n++){if(++nextAlias>60000)nextAlias=20000;if(!aliases.count(nextAlias)&&!aliasRetired(nextAlias)){f->alias=nextAlias;break;}}if(!f->alias)continue;aliases[f->alias]=f;}
+                if(protocol==6){f->relay=listenPort;for(unsigned n=0;n<40000;n++){if(++nextAlias>60000)nextAlias=20000;if(!aliases.count(nextAlias)&&!aliasRetired(nextAlias)){f->alias=nextAlias;break;}}if(!f->alias)continue;aliases[f->alias]=f;}
+                else f->wake=CreateEventW(nullptr,TRUE,FALSE,nullptr);
                 flows[key]=f;trace(*f,Captured);fresh=true;
             }f->last=GetTickCount64();
         }
         if(!f->alive)continue;
-        if(protocol==6){redirectGuestTcp(*f,p,addr,listenPort);inject(p,addr);}
-        else {size_t size=be16(p.data()+offset+4);if(size<8||offset+size>length)continue;{std::lock_guard lk(f->queueMutex);if(f->queue.size()<128)f->queue.emplace_back(p.begin()+offset+8,p.begin()+offset+size);}if(fresh)spawn([f](){udpWorker(f);});}
+        if(protocol==6){redirectGuestTcp(*f,p,addr,f->relay);inject(p,addr);}
+        else {size_t size=be16(p.data()+offset+4);if(size<8||offset+size>length)continue;
+            enqueueDatagram(*f,p.data()+offset+8,p.data()+offset+size,rule.pid,rule.created,length);
+            if(fresh&&!spawn([f](){udpWorker(f);}))f->close(UdpFailed,ERROR_NOT_ENOUGH_MEMORY);}
     }
 }
 API int Core_ReplaceGatewayRules(const GatewayRule* entries,uint32_t countRules) {
     if(countRules>10||(!entries&&countRules))return 0;std::vector<GatewayRule> next;if(countRules)next.assign(entries,entries+countRules);
     std::set<uint32_t> sources;for(const auto& r:next)if(!r.source||r.blocked>2||!sources.insert(r.source).second||(r.blocked!=1&&(!r.pid||!r.created))||(!r.blocked&&!r.proxy)||(r.blocked==2&&r.proxy))return 0;
-    {std::unique_lock lk(stateMutex);gatewayRules.swap(next);}
+    {std::unique_lock lk(stateMutex);gatewayRules.swap(next);bumpPolicy();}
     std::lock_guard lk(flowMutex);for(auto& [key,f]:flows)if(f->gatewayInterface&&!stillBound(*f))f->close(PolicyClosed);return 1;
 }
 API int Core_GatewayRouteForTest(uint32_t source,uint32_t* proxy){RouteRule r{};int result=gatewayRoute(source,r);if(proxy)*proxy=r.proxy;return result;}
@@ -86,9 +89,9 @@ API int Core_StartGateway(uint32_t network,uint32_t mask,uint32_t host,uint32_t 
     filter="inbound and ifIdx == "+std::to_string(index)+" and (ip or ipv6)";
     gatewayInbound=wdOpen(filter.c_str(),WINDIVERT_LAYER_NETWORK,110,0);if(gatewayInbound==INVALID_HANDLE_VALUE){gatewayError=GetLastError();wdClose(gatewayForward);gatewayForward=INVALID_HANDLE_VALUE;return 0;}
     {std::unique_lock state(stateMutex);gatewayNetwork=network;gatewayMask=mask;gatewayHost=host;gatewayInterface=index;}
-    gatewayError=0;gatewayActive=true;gatewayForwardThread=std::thread([]{try{gatewayCapture(gatewayForward,false);}catch(...){gatewayError=ERROR_UNHANDLED_EXCEPTION;}});gatewayInboundThread=std::thread([]{try{gatewayCapture(gatewayInbound,true);}catch(...){gatewayError=ERROR_UNHANDLED_EXCEPTION;}});return 1;
+    gatewayError=0;gatewayActive=true;bumpPolicy();gatewayForwardThread=std::thread([]{try{gatewayCapture(gatewayForward,false);}catch(...){gatewayError=ERROR_UNHANDLED_EXCEPTION;}});gatewayInboundThread=std::thread([]{try{gatewayCapture(gatewayInbound,true);}catch(...){gatewayError=ERROR_UNHANDLED_EXCEPTION;}});return 1;
 }
-static void stopGateway(){std::lock_guard lk(gatewayLifecycle);if(!gatewayActive.exchange(false))return;
+static void stopGateway(){std::lock_guard lk(gatewayLifecycle);if(!gatewayActive.exchange(false))return;bumpPolicy();
     wdShutdown(gatewayForward,WINDIVERT_SHUTDOWN_RECV);wdShutdown(gatewayInbound,WINDIVERT_SHUTDOWN_RECV);
     if(gatewayForwardThread.joinable())gatewayForwardThread.join();if(gatewayInboundThread.joinable())gatewayInboundThread.join();
     {std::lock_guard flow(flowMutex);for(auto& [key,f]:flows)if(f->gatewayInterface)f->close(PolicyClosed);}

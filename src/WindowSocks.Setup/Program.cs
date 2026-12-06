@@ -83,6 +83,8 @@ internal static partial class Program
             Run("sc.exe", ["description", "WindowSocks", "xa sk5：程序級 SOCKS5 TCP／UDP 代理。"]);
             WindowsProxyService.GrantOwnerControl(startupOwner);
             Run("sc.exe", ["failure", "WindowSocks", "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/60000"]);
+            // Without the flag SCM only restarts after a crash; a stop with an error exit code would leave every flow down.
+            Run("sc.exe", ["failureflag", "WindowSocks", "1"]);
             Run("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=WindowSocks relay"], false);
             foreach (var protocol in new[] { "TCP", "UDP" }) Run("netsh.exe", ["advfirewall", "firewall", "add", "rule", "name=WindowSocks relay", "dir=in", "action=allow", "program=" + Path.Combine(InstallDirectory, "WindowSocks.Service.exe"), "protocol=" + protocol, "profile=any"]);
             report?.Invoke("建立桌面與開始功能表捷徑…");

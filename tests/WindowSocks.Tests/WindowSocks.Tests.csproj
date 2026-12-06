@@ -7,4 +7,5 @@
  <ItemGroup><Compile Include="../../src/WindowSocks.Desktop/DesktopLaunchIntent.cs" Link="Desktop/DesktopLaunchIntent.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../src/WindowSocks.Desktop/ProgramRuleInput.cs" Link="Desktop/ProgramRuleInput.cs"/></ItemGroup>
  <ItemGroup><Compile Include="../../src/WindowSocks.Desktop/ProgramFileImport.cs" Link="Desktop/ProgramFileImport.cs"/></ItemGroup>
+ <ItemGroup><Compile Include="../../src/WindowSocks.Desktop/RowSync.cs" Link="Desktop/RowSync.cs"/><Compile Include="../../src/WindowSocks.Desktop/UiPreferences.cs" Link="Desktop/UiPreferences.cs"/><Compile Include="../../src/WindowSocks.Desktop/UiText.cs" Link="Desktop/UiText.cs"/></ItemGroup>
 </Project>

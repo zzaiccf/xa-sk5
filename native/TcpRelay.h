@@ -1,5 +1,10 @@
 // One bounded queue per direction. A slow writer must not prevent reverse reads.
 // No extra thread, unbounded buffering, or timeout-driven reconnect is introduced.
+// No progress while bytes are queued means the receiver stopped reading (window full). Keepalive
+// detects dead peers, so this only bounds a peer that is alive but not reading: long enough for a
+// game loading screen, short enough to release a wedged connection. Was 5 s, which cut live games.
+constexpr uint32_t defaultRelayStallMs=60000;
+static std::atomic<uint32_t> relayStallLimitMs{defaultRelayStallMs};
 struct TcpRelayBuffer {
     std::array<char,65536> bytes{};
     int begin=0,end=0;
@@ -13,11 +18,13 @@ struct TcpRelayBuffer {
     ~TcpRelayBuffer(){record();}
 };
 static uint32_t tcpPump(std::shared_ptr<Flow> f,SOCKET accepted,SOCKET remote,bool managed,uint32_t& error) {
-    configure_tcp_socket(accepted,65536,5000);configure_tcp_socket(remote,65536,5000);
+    // Data phase: no send/receive timeout, OS buffer autotuning and TCP keepalive on both legs.
+    streamOptions(accepted);streamOptions(remote);
     u_long nonblocking=1;
     if(ioctlsocket(accepted,FIONBIO,&nonblocking)||ioctlsocket(remote,FIONBIO,&nonblocking)){error=WSAGetLastError();return SelectFailed;}
     f->connected=true;trace(*f,Connected);
     TcpRelayBuffer upload,download;
+    TrafficBatch traffic{*f}; // per-process accounting takes stateMutex: coalesce it
     auto receive=[&](SOCKET source,TcpRelayBuffer& buffer,uint32_t eof,uint32_t failure)->uint32_t {
         int n=recv(source,buffer.bytes.data(),(int)buffer.bytes.size(),0);
         if(n>0){buffer.queued(n);f->last=GetTickCount64();return 0;}
@@ -30,21 +37,21 @@ static uint32_t tcpPump(std::shared_ptr<Flow> f,SOCKET accepted,SOCKET remote,bo
         int n=send(destination,buffer.bytes.data()+buffer.begin,buffer.end-buffer.begin,0);
         if(n>0){
             buffer.consumed(n);f->last=GetTickCount64();
-            if(sending){f->sent+=n;count(f->rule.pid,n,0,0,f->rule.created);}
-            else{f->received+=n;count(f->rule.pid,0,n,0,f->rule.created);}
+            if(sending){f->sent+=n;traffic.add(n,0);}
+            else{f->received+=n;traffic.add(0,n);}
             return 0;
         }
         uint32_t code=n==0?WSAECONNRESET:WSAGetLastError();
         if(code==WSAEWOULDBLOCK){++packetMetrics.tcpWouldBlock;return 0;}
         error=code;return sending?SendToProxyFailed:SendToClientFailed;
     };
-    while((active||!managed)&&f->alive&&(!managed||stillBound(*f))&&(!upload.done()||!download.done())) {
-        // Preserve the prior five-second no-progress send limit, independently
-        // for each direction. An idle but empty queue has no send deadline.
-        uint64_t now=GetTickCount64();
-        if((!upload.empty()&&elapsedSince(now,upload.lastProgress)>=5000)||(!download.empty()&&elapsedSince(now,download.lastProgress)>=5000)){
+    while((active||!managed)&&f->alive&&(!managed||stillBoundCached(*f))&&(!upload.done()||!download.done())) {
+        // No-progress send limit, independently for each direction. An idle but empty
+        // queue has no send deadline.
+        uint64_t now=GetTickCount64();const uint64_t stall=relayStallLimitMs.load(std::memory_order_relaxed);
+        if((!upload.empty()&&elapsedSince(now,upload.lastProgress)>=stall)||(!download.empty()&&elapsedSince(now,download.lastProgress)>=stall)){
             ++packetMetrics.tcpStallTimeouts;error=WSAETIMEDOUT;
-            return !upload.empty()&&elapsedSince(now,upload.lastProgress)>=5000?SendToProxyFailed:SendToClientFailed;
+            return !upload.empty()&&elapsedSince(now,upload.lastProgress)>=stall?SendToProxyFailed:SendToClientFailed;
         }
         fd_set read,write;FD_ZERO(&read);FD_ZERO(&write);
         if(upload.readOpen&&upload.empty())FD_SET(accepted,&read);
@@ -54,7 +61,7 @@ static uint32_t tcpPump(std::shared_ptr<Flow> f,SOCKET accepted,SOCKET remote,bo
         timeval timeout{0,200000};int ready=select(0,&read,&write,nullptr,&timeout);
         if(ready<0){error=WSAGetLastError();return SelectFailed;}if(!ready)continue;
         // A policy cancellation during select must not admit another chunk.
-        if(!f->alive||(managed&&(!active||!stillBound(*f))))break;
+        if(!f->alive||(managed&&(!active||!stillBoundCached(*f))))break;
         uint32_t reason;
         if(FD_ISSET(accepted,&read)&&(reason=receive(accepted,upload,ClientEof,ClientReadFailed)))return reason;
         if(FD_ISSET(remote,&read)&&(reason=receive(remote,download,UpstreamEof,UpstreamReadFailed)))return reason;

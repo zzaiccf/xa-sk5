@@ -5,6 +5,7 @@ static uint64_t sandboxDriverFailureSince=0;
 static std::wstring sandboxDriverDetail=L"尚未查詢";
 static std::atomic<bool> sandboxDriverCheckRequested{false};
 static void recordSandboxDriverHealth(int status,uint64_t now){
+    const int before=sandboxIdentityState.load();
     if(status==1){sandboxDriverFailures=0;sandboxDriverFailureSince=0;sandboxIdentityState=1;}
     else {
         if(!sandboxDriverFailures)sandboxDriverFailureSince=now;
@@ -13,6 +14,7 @@ static void recordSandboxDriverHealth(int status,uint64_t now){
         // transient outage; only the control thread confirms a global failure.
         if(sandboxIdentityState==0||sandboxDriverFailures>=3||now-sandboxDriverFailureSince>=15000)sandboxIdentityState=-1;
     }
+    if(sandboxIdentityState.load()!=before)bumpPolicy(); // cached relay bindings re-evaluate at once
 }
 static int checkSandboxDriver(){
     std::lock_guard lk(sandboxHealthMutex);SandboxDevice device;int status=device.compatible()?1:-1;

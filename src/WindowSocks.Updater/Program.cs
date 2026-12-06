@@ -84,6 +84,10 @@ internal static class Program
             }
         }
         void Report(string value) => ReportProgress(new(value));
+        // The worker is elevated and has no window: before a force-stop prompt appears, point the
+        // updater window at it, and keep the complete process list in update.log.
+        WindowSocks.Recovery.ForceStopDialog.StatusSink = Report;
+        WindowSocks.Recovery.ForceStopDialog.LogSink = line => { lock (reportGate) File.AppendAllText(Path.Combine(work, "update.log"), $"{DateTimeOffset.Now:O} {line}\n"); };
         using var cancellation = new CancellationTokenSource();
         using var cancelWatch = new System.Threading.Timer(_ => { try { string file=Path.Combine(work,"cancel");if (File.Exists(file)&&new FileInfo(file).Length>0) cancellation.Cancel(); } catch (ObjectDisposedException) { } catch(IOException){} }, null, 0, 100);
         using var mutex = new Mutex(false, @"Global\WindowSocks.AppUpdate");
@@ -222,7 +226,7 @@ internal static class Program
             catch (Exception recovery) { message += " 回復尚未完成：" + recovery.Message + "；請保留備份，使用「回復上次更新」。"; }
             Report("更新未完成：" + message); AtomicJson(Path.Combine(work, "result.json"), new UpdateResult(false, false, message, backups.ToArray(), DateTimeOffset.Now)); return 1;
         }
-        finally { if (acquired) mutex.ReleaseMutex(); }
+        finally { if (acquired) mutex.ReleaseMutex(); WindowSocks.Recovery.ForceStopDialog.StatusSink = null; WindowSocks.Recovery.ForceStopDialog.LogSink = null; }
     }
     private sealed class InlineProgress(Action<UpdateProgress> report) : IProgress<UpdateProgress> { public void Report(UpdateProgress value) => report(value); }
     private sealed record ServiceRecovery(string Directory, bool WasRunning, InstallFile[] Files);

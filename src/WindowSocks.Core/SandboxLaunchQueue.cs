@@ -14,7 +14,7 @@ public sealed class SandboxLaunchQueue
         Func<Guid, CancellationToken, Task<SandboxStartResult>> launch, IProgress<string>? progress, CancellationToken ct,
         Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
-        if (intervalSeconds is < 1 or > 300) throw new InvalidOperationException("啟動間隔請輸入 1–300 秒。");
+        if (intervalSeconds is < 1 or > 300) throw new InvalidOperationException("批量啟動間隔請輸入 1–300 秒。");
         var ordered = ids.Distinct().ToArray();
         if (ordered.Length == 0) throw new InvalidOperationException("請先選取已準備的沙盒實例。");
         if (Interlocked.CompareExchange(ref running, 1, 0) != 0) throw new InvalidOperationException("已有啟動工作進行中，請等候或取消該工作。");

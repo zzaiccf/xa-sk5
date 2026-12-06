@@ -12,14 +12,21 @@ public partial class GlobalProxyWindow : Window
 {
     private readonly ObservableCollection<RemoteProgram> remotePrograms = new();
     public GlobalProxySettings? Settings { get; private set; }
-    public GlobalProxyWindow(ProxyProfile[] profiles, GlobalProxySettings settings, ProbeResult[]? probes = null)
+    // serviceVersion / remoteBypassSupported are optional: when the caller passes them, the
+    // tooltips name the exact background service needed instead of a generic hint.
+    public GlobalProxyWindow(ProxyProfile[] profiles, GlobalProxySettings settings, ProbeResult[]? probes = null,
+        string? serviceVersion = null, bool? remoteBypassSupported = null)
     {
         InitializeComponent(); EnableGlobalButton.Content = settings.Enabled ? "套用全局設定" : "啟用全局代理";
+        WindowFit.Attach(this);
+        HighContrastFallback.Note(ImpactNote, ImpactText); HighContrastFallback.Text(Error);
         Proxy.ItemsSource = profiles.Select(p => new ProxyNodeDisplay(p, probes?.FirstOrDefault(result => result.ProxyId == p.Id))).ToArray();
         Proxy.SelectedValue = profiles.Any(p => p.Id == settings.ProxyId) ? settings.ProxyId : profiles.FirstOrDefault()?.Id;
         BypassLan.IsChecked = settings.BypassLan;
         BypassRemoteControl.IsChecked = settings.BypassRemoteControl;
         BypassRdHost.IsChecked = settings.RdHostDirect;
+        string remote = "預設讓常用遠端程式及 Windows RDP 的 TCP／UDP 直接連線，避免代理繞路。指定程序代理或封鎖規則仍優先。";
+        BypassRemoteControl.ToolTip = remoteBypassSupported == false ? remote + "\n" + UiText.ServiceVersionRequired("遠端控制直連", new Version(0, 1, 11), serviceVersion) : remote;
         foreach (var path in settings.RemoteControlExecutables) remotePrograms.Add(new(path));
         RemotePrograms.ItemsSource = remotePrograms;
     }
@@ -35,9 +42,9 @@ public partial class GlobalProxyWindow : Window
     private void RemoveRemoteProgram(object sender, RoutedEventArgs e) { if (RemotePrograms.SelectedItem is RemoteProgram program) remotePrograms.Remove(program); }
     private void Confirm(object sender, RoutedEventArgs e)
     {
-        if (Proxy.SelectedItem is not ProxyNodeDisplay p) { Error.Text = "請先選擇代理節點。"; return; }
+        if (Proxy.SelectedItem is not ProxyNodeDisplay p) { Error.Text = "請先選擇節點。"; return; }
         if (p.Profile.ExpiresOn is { } day && day <= DateOnly.FromDateTime(DateTime.Today)) {
-            Error.Text = $"此線路已於 {day:yyyy-MM-dd} 到期，請選擇有效線路。"; return;
+            Error.Text = $"此節點已於 {day:yyyy-MM-dd} 到期，請選擇有效節點。"; return;
         }
         Settings = new() { Enabled = true, ProxyId = p.Id, BypassLan = BypassLan.IsChecked == true, BypassRemoteControl = BypassRemoteControl.IsChecked == true,
             BypassRdHost = BypassRdHost.IsChecked == true, RemoteControlExecutables = RemoteControlBypass.NormalizeCustom(remotePrograms.Select(program => program.Path)) };

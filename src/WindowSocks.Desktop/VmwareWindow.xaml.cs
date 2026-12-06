@@ -31,8 +31,9 @@ public partial class VmwareWindow : Window
     public VmwareWindow(Backend backend, Snapshot snapshot, VmwareAdapter[] adapters, Func<CancellationToken, Task<VmwareAdapter[]>>? loadAdapters = null)
     {
         this.backend = backend; this.adapters = adapters; proxies = snapshot.Proxies; quickSetup = snapshot.SupportsVmwareQuickSetup; localNetworkSupported = snapshot.SupportsVmwareLocalNetwork;
-        options = new[] { new Option("blocked", "未指定 · 已封鎖"), new Option("local", "本地網路") }.Where(o => o.Id != "local" || localNetworkSupported).Concat(proxies.Select(p => { var node = new ProxyNodeDisplay(p, snapshot.Probes.FirstOrDefault(r => r.ProxyId == p.Id)); return new Option(p.Id.ToString(), node.ExitIp + " · " + node.AccountPort); })).ToArray();
+        options = new[] { new Option("blocked", "未指定 · 已封鎖"), new Option("local", "本地網路") }.Where(o => o.Id != "local" || localNetworkSupported).Concat(proxies.Select(p => new Option(p.Id.ToString(), ProxyNodeDisplay.PickerLabelFor(p, snapshot.Probes)))).ToArray();
         InitializeComponent(); Machines.ItemsSource = rows;
+        WindowFit.Attach(this);
         Adapter.ItemsSource = new[] { new NetworkOption("", "自動選擇（建議）") }.Concat(adapters.Select(a => new NetworkOption(a.Id, a.Name + " · " + a.Address))).ToArray();
         var settings = snapshot.Vmware?.Settings ?? new();
         Adapter.SelectedValue = settings.AdapterId;
@@ -40,7 +41,7 @@ public partial class VmwareWindow : Window
         Allocation.SelectedIndex = settings.Machines.Length == 0 || settings.ByStartup ? 1 : 0; PerProxy.Text = settings.PerProxy.ToString();
         OverflowToLocal.IsEnabled = localNetworkSupported;
         OverflowToLocal.IsChecked = localNetworkSupported && (settings.Machines.Length == 0 || settings.OverflowToLocal);
-        if (!localNetworkSupported) OverflowToLocal.ToolTip = "請安裝新版私人測試安裝包以使用本地網路。";
+        if (!localNetworkSupported) OverflowToLocal.ToolTip = UiText.ServiceUpdateRequired("本地網路");
         foreach (var mapping in settings.Machines) {
             rows.Add(new(mapping.VmxPath, string.IsNullOrWhiteSpace(mapping.Name) ? Path.GetFileNameWithoutExtension(mapping.VmxPath) : mapping.Name, mapping.ProxyId, options) { GuestIp = mapping.GuestIp, UseLocalNetwork = mapping.UseLocalNetwork, ByStartup = Allocation.SelectedIndex == 1 });
         }
@@ -60,7 +61,7 @@ public partial class VmwareWindow : Window
             await Capture();
         };
         Closed += (_, _) => { timer.Stop(); lifetime.Cancel(); };
-        Closing += (_, e) => { if (working) e.Cancel = true; };
+        Closing += (_, e) => { if (working) { e.Cancel = true; Status.Text = UiText.BusyClosing; } };
     }
     private async Task LoadAdapters(Func<CancellationToken, Task<VmwareAdapter[]>> load, string savedId)
     {
@@ -82,10 +83,8 @@ public partial class VmwareWindow : Window
     {
         currentState = state;
         hasBackup = state?.HasBackup == true;
-        Save.IsEnabled = quickSetup && state is not null && !capturing && adaptersReady; Restore.IsEnabled = hasBackup && !capturing;
-        Pause.IsEnabled = state is not null && !capturing && (state.Settings.Enabled || state.Settings.PendingPreparation);
-        Adapter.IsEnabled = Add.IsEnabled = Remove.IsEnabled = !hasBackup;
-        Status.Text = !quickSetup ? "請安裝新版私人測試安裝檔，啟用簡化設定流程。" : state?.Detail ?? "服務尚未連線。";
+        RenderButtons();
+        Status.Text = !quickSetup ? UiText.ServiceUpdateRequired("虛擬機簡化設定") : state?.Detail ?? "服務尚未連線。";
         var network = adapters.FirstOrDefault(a => a.Id == state?.Settings.AdapterId);
         NetworkSummary.Text = network is null ? "由程式檢查並選擇可用網路，自動分配客體保留 IP。" : "代理網路：" + network.Name + " · " + network.Address + "；" + string.Join("、", state!.Settings.Machines.Select(m => Path.GetFileNameWithoutExtension(m.VmxPath) + " → " + m.GuestIp));
         foreach (var row in rows) {
@@ -93,8 +92,17 @@ public partial class VmwareWindow : Window
             var current = discovered.FirstOrDefault(v => v.Machine.Path.Equals(row.Path, StringComparison.OrdinalIgnoreCase));
             row.State = state?.Settings.PendingPreparation == true && state.Settings.Machines.Any(m => m.VmxPath.Equals(row.Path, StringComparison.OrdinalIgnoreCase)) ? state.Settings.PreparationError.Length > 0 ? "已儲存 · 準備未完成" : "已儲存 · 等待網路準備" : runtime?.State ?? current?.Detail ?? "尚未配置";
             row.Assigned = runtime?.UseLocalNetwork == true ? "本地網路" : runtime?.ProxyId is { } id && id != Guid.Empty ? options.FirstOrDefault(o => o.Id == id.ToString())?.Label ?? "—" : "—";
-            row.CanSelect = !hasBackup;
+            row.CanSelect = !hasBackup; row.SelectHint = hasBackup ? BackupLockedHint : null;
         }
+    }
+    private void RenderButtons()
+    {
+        var state = currentState;
+        Save.IsEnabled = quickSetup && state is not null && !capturing && !working && adaptersReady; Restore.IsEnabled = hasBackup && !capturing && !working;
+        Pause.IsEnabled = state is not null && !capturing && !working && (state.Settings.Enabled || state.Settings.PendingPreparation);
+        // A saved network backup locks the machine list; say why instead of only greying out.
+        Adapter.IsEnabled = Add.IsEnabled = Remove.IsEnabled = !hasBackup;
+        Adapter.ToolTip = Add.ToolTip = Remove.ToolTip = hasBackup ? BackupLockedHint : null;
     }
     private async void CaptureClick(object sender, RoutedEventArgs e) => await Capture();
     private async Task Capture()
@@ -112,7 +120,7 @@ public partial class VmwareWindow : Window
             }, ct);
             if (ct.IsCancellationRequested) return;
             if (!hasBackup) foreach (var item in discovered) AddMachine(item.Machine, discovered.Length == 1);
-            CaptureSummary.Text = hasBackup ? $"已儲存 {rows.Count} 台虛擬機，可調整連線方式與分配數量。" : discovered.Length == 0 ? "尚未找到虛擬機，可在進階設定手動加入 VMX。" : $"找到 {discovered.Length} 台虛擬機，勾選要代理的視窗。";
+            CaptureSummary.Text = hasBackup ? $"已儲存 {rows.Count} 台虛擬機，可調整連線方式與分配數量。" : discovered.Length == 0 ? "尚未找到虛擬機，可在進階設定手動加入 VMX。" : $"找到 {discovered.Length} 台虛擬機，勾選要代理的虛擬機。";
             var state = await backend.Snapshot([]).WaitAsync(ct);
             if (!ct.IsCancellationRequested) RenderState(state.Vmware);
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -136,7 +144,7 @@ public partial class VmwareWindow : Window
     private VmwareSettings Settings()
     {
         Machines.CommitEdit(); Machines.CommitEdit();
-        if (!int.TryParse(PerProxy.Text, out int count) || count is < 1 or > 10) throw new InvalidOperationException("每個 IP 請設定 1–10 個視窗。");
+        if (!int.TryParse(PerProxy.Text, out int count) || count is < 1 or > 10) throw new InvalidOperationException("每個節點請設定 1–10 台虛擬機。");
         var selected = rows.Where(r => r.Selected).ToArray();
         if (selected.Length == 0) throw new InvalidOperationException("請至少勾選一台虛擬機。");
         return new VmwareSettings { Enabled = true, ByStartup = Allocation.SelectedIndex == 1, PerProxy = count, OverflowToLocal = localNetworkSupported && OverflowToLocal.IsChecked == true, AdapterId = Adapter.SelectedValue as string ?? "",
@@ -144,10 +152,12 @@ public partial class VmwareWindow : Window
     }
     private async Task<bool> Work(string message, Func<Task> action)
     {
-        if (working || capturing) return false; working = true; Status.Text = message; IsEnabled = false;
+        // Keep the window readable and closable (with an explanation) while the service works.
+        if (working || capturing) return false; working = true; Status.Text = message;
+        Body.IsEnabled = false; Save.IsEnabled = Pause.IsEnabled = false;
         try { await action(); RenderState((await backend.Snapshot([])).Vmware); return true; }
         catch (Exception ex) { Status.Text = ex.Message; return false; }
-        finally { working = false; IsEnabled = true; }
+        finally { working = false; Body.IsEnabled = true; if (!lifetime.IsCancellationRequested) RenderButtons(); }
     }
     private async void SaveClick(object sender, RoutedEventArgs e)
     {
@@ -155,7 +165,12 @@ public partial class VmwareWindow : Window
         if (await Work("正在儲存並自動設定，請稍候…", () => backend.SetupVmware(Settings()))) { ConfigurationSaved = true; Close(); }
     }
     private async void PauseClick(object sender, RoutedEventArgs e) => await Work("正在暫停…", backend.PauseVmware);
-    private async void RestoreClick(object sender, RoutedEventArgs e) => await Work("正在回復原網路…", backend.RestoreVmware);
+    private async void RestoreClick(object sender, RoutedEventArgs e)
+    {
+        if (MessageBox.Show(this, "將把所選虛擬機的網路改回原設定，請先關閉這些虛擬機。繼續？", "回復原網路", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await Work("正在回復原網路…", backend.RestoreVmware);
+    }
+    private void CloseClick(object sender, RoutedEventArgs e) => Close();
     private void RemoveClick(object sender, RoutedEventArgs e) { if (hasBackup) return; foreach (var row in Machines.SelectedItems.Cast<Row>().ToArray()) rows.Remove(row); }
     private void AddClick(object sender, RoutedEventArgs e)
     {
@@ -164,6 +179,7 @@ public partial class VmwareWindow : Window
         if (dialog.ShowDialog(this) != true) return;
         try { foreach (string path in dialog.FileNames) AddMachine(VmwareVmx.Read(path)); } catch (Exception ex) { Status.Text = ex.Message; }
     }
+    private const string BackupLockedHint = "已套用代理網路；如需增減虛擬機，請先回復原網路";
     public sealed record Option(string Id, string Label);
     public sealed record NetworkOption(string Id, string Label);
     public sealed class Row(string path, string name, Guid proxyId, Option[] options) : INotifyPropertyChanged
@@ -188,7 +204,8 @@ public partial class VmwareWindow : Window
                 PropertyChanged?.Invoke(this, new(nameof(RouteChoice)));
             }
         }
-        private bool canSelect = true;
+        private bool canSelect = true; private string? selectHint;
+        public string? SelectHint { get => selectHint; set { selectHint = value; PropertyChanged?.Invoke(this, new(nameof(SelectHint))); } }
         private string state = "尚未配置", assigned = "—";
         public bool CanSelect { get => canSelect; set { canSelect = value; PropertyChanged?.Invoke(this, new(nameof(CanSelect))); } }
         public string Assigned { get => assigned; set { assigned = value; PropertyChanged?.Invoke(this, new(nameof(Assigned))); } }

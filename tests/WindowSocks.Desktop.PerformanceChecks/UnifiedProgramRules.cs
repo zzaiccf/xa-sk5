@@ -16,7 +16,7 @@ internal static partial class Program
         foreach (var original in new[] { name, path, pair }) {
             var saved = ExerciseProgramEditor(original, editor => {
                 var mode = (ComboBox)editor.FindName("Mode");
-                Check(mode.Items.Count == 3 && mode.SelectedIndex == 1, "Old process/name/pair rules did not map to one target type.");
+                Check(mode.Items.Count == 2 && mode.SelectedIndex == 1, "Old process/name/pair rules did not map to one target type.");
                 Check(((CheckBox)editor.FindName("SpecifyClient")).IsChecked == (original.Kind == "GameGroup"), "Legacy explicit client option was lost.");
                 Check(((Expander)editor.FindName("ProgramAdvanced")).IsExpanded == (original.Kind == "GameGroup"), "Legacy pair fields were hidden on edit.");
                 mode.SelectedIndex = 0; mode.SelectedIndex = 1;
@@ -50,6 +50,22 @@ internal static partial class Program
             ((TextBox)editor.FindName("ClientPath")).Text = pair.ClientPath;
             SaveProgramEditor(editor);
         });
+        // Only one program rule exists: a different scope must say how many taken-over windows pause.
+        var managed = new InstanceBinding { TargetKey = "process:synthetic", Kind = "Process", Name = "Login.exe", AutoManaged = true, Enabled = true };
+        var scoped = new AutoProxyWindow(name, @"C:\SyntheticMissingEmulator\ldconsole.exe", 2, bindings: [managed]) {
+            ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -5000, Top = -5000
+        };
+        scoped.Show();
+        try {
+            var warning = (FrameworkElement)scoped.FindName("ScopeWarning");
+            Check(warning.Visibility != Visibility.Visible, "Scope warning appeared before anything changed.");
+            ((TextBox)scoped.FindName("Pattern")).Text = "OtherLogin.exe";
+            Check(warning.Visibility == Visibility.Visible && ((TextBlock)scoped.FindName("ScopeWarningText")).Text.Contains("1 個窗口"), "Changing the program scope did not warn about paused windows.");
+            ((TextBox)scoped.FindName("Pattern")).Text = name.Pattern;
+            Check(warning.Visibility != Visibility.Visible, "Restoring the original scope kept the warning.");
+            ((TextBox)scoped.FindName("Pattern")).Text = "OtherLogin.exe"; ((TextBox)scoped.FindName("Pattern")).Text = name.Pattern;
+            Check(((FrameworkElement)scoped.FindName("StatusLine")).Visibility != Visibility.Visible && ((TextBlock)scoped.FindName("Error")).Text.Length == 0, "Idle editor showed progress or error text.");
+        } finally { scoped.Close(); }
         RunProgramFileDrops();
         File.WriteAllText(Path.Combine(Output, "unified-program-rules.json"), System.Text.Json.JsonSerializer.Serialize(new {
             version = AppReleasePackage.CurrentVersion, passed = true,

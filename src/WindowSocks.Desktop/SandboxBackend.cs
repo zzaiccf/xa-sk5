@@ -36,7 +36,7 @@ public partial class Backend
         try {
             foreach (var p in profiles) {
                 await Call<bool>(Command.Create("saveSandbox", p), ct).ConfigureAwait(false);
-                saved++; progress?.Report("已保存 " + p.Name + (p.UseLocalNetwork ? " · 本地網路" : " · 代理線路"));
+                saved++; progress?.Report("已保存 " + p.Name + (p.UseLocalNetwork ? " · 本地網路" : " · 代理節點"));
             }
         } catch (Exception ex) when (ex is not OutOfMemoryException && saved > 0) {
             throw new InvalidOperationException($"已保存 {saved} 個實例，其餘未完成；請重新整理確認後重試。{ex.Message}", ex);
@@ -51,7 +51,7 @@ public partial class Backend
     private async Task PrepareSandboxesCore(SandboxInstanceProfile[] pair, IProgress<string>? progress, CancellationToken ct)
     {
         var state = await SandboxSnapshot(ct).ConfigureAwait(false);
-        if (!state.SupportsSandboxExperience) throw new InvalidOperationException("請先到設定安裝／修復 0.1.30 以上背景服務，再建立遊戲環境。");
+        if (!state.SupportsSandboxExperience) throw new InvalidOperationException(UiText.ServiceVersionRequired("建立遊戲環境", new Version(0, 1, 30), state.Diagnostics.Version));
         SandboxPreparation.ValidateBatch(pair);
         if (state.SandboxInstances.Select(p => p.Id).Concat(pair.Select(p => p.Id)).Distinct().Count() > 10 ||
             state.Bindings.Select(b => b.TargetKey).Concat(pair.Select(p => p.TargetKey)).Distinct().Count() > 10)
@@ -63,8 +63,8 @@ public partial class Backend
             if (state.Bindings.Any(b => b.TargetKey != profile.TargetKey && b.ProxyId == profile.ProxyId) ||
                 state.SandboxInstances.Any(p => p.Id != profile.Id && p.ProxyId == profile.ProxyId) ||
                 state.GlobalProxy.Enabled && state.GlobalProxy.ProxyId == profile.ProxyId)
-                throw new InvalidOperationException(profile.Name + " 的線路已被其他規則使用，請選擇未使用的線路。");
-            if (!state.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("指定線路已移除，請重新選取。");
+                throw new InvalidOperationException(profile.Name + " 的節點已被其他規則使用，請選擇未使用的節點。");
+            if (!state.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("指定的節點已移除，請重新選取。");
         }
         await Task.Run(() => {
             if (!SandboxieRuntime.Installed) throw new InvalidOperationException("請先安裝官方 Sandboxie Plus 1.18.8 x64，再按重新檢查。");
@@ -77,22 +77,28 @@ public partial class Backend
     public async Task<Snapshot> SandboxSnapshot(CancellationToken ct = default)
     {
         var state = await Call<Snapshot>(Command.Create("snapshot", new { }), ct).ConfigureAwait(false);
-        if (!state.SupportsSandboxInstances) throw new InvalidOperationException("桌面沙盒需要 0.1.27 背景服務及核心，請先到設定安裝／修復。");
-        if (!state.SupportsSandboxSafety) throw new InvalidOperationException("桌面沙盒需要 0.1.31 背景服務與原生核心的封包身分保護，請先更新完整元件。");
+        if (!state.SupportsSandboxInstances) throw new InvalidOperationException(SandboxServiceMessage("桌面沙盒", new Version(0, 1, 27), state));
+        if (!state.SupportsSandboxSafety) throw new InvalidOperationException(SandboxServiceMessage("桌面沙盒的封包身分保護", new Version(0, 1, 31), state));
         return state;
     }
     private static void RequireSandboxNetworkSupport(Snapshot state, SandboxInstanceProfile profile)
     {
         if (profile.UseLocalNetwork && !state.SupportsSandboxLocalNetwork)
-            throw new InvalidOperationException("本地網路沙盒需要 0.1.36 背景服務；請更新完整程式與服務後再保存或啟動。");
+            throw new InvalidOperationException(SandboxServiceMessage("本地網路沙盒", new Version(0, 1, 36), state));
     }
+    // Name the required background service; when the service is new enough but the capability
+    // is still missing, the native core needs a repair rather than a newer service.
+    private static string SandboxServiceMessage(string feature, Version required, Snapshot state) =>
+        Version.TryParse(state.Diagnostics.Version.Split(' ')[0], out var current) && current >= required
+            ? $"{feature}需要的原生核心尚未就緒。請到{UiText.RepairPath}修復，現有設定會保留。"
+            : UiText.ServiceVersionRequired(feature, required, state.Diagnostics.Version);
     public async Task PrepareSandbox(SandboxInstanceProfile profile, IProgress<string>? progress, CancellationToken ct)
     {
         var state = await SandboxSnapshot(ct).ConfigureAwait(false);
         RequireSandboxNetworkSupport(state, profile);
         SandboxInstances.Validate(profile);
         if (!SandboxieRuntime.Installed) throw new InvalidOperationException("請先安裝官方 Sandboxie Plus 1.18.8 x64。");
-        if (!profile.UseLocalNetwork && !state.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("找不到指定線路。");
+        if (!profile.UseLocalNetwork && !state.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("找不到指定的節點。");
         await Task.Run(() => { using var runtime = new SandboxieRuntime(); if (runtime.Processes(profile.BoxName).Length > 0) throw new InvalidOperationException("此沙盒仍在執行，請先停止。"); }, ct).ConfigureAwait(false);
         await Task.Run(() => SandboxPreparation.Prepare(profile.SourceLauncherPath, profile, progress, ct), ct);
         await Call<bool>(Command.Create("saveSandbox", profile), ct);
@@ -116,7 +122,7 @@ public partial class Backend
         }
         if (!profile.UseLocalNetwork) {
             var probe = await Call<ProbeResult>(Command.Create("probe", new ProxyRequest(profile.ProxyId)), ct);
-            if (!probe.Ready) throw new InvalidOperationException("線路未通過 TCP／UDP 檢測：" + probe.Message);
+            if (!probe.Ready) throw new InvalidOperationException("節點未通過 TCP／UDP 檢測：" + probe.Message);
         }
         var ticket = await Call<SandboxLaunchTicket>(Command.Create("armSandbox", new SandboxRequest(id)), ct);
         bool handedOff = false;

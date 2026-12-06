@@ -383,7 +383,7 @@ static void r4Checks(){
     flows.clear();aliases.clear();reset();
     Key closed{inet_addr("192.0.2.55"),inet_addr("198.51.100.55"),44000,443,6};
     quarantine(closed,44000,2000);quarantine(closed,44000,1000);
-    require(retiredTuples[closed]==242000&&retiredAliases[44000]==242000,"R4 a late old close must not shorten a newer tuple or alias quarantine");reset();
+    require(retiredTuples[closed].expiry==242000&&retiredAliases[44000]==242000,"R4 a late old close must not shorten a newer tuple or alias quarantine");reset();
 }
 static void r6Checks(uint32_t pid,uint64_t birth){
     reset();Core_SetProxy(910,"127.0.0.1",1080,"","");RouteRule sandbox{pid,910,birth,0,13};
@@ -430,6 +430,317 @@ static void localSandboxChecks(uint32_t pid,uint64_t birth){
     require(policyAction(pid,birth,false,found)==2,"removed direct permission keeps unknown sandbox quarantined");
     sandboxIdentityQuery={};reset();
 }
+// ---- Relay stability (accept loop, fail-fast resets, socket ownership, relay pump, UDP/DNS) ----
+// Loopback sockets and in-process fakes only; no capture handle, driver or system setting.
+static double elapsedMs(std::chrono::steady_clock::time_point start){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
+static bool waitFor(const std::function<bool()>& condition,int ms){auto start=std::chrono::steady_clock::now();while(!condition()){if(elapsedMs(start)>ms)return false;Sleep(5);}return true;}
+static std::pair<SOCKET,SOCKET> tcpPair(){
+    SOCKET l=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");int n=sizeof(a);
+    require(!bind(l,(sockaddr*)&a,n)&&!listen(l,4),"loopback pair listener");getsockname(l,(sockaddr*)&a,&n);
+    SOCKET c=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);require(!connect(c,(sockaddr*)&a,sizeof(a)),"loopback pair connects");
+    SOCKET s=accept(l,nullptr,nullptr);closesocket(l);require(s!=INVALID_SOCKET,"loopback pair accepts");return {c,s};
+}
+static uint32_t lastStage(uint64_t flow){std::lock_guard lk(eventMutex);for(auto it=events.rbegin();it!=events.rend();++it)if(it->flow==flow)return it->stage;return 0;}
+static unsigned sentSoFar(){std::lock_guard lk(sendMutex);return sendCalls;}
+// Minimal SOCKS5 server: no-auth, UDP ASSOCIATE onto one loopback relay socket, CONNECT
+// answered with `connectReply` and then echoed until EOF.
+struct FakeSocks {
+    SOCKET listener=INVALID_SOCKET,relay=INVALID_SOCKET;uint16_t port=0,relayPort=0;uint8_t connectReply;
+    std::atomic<int> associations{0},connects{0};std::atomic<bool> stop{false};std::mutex mutex;std::vector<SOCKET> controls;sockaddr_in peer{};std::thread thread;
+    explicit FakeSocks(uint8_t reply=0):connectReply(reply){
+        sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");int n=sizeof(a);
+        listener=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);require(!bind(listener,(sockaddr*)&a,n)&&!listen(listener,16),"fake SOCKS listens");getsockname(listener,(sockaddr*)&a,&n);port=ntohs(a.sin_port);
+        a.sin_port=0;n=sizeof(a);relay=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);require(!bind(relay,(sockaddr*)&a,n),"fake UDP relay binds");getsockname(relay,(sockaddr*)&a,&n);relayPort=ntohs(a.sin_port);
+        thread=std::thread([this]{while(!stop){
+            fd_set r;FD_ZERO(&r);FD_SET(listener,&r);timeval t{0,50000};if(select(0,&r,nullptr,nullptr,&t)<=0)continue;
+            SOCKET c=accept(listener,nullptr,nullptr);if(c==INVALID_SOCKET)continue;DWORD timeout=3000;setsockopt(c,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));
+            unsigned char b[10];if(recv_n(c,(char*)b,3)!=3||send_all(c,"\x05\x00",2)!=2||recv_n(c,(char*)b,10)!=10){closesocket(c);continue;}
+            unsigned char reply[10]{5,0,0,1,127,0,0,1,0,0};
+            if(b[1]==3){put16(reply+8,relayPort);{std::lock_guard lk(mutex);controls.push_back(c);++associations;}send_all(c,(char*)reply,10);continue;}
+            reply[1]=connectReply;++connects;send_all(c,(char*)reply,10);
+            if(connectReply){closesocket(c);continue;}
+            std::thread([c]{char buf[4096];int got;while((got=recv(c,buf,sizeof(buf),0))>0)send_all(c,buf,got);shutdown(c,SD_SEND);closesocket(c);}).detach();
+        }});
+    }
+    bool receive(std::vector<uint8_t>& payload,uint32_t& target,int ms){
+        fd_set r;FD_ZERO(&r);FD_SET(relay,&r);timeval t{ms/1000,(ms%1000)*1000};if(select(0,&r,nullptr,nullptr,&t)<=0)return false;
+        uint8_t b[2048];int size=sizeof(peer);int n=recvfrom(relay,(char*)b,sizeof(b),0,(sockaddr*)&peer,&size);
+        if(n<10||b[3]!=1)return false;target=word(b+4);payload.assign(b+10,b+n);return true;
+    }
+    void reply(uint32_t source,uint16_t sourcePort,const std::vector<uint8_t>& payload){
+        std::vector<uint8_t> m(10+payload.size());m[3]=1;memcpy(m.data()+4,&source,4);put16(m.data()+8,sourcePort);if(!payload.empty())memcpy(m.data()+10,payload.data(),payload.size());
+        sendto(relay,(char*)m.data(),(int)m.size(),0,(sockaddr*)&peer,sizeof(peer));
+    }
+    void dropControls(){std::lock_guard lk(mutex);for(SOCKET c:controls)closesocket(c);controls.clear();}
+    ~FakeSocks(){stop=true;thread.join();dropControls();closesocket(listener);closesocket(relay);}
+};
+static HANDLE unexpectedOpen(const char*,WINDIVERT_LAYER,INT16,UINT64){throw std::runtime_error("accept recovery must not reopen a healthy capture");}
+static SOCKET acceptFixture(uint16_t& port){
+    SOCKET l=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");int n=sizeof(a);
+    require(!bind(l,(sockaddr*)&a,n)&&!listen(l,SOMAXCONN),"accept fixture listens");u_long nonblocking=1;ioctlsocket(l,FIONBIO,&nonblocking);
+    getsockname(l,(sockaddr*)&a,&n);port=ntohs(a.sin_port);return l;
+}
+static bool resetByAcceptLoop(uint16_t port){ // connections without a relay alias are reset by the loop
+    SOCKET c=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");a.sin_port=htons(port);
+    if(connect(c,(sockaddr*)&a,sizeof(a))){closesocket(c);return false;}
+    DWORD timeout=3000;setsockopt(c,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));char b;int n=recv(c,&b,1,0);int e=WSAGetLastError();closesocket(c);
+    return n==SOCKET_ERROR&&e==WSAECONNRESET;
+}
+static void acceptChecks(){
+    reset();aliases.clear();auto savedOpen=wdOpen;auto savedShutdown=wdShutdown;auto savedClose=wdClose;SOCKET savedListener=listener;
+    wdOpen=unexpectedOpen;wdShutdown=fakeShutdown;wdClose=fakeClose;uint16_t port=0;listener=acceptFixture(port);
+    // A peer that resets before accept() used to end the loop for good.
+    SOCKET early=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");a.sin_port=htons(port);
+    require(!connect(early,(sockaddr*)&a,sizeof(a)),"early fixture connects");linger abort{1,0};setsockopt(early,SOL_SOCKET,SO_LINGER,(char*)&abort,sizeof(abort));closesocket(early);
+    active=true;acceptFailed=false;captureFailed=false;require(startAcceptThread(),"accept loop starts");
+    require(resetByAcceptLoop(port),"a connection without a relay alias is reset at once");
+    require(resetByAcceptLoop(port)&&!acceptFailed&&Core_IsRunning()!=0,"per-connection accept errors must never end the accept loop");
+    // The accept loop alone failed (listener intact): restarted on the same listener and port.
+    active=false;acceptThread.join();active=true;acceptFailed=true;const uint16_t savedPort=listenPort;
+    require(Core_IsRunning()==0&&Core_ReplaceCapture()==1&&Core_IsRunning()!=0&&listenPort==savedPort,"Core_ReplaceCapture restarts a failed accept loop on its listener");
+    require(resetByAcceptLoop(port),"the restarted accept loop serves connections again");
+    closesocket(listener); // the listener itself is gone: the loop must end and say so
+    require(waitFor([]{return acceptFailed.load();},3000)&&Core_IsRunning()==0,"a dead accept loop must report the engine unhealthy");
+    require(Core_ReplaceCapture()==1&&Core_IsRunning()!=0,"Core_ReplaceCapture replaces a dead listener and heals the engine");
+    require(listenPort!=savedPort&&retiredListenerPorts.count(savedPort)&&relayPort(savedPort)&&relayPort(listenPort),"the replaced listener's port stays a relay port, never a direct exemption");
+    require(resetByAcceptLoop(listenPort),"the replacement listener serves connections");
+    // Capture and accept recovery are independent: both are healed by the one call.
+    closesocket(listener);require(waitFor([]{return acceptFailed.load();},3000),"second dead listener is detected");
+    auto savedDivert=divert;wdOpen=recoveryOpen;wdShutdown=recoveryShutdown;wdClose=recoveryClose;recoverySteps.clear();recoveryOpenFails=false;totalPackets=0;received=0;
+    captureFailed=true;const uint16_t secondPort=listenPort;
+    require(Core_ReplaceCapture()==1&&recoverySteps==std::vector<std::string>{"open","shutdown","close"}&&!captureFailed&&!acceptFailed&&listenPort!=secondPort,"a dead listener never prevents replacing a failed capture handle");
+    printf("accept_loop: %llu per-connection/listener errors recorded, loop and listener restored\n",packetMetrics.acceptErrors.load());
+    if(captureThread.joinable())captureThread.join(); // the fake receive ends the replacement loop
+    active=false;if(acceptThread.joinable())acceptThread.join();closesocket(listener);listener=savedListener;divert=savedDivert;
+    listenPort=18000;{std::lock_guard lk(listenerPortMutex);retiredListenerPorts.clear();}
+    wdOpen=savedOpen;wdShutdown=savedShutdown;wdClose=savedClose;acceptFailed=false;captureFailed=false;reset();
+}
+static std::vector<uint8_t> tcpSegment(uint8_t flags,size_t payload,uint32_t seq,uint32_t ack){
+    auto p=packet();p.resize(40+payload,'x');put16(p.data()+2,(uint16_t)p.size());p[33]=flags;
+    uint32_t s=htonl(seq),a=htonl(ack);memcpy(p.data()+24,&s,4);memcpy(p.data()+28,&a,4);return p;
+}
+static void resetChecks(uint32_t pid,uint64_t birth){
+    reset();flows.clear();aliases.clear();WINDIVERT_ADDRESS addr{};addr.IPChecksum=addr.TCPChecksum=1;addr.Network.IfIdx=9;PassThroughBatch out;
+    auto data=tcpSegment(0x18,10,1000,5000);Key key{word(data.data()+12),word(data.data()+16),41001,443,6};
+    Flow keeper; // a live flow keeps the established-flow fast path engaged
+    auto dead=std::make_shared<Flow>();dead->key=key;dead->alias=42100;dead->rule={pid,910,birth,0,0};dead->close(PolicyClosed);flows[key]=dead;aliases[dead->alias]=dead;
+    auto owners=tcpOwner(pid,data);unsigned before=sendCalls;
+    require(processPacket(data,addr,owners,&out)&&out.addresses.empty()&&sendCalls==before+1,"data for a closed relay is answered with a reset, never forwarded");
+    require(lastPacket.size()==40&&word(lastPacket.data()+12)==key.dst&&word(lastPacket.data()+16)==key.src&&be16(lastPacket.data()+20)==443&&be16(lastPacket.data()+22)==41001,"the reset comes from the original remote endpoint");
+    require(lastPacket[33]==0x04&&ntohl(word(lastPacket.data()+24))==5000&&lastAddress.Outbound==0&&lastAddress.Network.IfIdx==9,"the reset carries the acknowledged sequence and is injected inbound");
+    auto ack=tcpSegment(0x10,0,1010,5000);before=sendCalls;
+    require(processPacket(ack,addr,owners,&out)&&sendCalls==before&&out.addresses.empty(),"pure ACK tails of a closed relay stay silently dropped");
+    auto rst=tcpSegment(0x14,10,1010,5000);before=sendCalls;
+    require(processPacket(rst,addr,owners,&out)&&sendCalls==before&&out.addresses.empty(),"a reset is never answered with a reset");
+    // The service's own socket on that tuple (e.g. an upstream dial reusing the port) is never reset or dropped.
+    auto own=tcpOwner(GetCurrentProcessId(),data);before=sendCalls;
+    require(processPacket(data,addr,own,&out)&&sendCalls==before&&out.addresses.size()==1,"the service's own traffic on a retired tuple passes untouched");
+    out.addresses.clear();out.bytes.clear();
+    flows.clear();aliases.clear();before=sendCalls; // quarantined tuple (relay pruned, TIME_WAIT guard)
+    require(processPacket(data,addr,owners,&out)&&out.addresses.empty()&&sendCalls==before+1&&lastPacket[33]==0x04,"data for a quarantined relay tuple is reset, never forwarded");
+    // Another process identity now owns the tuple: no reset; the stale quarantine is forgotten and the
+    // packet is classified for its real owner (no rules here: direct).
+    {std::unique_lock lk(quarantineMutex);retiredTuples[key].birth=birth+1;}before=sendCalls;
+    require(processPacket(data,addr,owners,&out)&&sendCalls==before&&out.addresses.size()==1&&!retiredTuples.count(key),"a tuple reused by another process is classified for its owner, never reset");
+    out.addresses.clear();out.bytes.clear();
+    reset();Core_SetProxy(910,"127.0.0.1",1080,"","");RouteRule rule{pid,910,birth,0,0};Core_ReplacePolicy(&rule,1,L"\0");
+    owners=tcpOwner(pid,data);before=sendCalls;
+    require(processPacket(data,addr,owners,&out)&&out.addresses.empty()&&sendCalls==before+1&&lastPacket[33]==0x04&&flows.empty(),"a managed session that was not relayed from its SYN is reset instead of blackholed");
+    auto syn=tcpSegment(0x02,0,7000,0);owners=tcpOwner(pid,syn);auto hits=packetMetrics.flowCapHits.load();before=sendCalls;
+    workers+=maxWorkers;bool handled=processPacket(syn,addr,owners,&out);workers-=maxWorkers;
+    require(handled&&sendCalls==before+1&&packetMetrics.flowCapHits==hits+1&&flows.empty()&&out.addresses.empty(),"a SYN over the relay cap is counted and reset, never dropped silently or forwarded");
+    require(lastPacket[33]==0x14&&word(lastPacket.data()+24)==0&&ntohl(word(lastPacket.data()+28))==7001,"the cap reset acknowledges the SYN so connect() fails at once");
+    stopping=true;owners=tcpOwner(pid,syn);before=sendCalls;handled=processPacket(syn,addr,owners,&out);stopping=false;
+    require(handled&&sendCalls==before+1&&lastPacket[33]==0x14&&flows.empty()&&out.addresses.empty(),"no relay is admitted while Core_Stop drains workers");
+    rule.blocked=1;Core_ReplacePolicy(&rule,1,L"\0");owners=tcpOwner(pid,syn);before=sendCalls;
+    require(processPacket(syn,addr,owners,&out)&&sendCalls==before&&out.addresses.empty(),"a paused binding still drops its SYN silently (recovers on resume), never resets or forwards it");
+    keeper.close();flows.clear();aliases.clear();reset();
+}
+// A relay keeps the listener port it was redirected to, even after the listener is replaced.
+static void relayPortChecks(uint32_t pid,uint64_t birth){
+    reset();flows.clear();aliases.clear();const uint16_t current=listenPort,old=17777;
+    Core_SetProxy(910,"127.0.0.1",1080,"","");RouteRule rule{pid,910,birth,0,0};Core_ReplacePolicy(&rule,1,L"\0");
+    auto f=std::make_shared<Flow>();f->key={inet_addr("192.0.2.70"),inet_addr("198.51.100.70"),41070,443,6};f->rule=rule;f->alias=42070;f->relay=old;f->last=GetTickCount64();
+    aliases[f->alias]=f;flows[f->key]=f;
+    {std::lock_guard lk(listenerPortMutex);retiredListenerPorts[old]=GetTickCount64()-239000;}
+    prune();{std::lock_guard lk(listenerPortMutex);require(f->alive&&elapsedSince(GetTickCount64(),retiredListenerPorts[old])<5000,"a replaced listener port stays a relay port while a relay uses it");}
+    auto reply=packet();memcpy(reply.data()+12,&f->key.src,4);memcpy(reply.data()+16,&f->key.dst,4);put16(reply.data()+20,old);put16(reply.data()+22,f->alias);reply[33]=0x10;
+    WINDIVERT_ADDRESS addr{};addr.IPChecksum=addr.TCPChecksum=1;OwnerBatch owners;PassThroughBatch out;unsigned before=sendCalls;
+    require(processPacket(reply,addr,owners,&out)&&sendCalls==before+1&&be16(lastPacket.data()+20)==443&&be16(lastPacket.data()+22)==41070,"a relay on a replaced port is still reverse-translated");
+    put16(reply.data()+20,current);before=sendCalls;
+    require(processPacket(reply,addr,owners,&out)&&sendCalls==before&&out.addresses.empty(),"a relay's alias is only translated from its own listener port");
+    auto data=tcpSegment(0x18,4,1,1);memcpy(data.data()+12,&f->key.src,4);memcpy(data.data()+16,&f->key.dst,4);put16(data.data()+20,41070);before=sendCalls;
+    require(processPacket(data,addr,owners,&out)&&sendCalls==before+1&&be16(lastPacket.data()+22)==old,"application packets keep going to the relay's own listener port");
+    f->close();flows.clear();aliases.clear();{std::lock_guard lk(listenerPortMutex);retiredListenerPorts.clear();}reset();
+}
+static std::atomic<unsigned> workersAtShutdown{0};
+static BOOL recordShutdown(HANDLE,WINDIVERT_SHUTDOWN){workersAtShutdown=workers.load();return TRUE;}
+static void stopDrainChecks(){
+    reset();WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);auto savedShutdown=wdShutdown;auto savedClose=wdClose;
+    wdShutdown=recordShutdown;wdClose=fakeClose;divert=(HANDLE)1;active=true;workersAtShutdown=UINT_MAX;
+    require(spawn([]{Sleep(150);}),"stand-in relay worker starts");
+    auto f=std::make_shared<Flow>();f->key={inet_addr("192.0.2.71"),inet_addr("198.51.100.71"),41071,443,17};flows[f->key]=f;
+    retryThread=std::thread(retryLoop);pruneThread=std::thread(pruneLoop);Core_Stop();
+    require(workersAtShutdown==0&&!f->alive&&!stopping&&!active,"Core_Stop lets relay workers release their sockets before capture stops diverting");
+    wdShutdown=savedShutdown;wdClose=savedClose;flows.clear();divert=(HANDLE)1;reset();
+}
+static void ownershipChecks(){
+    auto [a,b]=tcpPair();auto f=std::make_shared<Flow>();f->key.protocol=6;
+    require(f->claim(f->client,a)&&!f->claim(f->client,b),"a flow accepts exactly one application socket");
+    std::thread([&]{f->close(PolicyClosed);}).join();
+    int type=0,size=sizeof(type);
+    require(getsockopt(a,SOL_SOCKET,SO_TYPE,(char*)&type,&size)==0,"closing a flow from another thread must not close the worker's socket handle");
+    auto [c,d]=tcpPair();auto g=std::make_shared<Flow>();g->key.protocol=6;g->claim(g->client,c);DWORD timeout=5000;setsockopt(c,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));
+    auto start=std::chrono::steady_clock::now();std::thread closer([&]{Sleep(100);g->close(PolicyClosed);});char x;int n=recv(c,&x,1,0);closer.join();double waited=elapsedMs(start);
+    require(n<=0&&waited<2000,"closing a flow must interrupt its worker's blocking socket I/O");
+    printf("flow_interrupt: blocked receive released after %.1f ms\n",waited);
+    f->release(f->client);size=sizeof(type);require(getsockopt(a,SOL_SOCKET,SO_TYPE,(char*)&type,&size)==SOCKET_ERROR,"only the owner's release closes the handle");
+    g->release(g->client);closesocket(b);closesocket(d);
+}
+static void pumpChecks(){
+    reset();
+    {auto [client,accepted]=tcpPair();auto [upstream,server]=tcpPair();auto f=std::make_shared<Flow>();f->key.protocol=6;uint32_t error=0,reason=0;
+        std::thread pump([&]{reason=tcpPump(f,accepted,upstream,false,error);});Sleep(100);auto start=std::chrono::steady_clock::now();f->close(PolicyClosed);pump.join();double waited=elapsedMs(start);
+        int keepalive=0,size=sizeof(keepalive);getsockopt(accepted,SOL_SOCKET,SO_KEEPALIVE,(char*)&keepalive,&size);
+        DWORD receiveTimeout=1,sendTimeout=1;size=sizeof(DWORD);getsockopt(upstream,SOL_SOCKET,SO_RCVTIMEO,(char*)&receiveTimeout,&size);size=sizeof(DWORD);getsockopt(accepted,SOL_SOCKET,SO_SNDTIMEO,(char*)&sendTimeout,&size);
+        require(waited<1000,"closing a flow must end its relay pump promptly");
+        require(keepalive==1&&receiveTimeout==0&&sendTimeout==0,"established relay legs use keepalive and no send/receive timeout");
+        for(SOCKET s:{client,accepted,upstream,server})closesocket(s);}
+    // The application writes 4 MiB before reading while the server sends 4 MiB: a stalled
+    // direction must not stop the other (the single blocking pump wedged, then timed out).
+    {auto [client,accepted]=tcpPair();auto [upstream,server]=tcpPair();auto f=std::make_shared<Flow>();f->key.protocol=6;uint32_t error=0,reason=0;
+        DWORD timeout=20000;for(SOCKET s:{client,server}){setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&timeout,sizeof(timeout));}
+        constexpr size_t total=4u<<20;size_t serverGot=0,clientGot=0,clientSent=0;auto start=std::chrono::steady_clock::now();
+        std::thread pump([&]{reason=tcpPump(f,accepted,upstream,false,error);});
+        std::thread serverReader([&]{std::vector<char> b(65536);int n;while((n=recv(server,b.data(),(int)b.size(),0))>0)serverGot+=n;});
+        std::thread serverWriter([&]{std::vector<char> b(65536,'s');size_t sent=0;while(sent<total){int n=send(server,b.data(),(int)(std::min)(b.size(),total-sent),0);if(n<=0)break;sent+=n;}shutdown(server,SD_SEND);});
+        std::vector<char> b(65536,'c');while(clientSent<total){int n=send(client,b.data(),(int)(std::min)(b.size(),total-clientSent),0);if(n<=0)break;clientSent+=n;}
+        shutdown(client,SD_SEND);int n;while((n=recv(client,b.data(),(int)b.size(),0))>0)clientGot+=n;
+        serverWriter.join();serverReader.join();pump.join();double took=elapsedMs(start);
+        require(clientSent==total&&clientGot==total&&serverGot==total&&reason==Closed,"full-duplex transfer must complete while one side is not reading");
+        printf("relay_full_duplex: 2 x 4 MiB in %.1f ms\n",took);
+        for(SOCKET s:{client,accepted,upstream,server})closesocket(s);}
+    // Mirrors RelayDiagnosticsTests (Core_RelayForTest): half-close keeps the response and records both EOFs.
+    {auto [client,accepted]=tcpPair();auto [upstream,server]=tcpPair();uint64_t before=nextEvent.load();uint32_t reason=0;
+        std::thread pump([&]{reason=Core_RelayForTest(accepted,upstream,GetCurrentProcessId(),created(GetCurrentProcessId()));});
+        DWORD timeout=8000;for(SOCKET s:{client,server})setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));
+        char request[7]{},response[8]{},extra;send_all(client,"request",7);shutdown(client,SD_SEND);
+        bool forward=recv_n(server,request,7)==7&&!memcmp(request,"request",7)&&recv(server,&extra,1,0)==0;
+        send_all(server,"response",8);shutdown(server,SD_SEND);
+        bool backward=recv_n(client,response,8)==8&&!memcmp(response,"response",8)&&recv(client,&extra,1,0)==0;pump.join();
+        std::vector<FlowEvent> seen;{std::lock_guard lk(eventMutex);for(const auto& e:events)if(e.sequence>before)seen.push_back(e);}
+        std::vector<uint32_t> stages;for(const auto& e:seen)stages.push_back(e.stage);
+        require(forward&&backward&&reason==Closed&&stages==std::vector<uint32_t>{Captured,Connected,ClientEof,UpstreamEof,Closed}&&seen.back().sent==7&&seen.back().received==8,"half-close relays the response and records both EOFs in order");
+        for(SOCKET s:{client,accepted,upstream,server})closesocket(s);}
+    {auto [client,accepted]=tcpPair();auto [upstream,server]=tcpPair();uint64_t before=nextEvent.load();uint32_t reason=0;
+        std::thread pump([&]{reason=Core_RelayForTest(accepted,upstream,GetCurrentProcessId(),created(GetCurrentProcessId()));});
+        linger abort{1,0};setsockopt(server,SOL_SOCKET,SO_LINGER,(char*)&abort,sizeof(abort));closesocket(server);pump.join();
+        uint32_t error=0;{std::lock_guard lk(eventMutex);for(const auto& e:events)if(e.sequence>before&&e.stage==UpstreamReadFailed)error=e.error;}
+        require(reason==UpstreamReadFailed&&error==WSAECONNRESET,"an upstream reset is recorded as a read failure with its Winsock error");
+        for(SOCKET s:{client,accepted,upstream})closesocket(s);}
+}
+static void tcpWorkerChecks(uint32_t pid,uint64_t birth){
+    reset();active=true;RouteRule rule{pid,910,birth,0,0};
+    auto flowFor=[&](SOCKET accepted){auto f=std::make_shared<Flow>();f->key={inet_addr("192.0.2.40"),inet_addr("198.51.100.40"),41040,443,6};f->rule=rule;f->claim(f->client,accepted);return f;};
+    auto resetSeen=[](SOCKET app){DWORD timeout=3000;setsockopt(app,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));char b;int n=recv(app,&b,1,0);return n==SOCKET_ERROR&&WSAGetLastError()==WSAECONNRESET;};
+    {FakeSocks socks(5);Core_SetProxy(910,"127.0.0.1",socks.port,"","");Core_ReplacePolicy(&rule,1,L"\0");
+        auto [app,accepted]=tcpPair();auto f=flowFor(accepted);auto retries=packetMetrics.dialRetries.load();auto start=std::chrono::steady_clock::now();
+        tcpWorker(f,accepted);double took=elapsedMs(start);
+        require(socks.connects==2&&packetMetrics.dialRetries==retries+1,"a refused SOCKS CONNECT is retried exactly once");
+        require(resetSeen(app)&&took<3000&&lastStage(f->id)==SocksFailed,"a failed proxy handshake resets the application connection at once");
+        require(!f->alive&&f->client==INVALID_SOCKET&&f->upstream==INVALID_SOCKET,"the worker releases both sockets");closesocket(app);}
+    {SOCKET probe=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");int n=sizeof(a);bind(probe,(sockaddr*)&a,n);getsockname(probe,(sockaddr*)&a,&n);closesocket(probe);
+        Core_SetProxy(910,"127.0.0.1",ntohs(a.sin_port),"","");Core_ReplacePolicy(&rule,1,L"\0");
+        auto [app,accepted]=tcpPair();auto f=flowFor(accepted);auto start=std::chrono::steady_clock::now();tcpWorker(f,accepted);
+        require(resetSeen(app)&&elapsedMs(start)<8000&&lastStage(f->id)==DialFailed,"an unreachable proxy resets the application instead of a silent connect timeout");closesocket(app);}
+    {FakeSocks socks(0);Core_SetProxy(910,"127.0.0.1",socks.port,"","");Core_ReplacePolicy(&rule,1,L"\0");
+        auto [app,accepted]=tcpPair();auto f=flowFor(accepted);std::thread worker([&]{tcpWorker(f,accepted);});
+        DWORD timeout=5000;setsockopt(app,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));char echo[4]{};
+        bool echoed=send_all(app,"ping",4)==4&&recv_n(app,echo,4)==4&&!memcmp(echo,"ping",4);
+        shutdown(app,SD_SEND);char tail;int eof=recv(app,&tail,1,0);worker.join();
+        require(echoed&&eof==0&&lastStage(f->id)==Closed,"a relayed connection carries data and closes cleanly on two-way EOF");closesocket(app);}
+    active=false;reset();
+}
+static void udpRelayChecks(uint32_t pid,uint64_t birth){
+    reset();active=true;FakeSocks socks;Core_SetProxy(910,"127.0.0.1",socks.port,"","");RouteRule rule{pid,910,birth,0,0};Core_ReplacePolicy(&rule,1,L"\0");
+    auto f=std::make_shared<Flow>();f->key={inet_addr("192.0.2.20"),inet_addr("198.51.100.20"),41020,27015,17};f->rule=rule;f->wake=CreateEventW(nullptr,TRUE,FALSE,nullptr);f->last=GetTickCount64();
+    std::vector<uint8_t> got,hello{'h','i'};uint32_t target=0;enqueueDatagram(*f,hello.data(),hello.data()+hello.size(),pid,birth,30);
+    auto reassociated=packetMetrics.udpReassociations.load();require(spawn([f]{udpWorker(f);}),"UDP worker starts");
+    require(socks.receive(got,target,3000)&&got==hello&&target==f->key.dst,"a datagram queued before the association reaches the proxy relay");
+    double worst=0,sum=0;
+    for(uint8_t i=0;i<20;i++){std::vector<uint8_t> ping{i};auto start=std::chrono::steady_clock::now();enqueueDatagram(*f,ping.data(),ping.data()+1,pid,birth,29);
+        require(socks.receive(got,target,1000)&&got==ping,"every queued datagram is relayed");double took=elapsedMs(start);worst=(std::max)(worst,took);sum+=took;}
+    require(worst<50,"enqueue must wake the UDP worker instead of waiting for its poll timeout");
+    printf("udp_doorbell: avg %.3f ms, max %.3f ms enqueue-to-relay\n",sum/20,worst);
+    f->last=GetTickCount64()-50000;unsigned before=sentSoFar();socks.reply(f->key.dst,f->key.dp,{'p','u','s','h'});
+    require(waitFor([&]{return sentSoFar()>before;},2000),"an inbound datagram is injected to the application");
+    {std::lock_guard lk(sendMutex);require(lastPacket.size()==32&&word(lastPacket.data()+12)==f->key.dst&&word(lastPacket.data()+16)==f->key.src&&be16(lastPacket.data()+22)==41020&&!memcmp(lastPacket.data()+28,"push",4),"the reply is addressed to the application socket");}
+    require(elapsedSince(GetTickCount64(),f->last.load())<5000,"inbound datagrams keep receive-only UDP flows alive");
+    socks.dropControls(); // a proxy that ends the association's control connection
+    require(waitFor([&]{return socks.associations.load()>=2;},5000)&&f->alive&&packetMetrics.udpReassociations==reassociated+1,"a lost control channel re-associates the same flow");
+    std::vector<uint8_t> again{'a','g','a','i','n'};enqueueDatagram(*f,again.data(),again.data()+again.size(),pid,birth,33);
+    require(socks.receive(got,target,3000)&&got==again,"the re-associated flow keeps relaying");
+    auto start=std::chrono::steady_clock::now();f->close(PolicyClosed);
+    require(waitFor([]{return workers.load()==0;},1000),"closing a UDP flow wakes and ends its worker promptly");
+    printf("udp_close: worker ended %.1f ms after close\n",elapsedMs(start));
+    // Proxied DNS: an unanswered query is re-sent via the other resolver, and the answered flow ends quickly.
+    preferredDns=0;auto dns=std::make_shared<Flow>();dns->key={inet_addr("192.0.2.21"),inet_addr("192.0.2.53"),41053,53,17};dns->rule=rule;dns->wake=CreateEventW(nullptr,TRUE,FALSE,nullptr);dns->last=GetTickCount64();
+    std::vector<uint8_t> query{0x12,0x34,1,0,0,1,0,0,0,0,0,0,'x'};auto fallbacks=packetMetrics.dnsFallbacks.load();
+    enqueueDatagram(*dns,query.data(),query.data()+query.size(),pid,birth,41);require(spawn([dns]{udpWorker(dns);}),"DNS worker starts");
+    require(socks.receive(got,target,3000)&&got==query&&target==inet_addr("1.1.1.1"),"proxied DNS starts with the preferred resolver");
+    require(socks.receive(got,target,4000)&&got==query&&target==inet_addr("8.8.8.8")&&packetMetrics.dnsFallbacks==fallbacks+1,"an unanswered DNS query is re-sent through the fallback resolver");
+    before=sentSoFar();socks.reply(inet_addr("8.8.8.8"),53,{0x12,0x34,0x81,0x80});
+    require(waitFor([&]{return sentSoFar()>before;},2000)&&preferredDns==1u,"the fallback answer is delivered and becomes the preferred resolver");
+    {std::lock_guard lk(sendMutex);require(word(lastPacket.data()+12)==dns->key.dst&&be16(lastPacket.data()+20)==53,"the DNS answer appears to come from the resolver the application asked");}
+    start=std::chrono::steady_clock::now();
+    require(waitFor([]{return workers.load()==0;},5000)&&!dns->alive&&lastStage(dns->id)==IdleExpired,"an answered DNS flow is released within seconds");
+    printf("dns_reap: answered DNS flow released %.0f ms after its answer\n",elapsedMs(start));
+    preferredDns=0;active=false;reset();
+}
+static void reapChecks(){
+    reset();flows.clear();aliases.clear();const uint64_t now=10*3600000ull;
+    auto add=[&](uint8_t protocol,uint16_t dport,uint16_t sport,uint64_t last,uint64_t received){auto f=std::make_shared<Flow>();f->key={inet_addr("192.0.2.1"),inet_addr("198.51.100.1"),sport,dport,protocol};f->gatewayInterface=1;f->last=last;f->received=received;flows[f->key]=f;return f;};
+    auto answered=add(17,53,43001,now-5001,40),waiting=add(17,53,43002,now-5001,0),silent=add(17,53,43003,now-15001,0),game=add(17,27015,43004,now-30000,0);
+    auto relay=add(6,443,43005,now-1800001,0),tuple=add(6,443,43006,now-1800001,0);relay->client=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+    prune(now);
+    require(!answered->alive&&waiting->alive&&!silent->alive&&game->alive,"DNS flows are reaped soon after their answers; other UDP keeps its idle limit");
+    require(relay->alive&&!tuple->alive,"a TCP flow with a live relay is not reaped after 30 idle minutes; one without a relay still is");
+    relay->last=now-21600001;prune(now);require(!relay->alive,"the 6 hour idle backstop still ends a relay");
+    relay->release(relay->client);flows.clear();aliases.clear();reset();
+}
+static unsigned resolverCalls=0;static uint32_t resolverAnswer=0;
+static uint32_t fakeResolver(const char*){++resolverCalls;return resolverAnswer;}
+static void proxyAddressChecks(){
+    auto saved=proxyResolver;proxyResolver=fakeResolver;{std::lock_guard lk(proxyAddressMutex);proxyAddresses.clear();}
+    resolverCalls=0;resolverAnswer=inet_addr("203.0.113.7");
+    require(proxyAddress("203.0.113.9")==inet_addr("203.0.113.9")&&resolverCalls==0,"numeric proxy hosts never use DNS");
+    require(proxyAddress("proxy.example")==resolverAnswer&&proxyAddress("proxy.example")==resolverAnswer&&resolverCalls==1,"a proxy host name is resolved once per TTL");
+    if(GetTickCount64()>proxyAddressTtlMs+proxyAddressRetryMs){
+        {std::lock_guard lk(proxyAddressMutex);auto& e=proxyAddresses["proxy.example"];e.resolvedAt=GetTickCount64()-proxyAddressTtlMs-1;e.attemptedAt=0;}
+        resolverAnswer=0;
+        require(proxyAddress("proxy.example")==inet_addr("203.0.113.7")&&resolverCalls==2,"a failed refresh keeps the last good proxy address");
+        require(proxyAddress("proxy.example")==inet_addr("203.0.113.7")&&resolverCalls==2,"failed refreshes are rate-limited while the old address is used");
+    }
+    if(GetTickCount64()>proxyAddressStaleMs+1000){
+        {std::lock_guard lk(proxyAddressMutex);auto& e=proxyAddresses["proxy.example"];e.ip=inet_addr("203.0.113.7");e.resolvedAt=GetTickCount64()-proxyAddressStaleMs-1;e.attemptedAt=0;}
+        resolverAnswer=0;require(proxyAddress("proxy.example")==0,"a last good proxy address is not used beyond its one hour stale limit");
+        require(proxyAddress("proxy.example")==0,"past the stale limit every dial fails until the name resolves again");
+        resolverAnswer=inet_addr("203.0.113.8");require(proxyAddress("proxy.example")==inet_addr("203.0.113.8"),"a recovered resolver supplies the new address at once");
+    } else printf("proxy_address: stale-limit check skipped (system uptime under one hour)\n");
+    resolverAnswer=0;require(proxyAddress("missing.example")==0,"a host that never resolved still fails");
+    proxyResolver=saved;{std::lock_guard lk(proxyAddressMutex);proxyAddresses.clear();}
+}
+static void boundCacheChecks(uint32_t pid,uint64_t birth){
+    reset();Core_SetProxy(910,"127.0.0.1",1080,"","");RouteRule rule{pid,910,birth,0,0};Core_ReplacePolicy(&rule,1,L"\0");
+    Flow f;f.key={inet_addr("192.0.2.30"),inet_addr("198.51.100.30"),41030,443,6};f.rule=rule;
+    require(stillBoundCached(f)&&stillBoundCached(f),"a routed flow is bound");
+    RouteRule paused=rule;paused.blocked=1;Core_ReplacePolicy(&paused,1,L"\0");
+    require(!stillBoundCached(f),"a policy change invalidates cached bindings immediately");
+    Core_ReplacePolicy(&rule,1,L"\0");require(stillBoundCached(f),"a restored policy is seen immediately");
+    {std::unique_lock lk(stateMutex);rules[0].blocked=1;} // no generation change: only the time bound applies
+    Sleep(boundCacheMs+50);require(!stillBoundCached(f),"cached bindings are re-evaluated within 200 ms");
+    f.close();reset();
+}
 int main(int argc,char** argv){
     try{
         if(argc<2)throw std::runtime_error("Pass the official WinDivert.dll path.");
@@ -439,8 +750,9 @@ int main(int argc,char** argv){
         wdChecksums=fakeChecksums;wdSend=fakeSend;wdSendEx=fakeSendEx;wdRecvEx=fakeRecvEx;divert=(HANDLE)1;
         WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);listenPort=18000;
         uint32_t pid=parentPid();uint64_t birth=created(pid);require(pid&&birth,"live parent identity required");
-        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else throw std::runtime_error("Unknown check");}
-        else {localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);retryChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
+        auto relayChecks=[&]{acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
+        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else throw std::runtime_error("Unknown check");}
+        else {localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
         printf("PASS: %u packet-path assertions; no capture handle opened.\n",checks);WSACleanup();return 0;
     }catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

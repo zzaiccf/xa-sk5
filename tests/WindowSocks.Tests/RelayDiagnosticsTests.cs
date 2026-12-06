@@ -91,6 +91,9 @@ public sealed class RelayDiagnosticsTests
         client.SendBufferSize = 8192; server.ReceiveBufferSize = 1024;
         var before = NativeEngine.ReadRelayPerformance(); Assert.NotNull(before);
         var identity = LdPlayer.Identity(Environment.ProcessId)!.Value;
+        // The production limit is 60 s (keepalive handles dead peers); exercise the same path at 5 s.
+        NativeEngine.Core_SetRelayStallLimitForTest(5000);
+        using var restore = new StallLimitReset();
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var pump = Task.Run(() => NativeEngine.Core_RelayForTest((nuint)accepted.Handle, (nuint)upstream.Handle, (uint)identity.Pid, (ulong)identity.CreatedFileTime));
@@ -185,3 +188,5 @@ public sealed class RelayDiagnosticsTests
         } finally { Directory.Delete(directory, true); }
     }
 }
+
+file sealed class StallLimitReset : IDisposable { public void Dispose() => NativeEngine.Core_SetRelayStallLimitForTest(0); }

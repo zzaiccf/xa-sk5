@@ -32,7 +32,8 @@ public sealed class AutomaticProbeSchedule
         var current = ids.Distinct().ToArray();
         bool changed = source != backend;
         if (changed) {
-            source = backend; generation++; pending.Clear(); queued.Clear(); nextChecks.Clear(); supplements.Clear(); active.Clear(); Paused = false;
+            // A brief service reconnect must not silently undo the user's "pause automatic checks".
+            source = backend; generation++; pending.Clear(); queued.Clear(); nextChecks.Clear(); supplements.Clear(); active.Clear();
         }
         available = current.ToHashSet();
         foreach (var id in queued.Where(id => !available.Contains(id)).ToArray()) { pending.Remove(id); queued.Remove(id); }

@@ -152,23 +152,28 @@ public sealed class GlobalProxyTests : IDisposable
     [Fact] public void HealthGraceRequiresPriorSuccessAndExpiresWithoutAllowingFirstFailedCheck()
     {
         var now = DateTimeOffset.UtcNow;
-        var failure = new ProbeResult(Guid.NewGuid(), true, true, true, false, "198.51.100.1", null, 10, "UDP failed", now);
+        var udpOnly = new ProbeResult(Guid.NewGuid(), true, true, true, false, "198.51.100.1", null, 10, "UDP failed", now);
+        var failure = udpOnly with { Tcp = false, TcpExit = null, TcpFailure = ProbeFailureKind.Hard, Message = "node unreachable" };
         Assert.False(ProxyHealth.CanRoute(failure, null, 1, now));
         Assert.True(ProxyHealth.CanRoute(failure, now.AddSeconds(-60), 1, now));
         Assert.False(ProxyHealth.CanRoute(failure, now.AddSeconds(-60), 2, now));
         Assert.False(ProxyHealth.CanRoute(failure, now - ProbeTiming.HealthValidity, 1, now));
-        Assert.True(ProxyHealth.CanRoute(failure with { Udp = true }, null, 0, now));
-        Assert.False(ProxyHealth.CanRoute(failure with { Udp = true, At = now - ProbeTiming.HealthValidity }, null, 0, now));
+        // A UDP-only failure never opens quarantine on a first check, but never stops a verified TCP session either.
+        Assert.False(ProxyHealth.CanRoute(udpOnly, null, 1, now));
+        Assert.True(ProxyHealth.CanRoute(udpOnly, now.AddSeconds(-60), 2, now));
+        Assert.True(ProxyHealth.CanRoute(udpOnly with { Udp = true }, null, 0, now));
+        Assert.False(ProxyHealth.CanRoute(udpOnly with { Udp = true, At = now - ProbeTiming.HealthValidity }, null, 0, now));
     }
     [Fact] public void ReducedProbeFrequencyDoesNotBlockHealthySessionsAtOldThreeMinuteCutoff()
     {
         var successAt = DateTimeOffset.UtcNow;
         var success = new ProbeResult(Guid.NewGuid(), true, true, true, true, "198.51.100.1", "198.51.100.1", 10, "OK", successAt);
         Assert.True(ProxyHealth.CanRoute(success, successAt, 0, successAt.AddMinutes(30)));
-        var failure = success with { Udp = false, At = successAt.AddMinutes(30) };
+        var failure = success with { Tcp = false, Udp = false, TcpExit = null, UdpExit = null, TcpFailure = ProbeFailureKind.Hard, At = successAt.AddMinutes(30) };
         Assert.True(ProxyHealth.CanRoute(failure, successAt, 1, successAt.AddMinutes(35)));
         Assert.False(ProxyHealth.CanRoute(failure, successAt, 2, successAt.AddMinutes(35)));
         Assert.False(ProxyHealth.CanRoute(failure, successAt, 1, successAt + ProbeTiming.HealthValidity));
+        Assert.True(ProxyHealth.CanRoute(success with { Udp = false, At = successAt.AddMinutes(30) }, successAt, 2, successAt.AddMinutes(35)));
     }
     [Fact] public async Task GlobalHealthCheckResolvesStunAtProxyWithoutDependingOnQuarantinedSystemDns()
     {

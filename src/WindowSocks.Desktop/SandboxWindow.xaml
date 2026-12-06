@@ -1,4 +1,4 @@
-<Window x:Class="WindowSocks.Desktop.SandboxWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Style="{StaticResource {x:Type Window}}" Title="桌面沙盒多開" Width="960" Height="740" MinWidth="800" MinHeight="630" WindowStartupLocation="CenterOwner" AllowDrop="True" PreviewDragOver="DragOverFile" PreviewDrop="DropFile">
+<Window x:Class="WindowSocks.Desktop.SandboxWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Style="{StaticResource {x:Type Window}}" Title="桌面沙盒多開" Width="960" Height="740" MinWidth="760" MinHeight="480" WindowStartupLocation="CenterOwner" AllowDrop="True" PreviewDragOver="DragOverFile" PreviewDrop="DropFile">
  <Grid Margin="26"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <StackPanel Margin="0,0,0,18"><TextBlock Text="新增遊戲與沙盒多開" FontSize="24" FontWeight="SemiBold"/><TextBlock Text="選遊戲 → 新增實例 → 各選代理或本地網路 → 準備並啟動。支援 1–10 個實例。" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/></StackPanel>
   <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel>
@@ -9,7 +9,7 @@
     <DockPanel><Button DockPanel.Dock="Right" Content="選擇檔案" Click="Browse" Margin="10,0,0,0"/><TextBox x:Name="SourcePath" TextChanged="SourceChanged"/></DockPanel>
     <CheckBox x:Name="YongCompatibility" Content="套用 YongOrigin 相容設定" Margin="0,12,0,0" Checked="CompatibilityChanged" Unchecked="CompatibilityChanged"/>
     <TextBlock x:Name="CompatibilityHint" Text="辨識到 YongOrigin 時自動建議相容設定；每個環境使用固定且不同的裝置識別。" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,5,0,0"/>
-    <TextBlock Text="2. 每個實例選擇代理線路或本地網路" Style="{StaticResource FieldLabel}" Margin="0,15,0,5"/>
+    <TextBlock Text="2. 每個實例選擇節點或本地網路" Style="{StaticResource FieldLabel}" Margin="0,15,0,5"/>
     <ScrollViewer MaxHeight="210" VerticalScrollBarVisibility="Auto"><ItemsControl x:Name="LineAssignments"><ItemsControl.ItemTemplate><DataTemplate>
      <Grid Margin="0,3"><Grid.ColumnDefinitions><ColumnDefinition Width="145"/><ColumnDefinition Width="205"/><ColumnDefinition/></Grid.ColumnDefinitions>
       <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" VerticalAlignment="Center" Margin="0,0,12,0"/>
@@ -22,19 +22,20 @@
     <CheckBox x:Name="SimulateAdmin" Content="模擬管理員相容模式（適用需要管理員權限的登入器）" Margin="0,0,0,12"/>
     <TextBlock Text="每個實例各有一份遊戲副本，完成後不必重建。可取消並接續；原始遊戲不變。重新準備環境前，請先停止此遊戲的所有實例。" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}" Margin="0,10,0,0"/>
    </StackPanel></Border>
-   <WrapPanel Margin="0,16,0,8"><TextBlock Text="批量間隔" VerticalAlignment="Center"/><TextBox x:Name="LaunchInterval" Text="10" Width="55" Margin="8,0"/><TextBlock Text="秒（上一個完成後再等候）" VerticalAlignment="Center"/></WrapPanel>
-   <WrapPanel Margin="0,0,0,12"><Button x:Name="StartSelectedButton" Content="啟動選取實例" Click="StartSelected"/><Button x:Name="StartAllButton" Content="批量啟動此遊戲" Click="StartAll"/><Button x:Name="StopButton" Content="停止選取實例" Click="StopSelected"/><Button Content="移除實例／儲存空間" Click="ManageStorage"/><Button Content="重新整理" Click="RefreshClick"/></WrapPanel>
-   <TextBlock Text="準備完成後，也可回到「規則管理」右鍵實例 → 啟動。已在執行的實例會略過；遊戲帳密仍在遊戲視窗輸入。" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,10"/>
-   <DataGrid x:Name="Instances" Height="190" SelectionMode="Single" IsReadOnly="True"><DataGrid.RowStyle><Style TargetType="DataGridRow"><Setter Property="ToolTip" Value="{Binding Detail}"/></Style></DataGrid.RowStyle><DataGrid.Columns>
+   <WrapPanel Margin="0,16,0,4"><TextBlock Text="批量啟動間隔（秒）" VerticalAlignment="Center"/><TextBox x:Name="LaunchInterval" Width="55" Margin="8,0" TextAlignment="Center" MaxLength="3" LostFocus="IntervalLostFocus" KeyDown="IntervalKeyDown" ToolTip="1–300 秒；所有批量啟動共用此設定"/><TextBlock Text="上一個實例完成後再等候；會記住此設定" VerticalAlignment="Center" Foreground="{StaticResource Muted}"/></WrapPanel>
+   <TextBlock x:Name="IntervalError" Foreground="#C75353" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,4" Visibility="Collapsed"/>
+   <WrapPanel Margin="0,0,0,12"><Button x:Name="StartSelectedButton" Content="啟動選取實例" Click="StartSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在下方清單選取實例"/><Button x:Name="StartAllButton" Content="批量啟動此遊戲" Click="StartAll"/><Button x:Name="StopButton" Content="停止選取實例" Click="StopSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在下方清單選取實例"/><Button Content="移除實例／儲存空間" Click="ManageStorage"/><Button Content="重新整理" Click="RefreshClick"/></WrapPanel>
+   <TextBlock Text="準備完成後，也可回到「規則管理」右鍵實例 → 啟動。已在執行的實例會略過；遊戲帳密仍在遊戲窗口輸入。" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,10"/>
+   <DataGrid x:Name="Instances" Height="190" SelectionMode="Single" IsReadOnly="True" SelectionChanged="InstanceSelectionChanged"><DataGrid.RowStyle><Style TargetType="DataGridRow"><Setter Property="ToolTip" Value="{Binding Detail}"/></Style></DataGrid.RowStyle><DataGrid.Columns>
     <DataGridTextColumn Header="實例" Binding="{Binding Profile.Name}" Width="140" ElementStyle="{StaticResource CellText}"/>
-    <DataGridTextColumn Header="網路模式／線路／出口" Binding="{Binding Line}" Width="2*" ElementStyle="{StaticResource CellText}"/>
+    <DataGridTextColumn Header="網路模式／節點／實際 IP" Binding="{Binding Line}" Width="2*" ElementStyle="{StaticResource CellText}"/>
     <DataGridTextColumn Header="狀態" Binding="{Binding State}" Width="1.3*" ElementStyle="{StaticResource CellText}"/>
     <DataGridTextColumn Header="成員" Binding="{Binding Members}" Width="55" ElementStyle="{StaticResource CellText}"/>
    </DataGrid.Columns></DataGrid>
   </StackPanel></ScrollViewer>
   <StackPanel Grid.Row="2" Margin="0,16,0,0">
-   <WrapPanel><Button x:Name="PrepareButton" Content="3. 準備環境／保存" Style="{StaticResource PrimaryButton}" Click="Prepare"/><Button x:Name="SaveNetworkButton" Content="保存網路選擇" Click="SaveNetwork"/><Button x:Name="CancelWork" Content="取消目前工作" Click="CancelPreparation" IsEnabled="False"/><Button Content="關閉" Click="CloseWindow"/></WrapPanel>
-   <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0"><TextBlock x:Name="ProgressText" TextWrapping="Wrap"/></ScrollViewer>
+   <WrapPanel><Button x:Name="PrepareButton" Content="3. 準備環境／保存" Style="{StaticResource PrimaryButton}" Click="Prepare"/><Button x:Name="SaveNetworkButton" Content="保存網路選擇" Click="SaveNetwork"/><Button x:Name="CancelWork" Content="取消目前工作" Click="CancelPreparation" IsEnabled="False"/><Button Content="關閉" Click="CloseWindow" IsCancel="True"/></WrapPanel>
+   <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0"><TextBlock x:Name="ProgressText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/></ScrollViewer>
   </StackPanel>
  </Grid>
 </Window>

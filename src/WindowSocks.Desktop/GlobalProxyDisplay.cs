@@ -24,7 +24,19 @@ public sealed record GlobalProxyDisplay
     public string LanPolicy { get; init; } = "";
     public string Detail { get; init; } = "";
 
-    public static GlobalProxyDisplay From(Snapshot current, bool online, Snapshot? lastConnected = null)
+    public static GlobalProxyDisplay From(Snapshot current, bool online, Snapshot? lastConnected = null) =>
+        Themed(Compose(current, online, lastConnected), System.Windows.Forms.SystemInformation.HighContrast);
+
+    // Under Windows High Contrast the banner uses the system text/background colours instead of
+    // the brand tints, which would otherwise ignore the user's theme. The normal look is unchanged.
+    public static GlobalProxyDisplay Themed(GlobalProxyDisplay display, bool highContrast)
+    {
+        if (!highContrast) return display;
+        static string Hex(System.Drawing.Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+        return display with { Foreground = Hex(System.Drawing.SystemColors.WindowText), Background = Hex(System.Drawing.SystemColors.Window), Border = Hex(System.Drawing.SystemColors.WindowFrame) };
+    }
+
+    private static GlobalProxyDisplay Compose(Snapshot current, bool online, Snapshot? lastConnected)
     {
         bool connected = online && current.Diagnostics.ServiceOnline;
         var source = connected ? current : lastConnected;
@@ -46,7 +58,7 @@ public sealed record GlobalProxyDisplay
             Detail = connected ? current.GlobalProxyStatus : "背景服務未連線，無法確認目前代理與封鎖狀態。" + (enabled ? "顯示上次連線取得的節點資料。" : "")
         };
         if (!connected) return Warning(result with {
-            Title = "全局狀態未確認", Hint = enabled ? "背景服務未連線；以下為上次線路資料，當前狀態未確認。" : "背景服務未連線，請重新連線後確認。",
+            Title = "全局狀態未確認", Hint = enabled ? "背景服務未連線；以下為上次節點資料，當前狀態未確認。" : "背景服務未連線，請重新連線後確認。",
             RemotePolicy = enabled ? $"遠控直連：上次{(settings!.BypassRemoteControl ? "開啟" : "關閉")}" : "遠控直連：未確認",
             LanPolicy = enabled ? $"區網直連：上次{(settings!.BypassLan ? "開啟" : "關閉")}" : "區網直連：未確認"
         });
@@ -62,7 +74,7 @@ public sealed record GlobalProxyDisplay
             result = result with { RemotePolicy = $"{result.RemotePolicy} · Host {host}" };
         }
         if (!engine) return Warning(result with { Title = "全局尚未生效", Hint = "全局設定已開啟，代理核心尚未執行。" });
-        if (profile is null) return Warning(result with { Title = "全局代理受阻", Hint = "找不到指定節點，請重新選擇線路。" });
+        if (profile is null) return Warning(result with { Title = "全局代理受阻", Hint = "找不到指定節點，請重新選擇節點。" });
 
         // Compatibility with 0.1.9–0.1.18 services. Match the complete state prefix,
         // including the node name, rather than mistaking a name for a routing result.
@@ -72,13 +84,13 @@ public sealed record GlobalProxyDisplay
             if (current.GlobalProxyStatus.StartsWith(prefix + "代理執行中 · ", StringComparison.Ordinal)) routing = true;
             else if (current.GlobalProxyStatus.StartsWith(prefix + "代理未通過檢測，外網保持封鎖 · ", StringComparison.Ordinal)) routing = false;
         }
-        if (routing is null) return Warning(result with { Title = "全局狀態未確認", Hint = "已開啟全局設定，尚未確認線路狀態。" });
+        if (routing is null) return Warning(result with { Title = "全局狀態未確認", Hint = "已開啟全局設定，尚未確認節點狀態。" });
         if (!routing.Value) return result with {
             Title = "全局外網已封鎖", Hint = "節點檢測未通過，其餘外網保持封鎖。",
             Foreground = "#B5473C", Background = "#FFF3F1", Border = "#F3CCC6"
         };
         return result with {
-            Title = "全局代理中", Hint = "其餘 IPv4 TCP／UDP 使用此線路；指定窗口規則優先。",
+            Title = "全局代理中", Hint = "其餘 IPv4 TCP／UDP 使用此節點；指定窗口規則優先。",
             Foreground = "#218552", Background = "#EDF8F1", Border = "#BFE3CD"
         };
     }

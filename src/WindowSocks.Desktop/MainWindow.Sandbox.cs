@@ -9,10 +9,18 @@ namespace WindowSocks.Desktop;
 public partial class MainWindow
 {
     private SandboxLaunchWindow? sandboxLaunchWindow;
+    // Batch launches share one remembered interval (edited in 桌面沙盒多開). Bind the toolbar
+    // button to SandboxBatchLabel and refresh it when SandboxBatchLabelChanged is raised.
+    public static int SandboxLaunchIntervalSeconds => UiPreferences.Current.SandboxLaunchIntervalSeconds;
+    public string SandboxBatchLabel => $"批量啟動沙盒（{SandboxLaunchIntervalSeconds} 秒）";
+    public event EventHandler? SandboxBatchLabelChanged;
     private async Task OpenSandbox(string initialPath = "")
     {
+        int interval = SandboxLaunchIntervalSeconds;
         var dialog = new SandboxWindow(backend, snapshot ?? backend.EditorState, initialPath) { Owner = this };
-        dialog.ShowDialog(); await Refresh(false, skipDiscovery: true);
+        dialog.ShowDialog();
+        if (interval != SandboxLaunchIntervalSeconds) SandboxBatchLabelChanged?.Invoke(this, EventArgs.Empty);
+        await Refresh(false, skipDiscovery: true);
     }
     private async void SandboxClick(object sender, RoutedEventArgs e)
     {
@@ -27,7 +35,7 @@ public partial class MainWindow
         if (sandboxLaunchWindow is { IsVisible: true, Finished: false }) { sandboxLaunchWindow.Activate(); return; }
         if (profiles.Length == 0) { StatusText.Text = "請先從桌面沙盒多開準備遊戲環境。"; return; }
         sandboxLaunchWindow?.Close();
-        sandboxLaunchWindow = new SandboxLaunchWindow(backend, profiles, 10) { Owner = this };
+        sandboxLaunchWindow = new SandboxLaunchWindow(backend, profiles, SandboxLaunchIntervalSeconds) { Owner = this };
         sandboxLaunchWindow.Show();
     }
     private void StartRuleClick(object sender, RoutedEventArgs e) {
@@ -42,6 +50,9 @@ public partial class MainWindow
     private async void StopSandboxRuleClick(object sender, RoutedEventArgs e) {
         var profiles = SelectedContextSandboxes();
         if (profiles.Length == 0 || backend.SandboxLaunchBusy) return;
+        string names = string.Join("、", profiles.Take(5).Select(p => "「" + p.Name + "」")) + (profiles.Length > 5 ? $" 等 {profiles.Length} 個實例" : "");
+        if (MessageBox.Show(this, $"將結束{names}內所有遊戲程序，未存檔進度會遺失。確定停止？", "停止實例",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         await Run("正在停止選取實例…", async () => { foreach (var profile in profiles) await backend.StopSandbox(profile.Id); await Refresh(false, skipDiscovery: true); });
     }
 }

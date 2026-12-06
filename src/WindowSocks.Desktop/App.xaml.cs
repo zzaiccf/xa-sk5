@@ -35,6 +35,15 @@ public partial class App : Application
         })), null, Timeout.Infinite, false);
         // A control panel has no GPU-intensive content; software rendering also works over remote desktops.
         System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        DispatcherUnhandledException += (_, args) => {
+            try {
+                System.IO.Directory.CreateDirectory(UpdatePaths.UserData);
+                System.IO.File.AppendAllText(System.IO.Path.Combine(UpdatePaths.UserData, "ui-error.log"), $"{DateTimeOffset.Now:O} {args.Exception}{Environment.NewLine}");
+            } catch (Exception) { }
+            if (args.Exception is OutOfMemoryException) return;
+            args.Handled = true;
+            MessageBox.Show(MainWindow, "操作未完成：" + args.Exception.Message + "\n\n代理服務不受影響；詳細資訊已記錄在 ui-error.log。", "xa sk5", MessageBoxButton.OK, MessageBoxImage.Warning);
+        };
         WindowsShortcuts.SetCurrentAppId();
         base.OnStartup(e);
     }

@@ -65,7 +65,20 @@ internal sealed class SetupWizardForm : Form
         };
         back.Click += (_, _) => ShowPage(page == Page.Ready ? Page.Welcome : Page.Ready);
         cancel.Click += (_, _) => Close();
-        FormClosing += (_, e) => { if (page == Page.Installing) e.Cancel = true; };
+        FormClosing += (_, e) => {
+            if (page != Page.Installing) return;
+            e.Cancel = true;
+            if (e.CloseReason == CloseReason.UserClosing)
+                MessageBox.Show(this, "安裝進行中，完成後才能關閉。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
+        // A disabled flat button draws grey text on the brand blue, which is unreadable;
+        // keep white text on a muted blue while installing so "安裝中…" stays legible.
+        next.Paint += (_, e) => {
+            if (next.Enabled || SystemInformation.HighContrast) return;
+            using var fill = new SolidBrush(next.BackColor); e.Graphics.FillRectangle(fill, next.ClientRectangle);
+            TextRenderer.DrawText(e.Graphics, next.Text, next.Font, next.ClientRectangle, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        };
+        if (SystemInformation.HighContrast) { next.FlatStyle = FlatStyle.System; next.UseVisualStyleBackColor = true; }
         openLog.LinkClicked += (_, _) => {
             if (logPath is null) return;
             try { Process.Start(new ProcessStartInfo(logPath) { UseShellExecute = true })?.Dispose(); }
@@ -89,12 +102,13 @@ internal sealed class SetupWizardForm : Form
         if (showActivity) activity.BringToFront(); else overview.BringToFront();
         heading.Text = value == Page.Welcome ? "歡迎使用 xa sk5" : "準備安裝";
         introduction.Text = value == Page.Welcome
-            ? "按「下一步」確認安裝位置，再開始安裝。\r\n\r\n安裝時會顯示進度與紀錄，完成後可直接啟動 xa sk5。"
+            ? "按「下一步」查看安裝位置與內容，再開始安裝。\r\n\r\n安裝時會顯示進度與紀錄，完成後可直接啟動 xa sk5。"
             : $"安裝位置\r\n{Program.SetupInstallDirectory}\r\n\r\n將安裝主程式、背景代理服務及桌面／開始功能表捷徑。\r\n保留既有代理與開機啟動設定；首次安裝預設開機啟動。\r\n\r\n如已有代理服務執行中，安裝時會短暫重啟服務。";
         back.Visible = value is Page.Ready or Page.Failed;
         cancel.Text = value == Page.Complete ? "完成" : value == Page.Failed ? "關閉" : "取消";
         next.Text = value switch { Page.Welcome => "下一步", Page.Ready => "開始安裝", Page.Installing => "安裝中…", Page.Complete => "啟動 xa sk5", _ => "重試安裝" };
         next.Enabled = cancel.Enabled = value != Page.Installing;
+        if (!SystemInformation.HighContrast) next.BackColor = value == Page.Installing ? Color.FromArgb(72, 90, 140) : Color.FromArgb(53, 99, 233);
         status.ForeColor = value == Page.Failed ? Color.FromArgb(178, 52, 52) : Color.FromArgb(31, 43, 66);
     }
 

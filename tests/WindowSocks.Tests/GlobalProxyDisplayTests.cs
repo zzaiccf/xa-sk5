@@ -74,4 +74,13 @@ public sealed class GlobalProxyDisplayTests
         profile.ExpiresOn = null;
         Assert.Empty(ProxyExpiryNotice.Collect(state, date));
     }
+    [Fact] public void HighContrastReplacesBrandTintsWithSystemColoursOnly()
+    {
+        var normal = GlobalProxyDisplay.From(State(engine: false), true);
+        Assert.Same(normal, GlobalProxyDisplay.Themed(normal, false));
+        var contrast = GlobalProxyDisplay.Themed(normal, true);
+        Assert.Equal(normal.Title, contrast.Title);
+        Assert.NotEqual("#A36D14", contrast.Foreground);
+        Assert.Matches("^#[0-9A-F]{6}$", contrast.Foreground); Assert.Matches("^#[0-9A-F]{6}$", contrast.Background);
+    }
 }

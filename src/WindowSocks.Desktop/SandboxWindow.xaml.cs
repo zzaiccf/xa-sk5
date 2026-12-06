@@ -43,6 +43,8 @@ public partial class SandboxWindow : Window
     public SandboxWindow(Backend backend, Snapshot state, string initialPath = "")
     {
         this.backend = backend; this.state = state; InitializeComponent();
+        WindowFit.Attach(this); HighContrastFallback.Text(IntervalError);
+        LaunchInterval.Text = UiPreferences.Current.SandboxLaunchIntervalSeconds.ToString();
         LineAssignments.ItemsSource = assignments;
         SourcePath.Text = Path.IsPathFullyQualified(initialPath) ? initialPath : state.SandboxInstances.FirstOrDefault()?.SourceLauncherPath ?? "";
         var pair = CurrentProfiles(); LoadAssignments();
@@ -97,8 +99,8 @@ public partial class SandboxWindow : Window
             return new InstanceRow(p, p.UseLocalNetwork ? "本地網路 · 共用本機出口 · 略過全局代理" : $"{line?.Name} · {line?.Port} · {exit}", status?.State ?? "未啟動", status?.Processes.Length ?? 0,
                 status?.Detail + (status?.Network is { } network ? $"\n沙盒 TCP：{network.TcpExit} · UDP：{network.UdpExit} · 直接 DNS：{(network.DirectDns ? "通過" : "未通過")}" : ""));
         }).ToArray();
-        Instances.ItemsSource = rows; Instances.SelectedItem = rows.FirstOrDefault(r => r.Profile.Id == selected) ?? rows.FirstOrDefault();
-        UpdateAssignmentButtons();
+        Instances.ItemsSource = rows; Instances.SelectedItem = rows.FirstOrDefault(r => r.Profile.Id == selected);
+        UpdateAssignmentButtons(); UpdateSelectionButtons();
     }
     private async Task RefreshState()
     {
@@ -112,7 +114,6 @@ public partial class SandboxWindow : Window
                 var choices = assignments.Select(row => new LineAssignment(row.Name, row.ProxyId, lines, row.UseLocalNetwork, row.InstanceId)).ToArray();
                 assignments.Clear(); foreach (var row in choices) assignments.Add(row);
             }
-            if (SourcePath.Text.Length == 0 && state.SandboxInstances.FirstOrDefault() is { } first) SourcePath.Text = first.SourceLauncherPath;
             Render();
         }
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) ProgressText.Text = ex.Message; }
@@ -131,7 +132,7 @@ public partial class SandboxWindow : Window
         catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) ProgressText.Text = "已取消未完成的工作；已完成的副本與先前啟動的實例保留。"; }
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) ProgressText.Text = ex.Message; }
         finally { operation.Dispose(); operation = null; busy = false; if (!lifetime.IsCancellationRequested) {
-            PrepareButton.IsEnabled = SaveNetworkButton.IsEnabled = StartSelectedButton.IsEnabled = StartAllButton.IsEnabled = StopButton.IsEnabled = true; CancelWork.IsEnabled = false;
+            PrepareButton.IsEnabled = SaveNetworkButton.IsEnabled = StartAllButton.IsEnabled = true; CancelWork.IsEnabled = false; UpdateSelectionButtons();
             SourcePath.IsEnabled = LineAssignments.IsEnabled = SimulateAdmin.IsEnabled = YongCompatibility.IsEnabled = LaunchInterval.IsEnabled = true;
             await RefreshState();
             await CheckEnvironmentState();
@@ -151,7 +152,7 @@ public partial class SandboxWindow : Window
         var progress = new Progress<string>(s => { if (!lifetime.IsCancellationRequested) ProgressText.Text = s; });
         bool compatibility = YongCompatibility.IsChecked == true, admin = compatibility || SimulateAdmin.IsChecked == true;
         await EnsureEnvironment(ct);
-        ProgressText.Text = "正在檢查線路與環境…";
+        ProgressText.Text = "正在檢查節點與環境…";
         await backend.PrepareSandboxes(pair.Select(p => p with { SimulateAdmin = admin, IsolateDeviceIdentity = compatibility }).ToArray(), progress, ct);
         await RefreshState(); LoadAssignments();
         completionText = $"{pair.Length} 個環境已準備好。可選取實例啟動、批量啟動此遊戲，或回到規則管理右鍵啟動。";
@@ -169,17 +170,41 @@ public partial class SandboxWindow : Window
         completionText = $"已保存 {changes.Length} 個實例的網路選擇，重新啟動後使用新設定。";
     });
     private async Task LaunchProfiles(SandboxInstanceProfile[] profiles, CancellationToken ct) {
-        if (!int.TryParse(LaunchInterval.Text, out int seconds)) throw new InvalidOperationException("啟動間隔請輸入 1–300 秒。");
+        if (ReadInterval() is not { } seconds) throw new InvalidOperationException("批量啟動間隔請輸入 1–300 秒。");
         var progress = new Progress<string>(s => { if (!lifetime.IsCancellationRequested) ProgressText.Text = s; });
         var outcomes = await backend.StartSandboxes(profiles.Select(p => p.Id).ToArray(), seconds, progress, ct);
-        completionText = string.Join("\n", outcomes.Select(r => profiles.Single(p => p.Id == r.Id).Name + "：" + r.Detail)) + "\n遊戲帳密請在遊戲視窗操作。";
+        completionText = string.Join("\n", outcomes.Select(r => profiles.Single(p => p.Id == r.Id).Name + "：" + r.Detail)) + "\n遊戲帳密請在遊戲窗口操作。";
     }
     private async void StartSelected(object sender, RoutedEventArgs e) {
         if (Instances.SelectedItem is InstanceRow row) await Work(ct => LaunchProfiles([row.Profile], ct));
         else ProgressText.Text = "請先準備環境，並從下方列表選取實例。";
     }
     private async void StartAll(object sender, RoutedEventArgs e) => await Work(ct => LaunchProfiles(CurrentProfiles(), ct));
-    private async void StopSelected(object sender, RoutedEventArgs e) { if (Instances.SelectedItem is InstanceRow row) await Work(_ => backend.StopSandbox(row.Profile.Id)); }
+    private async void StopSelected(object sender, RoutedEventArgs e)
+    {
+        if (Instances.SelectedItem is not InstanceRow row) return;
+        if (MessageBox.Show(this, $"將結束「{row.Profile.Name}」內所有遊戲程序，未存檔進度會遺失。確定停止？", "停止實例",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await Work(_ => backend.StopSandbox(row.Profile.Id));
+    }
+    private void InstanceSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => UpdateSelectionButtons();
+    private void UpdateSelectionButtons()
+    {
+        if (StopButton is null || StartSelectedButton is null) return;
+        StopButton.IsEnabled = StartSelectedButton.IsEnabled = !busy && Instances.SelectedItem is InstanceRow;
+    }
+    // The interval is shared by every batch launch (this window, the rules toolbar, right-click) and remembered.
+    private int? ReadInterval()
+    {
+        if (!int.TryParse(LaunchInterval.Text.Trim(), out int seconds) || seconds < UiPreferences.MinLaunchInterval || seconds > UiPreferences.MaxLaunchInterval) {
+            IntervalError.Text = "批量啟動間隔請輸入 1–300 秒。"; IntervalError.Visibility = Visibility.Visible; return null;
+        }
+        IntervalError.Visibility = Visibility.Collapsed;
+        if (UiPreferences.Current.SandboxLaunchIntervalSeconds != seconds) { UiPreferences.Current.SandboxLaunchIntervalSeconds = seconds; UiPreferences.Current.Save(); }
+        return seconds;
+    }
+    private void IntervalLostFocus(object sender, RoutedEventArgs e) => ReadInterval();
+    private void IntervalKeyDown(object sender, System.Windows.Input.KeyEventArgs e) { if (e.Key == System.Windows.Input.Key.Enter) { ReadInterval(); e.Handled = true; } }
     private async void RefreshClick(object sender, RoutedEventArgs e) => await RefreshState();
     private async void ManageStorage(object sender, RoutedEventArgs e)
     {
@@ -230,7 +255,7 @@ public partial class SandboxWindow : Window
         if (!lifetime.IsCancellationRequested) { ProgressText.Text = p.Message; CancelWork.IsEnabled = p.CanCancel; }
     }), ct);
     private async void InstallEnvironment(object sender, RoutedEventArgs e) => await Work(async ct => {
-        await EnsureEnvironment(ct); completionText = "Sandboxie 已安裝並通過檔案版本檢查。選好遊戲與線路後，按「準備環境／保存」。";
+        await EnsureEnvironment(ct); completionText = "Sandboxie 已安裝並通過檔案版本檢查。選好遊戲與節點後，按「準備環境／保存」。";
     });
     private async void CheckEnvironment(object sender, RoutedEventArgs e) => await CheckEnvironmentState();
     private void OpenSandboxDownload(object sender, RoutedEventArgs e) {

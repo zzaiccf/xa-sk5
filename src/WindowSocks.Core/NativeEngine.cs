@@ -78,6 +78,8 @@ public static class NativeEngine
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint Core_GetFlowEvents([Out] FlowEvent[] events, uint capacity);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint Core_RelayForTest(nuint accepted, nuint upstream, uint pid, ulong birth);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int Core_ReadRelayMetrics([Out] ulong[] values, uint capacity);
+    // Tests shorten the relay no-progress limit (default 60 s); 0 restores the default.
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_SetRelayStallLimitForTest(uint milliseconds);
     public static RelayPerformance? ReadRelayPerformance()
     {
         if (!Present) return null;

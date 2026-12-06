@@ -22,8 +22,20 @@ public sealed partial class Controller : IDisposable
     // TCP previews are for display; routing continues to use fully validated health.
     private readonly Dictionary<Guid, ProbeResult> probeViews = [];
     private readonly Dictionary<Guid, uint> nativeIds = [];
-    private readonly Dictionary<Guid, (DateTimeOffset At, int Failures)> retries = [];
-    private readonly Dictionary<Guid, DateTimeOffset> lastReady = [];
+    // Routing health: only spaced scheduler failures block; window checks can only clear failures.
+    private readonly ProxyHealthTracker health = new();
+    private readonly Func<DateTimeOffset> healthClock;
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>> resolveHost;
+    private readonly HashSet<Guid> scheduledProbes = [];
+    private readonly HashSet<Task> scheduledTasks = [];
+    private DateTimeOffset? lastTickEnded;
+    // A Tick gap this long means the timer did not run (sleep/hibernate) or the clock jumped.
+    private static readonly TimeSpan SchedulingGap = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan GlobalResolveInterval = TimeSpan.FromMinutes(5);
+    private DateTimeOffset nextGlobalResolve = DateTimeOffset.MinValue;
+    private Task globalResolve = Task.CompletedTask;
+    private bool globalResolveFailureLogged, globalCandidateFailureLogged;
+    private readonly bool monotonicHealthClock;
     private readonly Queue<string> logs = new();
     private readonly HashSet<string> conflicts = [];
     private readonly HashSet<string> automaticUnassigned = [];
@@ -66,9 +78,19 @@ public sealed partial class Controller : IDisposable
         Func<ProxyProfile, bool, CancellationToken, Task<ProbeResult>>? measureTcp = null,
         Func<ProxyProfile, ProbeResult, bool, CancellationToken, Task<ProbeResult>>? supplementProxy = null,
         Func<DateTimeOffset>? handoffClock = null, Func<VmwareDiscovered[]>? discoverVmware = null, ISandboxRuntime? sandboxRuntime = null, IEngineLifecycle? engineLifecycle = null, ISandboxFirewall? sandboxFirewall = null,
-        Func<IEnumerable<SandboxInstanceProfile>,string[]>? discoverSandboxImages = null)
+        Func<IEnumerable<SandboxInstanceProfile>,string[]>? discoverSandboxImages = null,
+        Func<DateTimeOffset>? healthClock = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolveHost = null)
     {
         this.handoffClock = handoffClock ?? (() => DateTimeOffset.UtcNow);
+        // Health intervals use a monotonic clock that still advances during sleep (GetTickCount64), so NTP or RTC
+        // jumps can never push timestamps into the future and leave failures uncounted.
+        if (healthClock is null) {
+            var wallStart = DateTimeOffset.UtcNow; long tickStart = Environment.TickCount64;
+            healthClock = () => wallStart + TimeSpan.FromMilliseconds(Environment.TickCount64 - tickStart);
+            monotonicHealthClock = true;
+        }
+        this.healthClock = healthClock;
+        this.resolveHost = resolveHost ?? ResolveGlobalHost;
         this.engineLifecycle = engineLifecycle ?? new NativeEngineLifecycle();
         this.sandboxFirewall = sandboxFirewall;
         this.discoverSandboxImages = discoverSandboxImages ?? NativeSandboxFirewall.DiscoverImages;
@@ -160,7 +182,7 @@ public sealed partial class Controller : IDisposable
                 case "refreshSandboxes": return Reply.Success(SandboxStatuses());
                 case "inspectSandboxFirewall": return Reply.Success((sandboxFirewall??throw new InvalidOperationException("此服務未啟用 WFP 管理。請更新已安裝元件。")).Inspect());
                 case "clearSandboxFirewall":
-                    if(config.SandboxInstances.Count>0||sandboxTickets.Count>0)throw new InvalidOperationException("請先停止並移除所有沙盒實例，再清除 xa sk5 防火牆封鎖。");
+                    if(config.SandboxInstances.Count>0||sandboxTickets.Count>0)throw new InvalidOperationException("請先停止並移除所有沙盒實例，再清除沙盒連網封鎖。");
                     (sandboxFirewall??throw new InvalidOperationException("此服務未啟用 WFP 管理。")).Clear();return Reply.Success(true);
                 case "pauseSandbox": PauseSandbox(Json.Read<SandboxRequest>(cmd.Data).Id); return Reply.Success(true);
                 case "deleteRule": DeleteRule(Json.Read<DeleteRuleRequest>(cmd.Data)); return Reply.Success(true);
@@ -198,7 +220,7 @@ public sealed partial class Controller : IDisposable
                     if (!config.Vmware.RuleDeleted && config.Vmware.Machines.Any(m => m.ProxyId == delId) || vmwareRuntime.Any(m => m.ProxyId == delId)) throw new InvalidOperationException("請先移除 VMware 使用此節點的分配。");
                     if (config.GlobalProxy.Enabled && config.GlobalProxy.ProxyId == delId) throw new InvalidOperationException("請先停用使用此節點的全局代理。");
                     if (config.SandboxInstances.Any(p => p.ProxyId == delId)) throw new InvalidOperationException("請先移除使用此線路的沙盒規則。");
-                    config.Proxies.RemoveAll(x => x.Id == delId); config.AutoProxy = ProxyCapacity.Remove(config.AutoProxy, [delId]); probes.Remove(delId); probeViews.Remove(delId); store.Save(config); return Reply.Success(true);
+                    config.Proxies.RemoveAll(x => x.Id == delId); config.AutoProxy = ProxyCapacity.Remove(config.AutoProxy, [delId]); probes.Remove(delId); probeViews.Remove(delId); health.Forget(delId); store.Save(config); return Reply.Success(true);
                 case "syncTargets":
                     var discovered = Json.Read<TargetInstance[]>(cmd.Data);
                     if (discovered.Length > 500) throw new InvalidDataException("實例數超出限制。");
@@ -545,19 +567,19 @@ public sealed partial class Controller : IDisposable
         var result = await ProxyProbe.RunAsync(endpoint, new(RemoteStunDns: remoteStunDns), ct);
         return await IpLocationLookup.EnrichAsync(endpoint, result, ct);
     }
-    private async Task<ProbeResult> ProbeInBackground(Guid id, CancellationToken ct, bool onlyIfDue = false, bool tcpFirst = false)
+    private async Task<ProbeResult> ProbeInBackground(Guid id, CancellationToken ct, bool onlyIfDue = false, bool tcpFirst = false, ProbeSource source = ProbeSource.OnDemand)
     {
         Task<ProbeResult> work; bool created = false;
         await Gate.WaitAsync(ct);
         try {
             var profile = FindProxy(id) with { };
-            if (onlyIfDue && retries.TryGetValue(id, out var retry) && retry.At > DateTimeOffset.UtcNow && probes.TryGetValue(id, out var fresh)) return fresh;
+            if (onlyIfDue && !health.IsDue(id, healthClock()) && probes.TryGetValue(id, out var fresh)) return fresh;
             var active = tcpFirst ? tcpProbes : activeProbes;
             if (!active.TryGetValue(id, out work!)) {
                 created = true;
                 long check = ++epoch; epochs[id] = check;
                 activeChecks[(id, tcpFirst)] = check;
-                work = MeasureInBackground(profile, config.GlobalProxy, check, tcpFirst, ct);
+                work = MeasureInBackground(profile, config.GlobalProxy, check, tcpFirst, source, ct);
                 active.Add(id, work);
             }
         } finally { ReleaseGate(); }
@@ -565,7 +587,7 @@ public sealed partial class Controller : IDisposable
         // cannot cancel the original caller's measurement.
         return created ? await work : await work.WaitAsync(ct);
     }
-    private async Task<ProbeResult> MeasureInBackground(ProxyProfile profile, GlobalProxySettings policy, long check, bool tcpFirst, CancellationToken ct)
+    private async Task<ProbeResult> MeasureInBackground(ProxyProfile profile, GlobalProxySettings policy, long check, bool tcpFirst, ProbeSource source, CancellationToken ct)
     {
         bool entered = false, removed = false;
         try {
@@ -583,8 +605,8 @@ public sealed partial class Controller : IDisposable
                     probeViews[profile.Id] = result;
                     supplementalChecks[profile.Id] = check;
                     supplementalTasks.RemoveWhere(task => task.IsCompleted);
-                    supplementalTasks.Add(Task.Run(() => SupplementInBackground(profile, endpoint, policy, check, result)));
-                } else { RecordProbe(current, result); ApplyProbeRules(profile.Id); }
+                    supplementalTasks.Add(Task.Run(() => SupplementInBackground(profile, endpoint, policy, check, result, source)));
+                } else { RecordProbe(current, result, source); ApplyProbeRules(profile.Id); }
                 return result;
             } finally {
                 RemoveActiveCheck(profile.Id, tcpFirst, check); removed = true;
@@ -623,7 +645,7 @@ public sealed partial class Controller : IDisposable
             epochs[next.Id] = ++epoch; activeProbes.Remove(next.Id); tcpProbes.Remove(next.Id);
             activeChecks.Remove((next.Id, false)); activeChecks.Remove((next.Id, true));
             supplementalChecks.Remove(next.Id); probes.Remove(next.Id); probeViews.Remove(next.Id);
-            lastReady.Remove(next.Id); retries.Remove(next.Id);
+            health.Forget(next.Id);
             // Close old connections under quarantine before changing credentials or upstream.
             ApplyRules(); ConfigureProxies(); ApplyRules();
         }
@@ -633,7 +655,7 @@ public sealed partial class Controller : IDisposable
     private bool CurrentCheck(ProxyProfile profile, GlobalProxySettings policy, long check) =>
         epochs.GetValueOrDefault(profile.Id) == check && policy == config.GlobalProxy &&
         config.Proxies.Any(p => p.Id == profile.Id && ProxyImport.SameProxy(p, profile));
-    private async Task SupplementInBackground(ProxyProfile profile, ProxyProfile endpoint, GlobalProxySettings policy, long check, ProbeResult tcp)
+    private async Task SupplementInBackground(ProxyProfile profile, ProxyProfile endpoint, GlobalProxySettings policy, long check, ProbeResult tcp, ProbeSource source)
     {
         bool entered = false; var ct = supplementalLifetime.Token;
         try {
@@ -645,7 +667,7 @@ public sealed partial class Controller : IDisposable
             await Gate.WaitAsync(ct);
             try {
                 if (!CurrentCheck(profile, policy, check) || DateTimeOffset.UtcNow - tcp.At >= ProbeTiming.HealthValidity) return;
-                RecordProbe(profile, result); ApplyProbeRules(profile.Id);
+                RecordProbe(profile, result, source); ApplyProbeRules(profile.Id);
             } finally { ReleaseGate(); }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -654,7 +676,7 @@ public sealed partial class Controller : IDisposable
             try {
                 if (CurrentCheck(profile, policy, check)) {
                     probeViews[profile.Id] = tcp with { UdpPending = false, At = DateTimeOffset.UtcNow, Message = "UDP／所在地補測未完成，可手動重試。" };
-                    retries[profile.Id] = (DateTimeOffset.UtcNow.Add(ProbeTiming.RetryInterval), retries.GetValueOrDefault(profile.Id).Failures);
+                    health.ScheduleSoon(profile.Id, healthClock());
                 }
             } finally { ReleaseGate(); }
         }
@@ -665,19 +687,25 @@ public sealed partial class Controller : IDisposable
                 if (supplementalChecks.GetValueOrDefault(profile.Id) == check) supplementalChecks.Remove(profile.Id);
                 if (!ct.IsCancellationRequested && probeViews.TryGetValue(profile.Id, out var pending) && pending.CheckId == tcp.CheckId && pending.UdpPending) {
                     probeViews[profile.Id] = pending with { UdpPending = false, At = DateTimeOffset.UtcNow, Message = "補測已取消或設定變更，請重新檢測。" };
-                    retries[profile.Id] = (DateTimeOffset.UtcNow.Add(ProbeTiming.RetryInterval), retries.GetValueOrDefault(profile.Id).Failures);
+                    health.ScheduleSoon(profile.Id, healthClock());
                 }
             } finally { ReleaseGate(); }
         }
     }
-    private void RecordProbe(ProxyProfile p, ProbeResult result)
+    private void RecordProbe(ProxyProfile p, ProbeResult result, ProbeSource source = ProbeSource.OnDemand)
     {
         probes[p.Id] = result;
         probeViews.Remove(p.Id);
-        if (result.Ready) lastReady[p.Id] = result.At;
-        int failures = result.Ready ? 0 : retries.GetValueOrDefault(p.Id).Failures + 1;
-        retries[p.Id] = (DateTimeOffset.UtcNow.Add(ProbeTiming.NextInterval(result.Ready)), failures);
-        Log($"代理「{p.Name}」檢測：TCP {result.TcpLabel}，UDP {result.UdpLabel}。");
+        bool counted = health.Record(p.Id, result, source, healthClock());
+        string note = ProxyHealth.Classify(result) switch {
+            ProbeOutcome.UdpOnly => "；UDP 異常，TCP 繼續轉送",
+            ProbeOutcome.Soft => "；節點可連線，僅出口檢測服務未回應，不影響轉送",
+            ProbeOutcome.Hard when counted => $"；背景檢測失敗 {health.CountedFailures(p.Id)}／{ProxyHealth.BlockingFailures} 次",
+            ProbeOutcome.Hard when source == ProbeSource.OnDemand => "；手動檢測不計入封鎖，將由背景重新檢測",
+            ProbeOutcome.Hard => "；與上次失敗間隔過短或網路恢復中，未計入封鎖",
+            _ => ""
+        };
+        Log($"代理「{p.Name}」檢測：TCP {result.TcpLabel}，UDP {result.UdpLabel}{note}。");
     }
     private void ApplyProbeRules(Guid id)
     {
@@ -692,14 +720,12 @@ public sealed partial class Controller : IDisposable
         return ProxyOwnershipLedger.From(config,vmwareRuntime).DuplicateExit(id,probes);
     }
     private readonly Dictionary<string, bool> bindingHealth = [];
-    // A single failed probe - often only its UDP leg, while the game talks TCP - must not tear down a live
-    // session. Keep routing until two consecutive checks fail; until then traffic still goes to the proxy
-    // only, so nothing falls back to a direct connection.
-    private bool Healthy(Guid proxyId)
-    {
-        return ProxyHealth.CanRoute(probes.GetValueOrDefault(proxyId), lastReady.TryGetValue(proxyId, out var success) ? success : null,
-            retries.GetValueOrDefault(proxyId).Failures, DateTimeOffset.UtcNow);
-    }
+    // A blip, a UDP-only failure or a dead echo service must not tear down a live session. Routing stops only after
+    // two spaced hard failures from the service's own scheduler (or a stale result re-checked after a gap); until
+    // then traffic still goes to the proxy only, so nothing falls back to a direct connection.
+    private bool Healthy(Guid proxyId) => health.CanRoute(proxyId, healthClock());
+    private string RoutingNote(Guid proxyId) => health.RecoveryUntil(healthClock()) is not null && probes.TryGetValue(proxyId, out var latest) && !ProxyHealth.ProxyAnswered(latest)
+        ? " · 網路恢復中" : health.UdpDegraded(proxyId) ? " · UDP 異常" : "";
     private void ReportHealth(string targetKey, bool ready, Guid proxyId)
     {
         bool known = bindingHealth.TryGetValue(targetKey, out var previous);
@@ -815,7 +841,15 @@ public sealed partial class Controller : IDisposable
     }
     public async Task Tick(CancellationToken ct)
     {
-        Guid due = Guid.Empty;
+        // Measured between ticks, not across Gate waits: only a timer that did not run (sleep) or a clock jump counts.
+        var tickStart = healthClock();
+        bool gap = lastTickEnded is { } ended && (tickStart - ended).Duration() > SchedulingGap;
+        try { await TickCore(gap, ct); }
+        finally { lastTickEnded = healthClock(); }
+    }
+    private async Task TickCore(bool gap, CancellationToken ct)
+    {
+        Guid[] due = [];
         await Gate.WaitAsync(ct);
         try { if (!stopping) ReconcileGlobalExpiry(); }
         finally { Gate.Release(); }
@@ -824,33 +858,167 @@ public sealed partial class Controller : IDisposable
         try
         {
             if (stopping || sandboxStopping) return;
-            SaveNetworkEvents();
-            await CompleteVmwareSetup(ct);
-            DiscoverGameGroups();
-            RefreshBindingChildren();
-            PruneExitedProcesses();
-            DiscoverAutomaticTargets();
-            DiscoverRestarts();
-            DiscoverMuMuRestarts(); DiscoverVmware();
-            ReconcileAutomaticBindings();
+            var now = healthClock();
+            if (gap) BeginRecoveryLocked("背景排程中斷後恢復（可能為休眠／睡眠）", now);
+            // Capture recovery runs first and never waits behind discovery or network checks.
             if ((config.GlobalProxy.Enabled || config.Bindings.Count > 0 || config.AutoProxy.Enabled || config.Vmware.Machines.Length > 0 && VmwarePrepared) && NativeEngine.DriverPresent && (!started || NativeEngine.Core_IsRunning() == 0)) { try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; } }
-            ApplyRules();
-            due = config.Bindings.Where(b => b.Enabled && b.ProxyId != Guid.Empty).Select(b => b.ProxyId).Concat(config.GlobalProxy.Enabled ? [config.GlobalProxy.ProxyId] : []).Concat(config.Vmware.Enabled ? vmwareRuntime.Select(r => r.ProxyId).Where(id => id != Guid.Empty) : []).Distinct().FirstOrDefault(id => !tcpProbes.ContainsKey(id) && !supplementalChecks.ContainsKey(id) && (!retries.TryGetValue(id, out var r) || r.At <= DateTimeOffset.UtcNow));
-            if (childrenDirty) { store.Save(config); childrenDirty = false; }
+            try {
+                SaveNetworkEvents();
+                await CompleteVmwareSetup(ct);
+                DiscoverGameGroups();
+                RefreshBindingChildren();
+                PruneExitedProcesses();
+                DiscoverAutomaticTargets();
+                DiscoverRestarts();
+                DiscoverMuMuRestarts(); DiscoverVmware();
+                ReconcileAutomaticBindings();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { autoStatus = "自動分配／監測失敗：" + ex.Message; Log("監測失敗：" + ex.Message); }
+            var used = UsedProxies(); health.TrackUse(used, now);
+            // Rules are re-applied even after a failed discovery step, so routing and health changes always reach the engine.
+            try { ApplyRules(); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { Log("監測失敗：" + ex.Message); }
+            // Every due node starts now and in parallel (probeGate bounds concurrency); results apply as each completes.
+            due = TakeDueProbes(used, now);
+            MaybeStartGlobalResolve(now);
+            try { if (childrenDirty) { store.Save(config); childrenDirty = false; } }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log("監測失敗：" + ex.Message); }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { autoStatus = "自動分配／監測失敗：" + ex.Message; Log("監測失敗：" + ex.Message); }
-        finally { ReleaseGate(); }
+        // IDs reserved in scheduledProbes must always start, or they would never be scheduled again.
+        finally { try { ReleaseGate(); } finally { StartScheduledProbes(due); } }
         if (sandboxRecoveryRequested) {
             sandboxRecoveryRequested = false;
             try { await StopSandboxesOutsideGate(ct); } catch(Exception ex) when(ex is not OutOfMemoryException) { engineError=ex.Message; }
         }
-        if (due != Guid.Empty) {
-            try { await ProbeInBackground(due, ct, onlyIfDue: true); }
-            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) {
-                await Gate.WaitAsync(ct);
-                try { Log("背景檢測未完成：" + ex.Message); } finally { ReleaseGate(); }
-            }
+    }
+    private Guid[] UsedProxies() => config.Bindings.Where(b => b.Enabled).Select(b => b.ProxyId)
+        .Concat(config.GlobalProxy.Enabled ? [config.GlobalProxy.ProxyId] : [])
+        .Concat(config.Vmware.Enabled ? vmwareRuntime.Select(r => r.ProxyId).Where(id => id != Guid.Empty) : [])
+        .Where(id => config.Proxies.Any(p => p.Id == id)).Distinct().ToArray();
+    private Guid[] TakeDueProbes(IEnumerable<Guid> used, DateTimeOffset now)
+    {
+        var due = used.Where(id => !scheduledProbes.Contains(id) && !activeProbes.ContainsKey(id) && !tcpProbes.ContainsKey(id) &&
+            !supplementalChecks.ContainsKey(id) && health.IsDue(id, now)).ToArray();
+        foreach (var id in due) scheduledProbes.Add(id);
+        return due;
+    }
+    private void StartScheduledProbes(IEnumerable<Guid> due)
+    {
+        foreach (var id in due) {
+            var task = Task.Run(() => RunScheduledProbe(id));
+            lock (scheduledTasks) { scheduledTasks.RemoveWhere(t => t.IsCompleted); scheduledTasks.Add(task); }
         }
+    }
+    private async Task RunScheduledProbe(Guid id)
+    {
+        var ct = supplementalLifetime.Token;
+        try { await ProbeInBackground(id, ct, onlyIfDue: true, source: ProbeSource.Scheduled); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OutOfMemoryException) {
+            try {
+                await Gate.WaitAsync(ct);
+                try {
+                    if (config.Proxies.Any(p => p.Id == id)) health.NoteIncomplete(id, healthClock());
+                    if (!stopping) Log("背景檢測未完成：" + ex.Message);
+                } finally { ReleaseGate(); }
+            } catch (OperationCanceledException) { }
+        }
+        finally {
+            await Gate.WaitAsync(CancellationToken.None);
+            try { scheduledProbes.Remove(id); } finally { ReleaseGate(); }
+        }
+    }
+    // Resume from sleep or a network change: keep verified routes for a short grace and re-check every used node now.
+    public async Task NotifyNetworkInterruptionAsync(string reason, CancellationToken ct = default)
+    {
+        Guid[] due = [];
+        await Gate.WaitAsync(ct);
+        try {
+            if (stopping) return;
+            var now = healthClock();
+            BeginRecoveryLocked(reason.Length == 0 ? "網路狀態已變更" : reason, now);
+            due = TakeDueProbes(UsedProxies(), now);
+            MaybeStartGlobalResolve(now);
+        } finally { try { ReleaseGate(); } finally { StartScheduledProbes(due); } }
+    }
+    private void BeginRecoveryLocked(string reason, DateTimeOffset now)
+    {
+        var used = UsedProxies(); health.TrackUse(used, now);
+        bool opened = health.BeginRecovery(used, now);
+        nextGlobalResolve = now;
+        if (opened && used.Length > 0)
+            Log($"{reason}；{(int)ProbeTiming.NetworkRecoveryGrace.TotalMinutes} 分鐘內沿用上次通過的檢測結果，並立即重新檢測 {used.Length} 個使用中的節點，未改走直連。");
+    }
+    // The global node address is pinned for capture; re-resolve it so a provider IP change does not break global mode.
+    private void MaybeStartGlobalResolve(DateTimeOffset now)
+    {
+        var global = config.GlobalProxy;
+        if (!global.Enabled || now < nextGlobalResolve || !globalResolve.IsCompleted) return;
+        nextGlobalResolve = now + GlobalResolveInterval;
+        var profile = config.Proxies.FirstOrDefault(p => p.Id == global.ProxyId);
+        if (profile is null || IPAddress.TryParse(profile.Host, out _)) return;
+        var node = profile with { }; string pinned = global.ResolvedHost;
+        globalResolve = Task.Run(() => RefreshGlobalAddressAsync(node, pinned, supplementalLifetime.Token));
+    }
+    private async Task RefreshGlobalAddressAsync(ProxyProfile node, string pinned, CancellationToken ct)
+    {
+        IPAddress[] answers;
+        try { answers = (await resolveHost(node.Host, ct)).Where(DirectDnsResolver.IsUsableNodeAddress).Distinct().ToArray(); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { answers = []; }
+        if (answers.Length == 0 || answers.Any(a => a.ToString() == pinned)) {
+            try { await Gate.WaitAsync(ct); } catch (OperationCanceledException) { return; }
+            try {
+                if (answers.Length > 0) globalResolveFailureLogged = false;
+                else if (!globalResolveFailureLogged && !stopping) { Log("暫時無法重新解析全局節點位址；沿用上次可用的位址。"); globalResolveFailureLogged = true; }
+            } finally { ReleaseGate(); }
+            return;
+        }
+        // The pinned address dropped out of the answer set. A rotating DNS answer must not move a route that still works.
+        if (IPAddress.TryParse(pinned, out _) && await VerifyGlobalEndpoint(node with { Host = pinned }, ct) is { } current && ProxyHealth.Classify(current) is ProbeOutcome.Ready or ProbeOutcome.UdpOnly) return;
+        // Switch only to an address that passes the full TCP/UDP check, as enabling global mode requires.
+        foreach (var candidate in answers.Take(3)) {
+            if (await VerifyGlobalEndpoint(node with { Host = candidate.ToString() }, ct) is not { Ready: true } verified) continue;
+            try { await Gate.WaitAsync(ct); } catch (OperationCanceledException) { return; }
+            try {
+                var global = config.GlobalProxy; var profile = config.Proxies.FirstOrDefault(p => p.Id == node.Id);
+                // Anything changed meanwhile (node edited, global disabled or re-pinned) leaves the current route alone.
+                if (stopping || !global.Enabled || global.ProxyId != node.Id || profile is null || !ProxyImport.SameProxy(profile, node) || global.ResolvedHost != pinned) return;
+                string resolved = candidate.ToString();
+                config.GlobalProxy = global with { ResolvedHost = resolved };
+                try { ConfigureProxies(); RecordProbe(profile, verified with { ProxyId = profile.Id }, ProbeSource.Scheduled); ApplyRules(); store.Save(config); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) {
+                    config.GlobalProxy = global;
+                    try { ConfigureProxies(); ApplyRules(); } catch (Exception restore) when (restore is not OutOfMemoryException) { engineError = restore.Message; }
+                    Log("全局節點位址更新未完成，沿用原位址：" + ex.Message); return;
+                }
+                globalResolveFailureLogged = globalCandidateFailureLogged = false;
+                Log($"全局節點位址已變更為 {resolved}，新位址已通過 TCP／UDP 檢測；全局規則保留，未改走直連。");
+                return;
+            } finally { ReleaseGate(); }
+        }
+        try { await Gate.WaitAsync(ct); } catch (OperationCanceledException) { return; }
+        try {
+            if (!globalCandidateFailureLogged && !stopping) { Log("全局節點的新解析位址未通過檢測；沿用原位址並持續背景檢測。"); globalCandidateFailureLogged = true; }
+        } finally { ReleaseGate(); }
+    }
+    // Checks a candidate endpoint without touching routing; a failure here is never recorded as node health.
+    private async Task<ProbeResult?> VerifyGlobalEndpoint(ProxyProfile endpoint, CancellationToken ct)
+    {
+        try { await probeGate.WaitAsync(ct); } catch (OperationCanceledException) { return null; }
+        try { return await measureProxy(endpoint, true, ct); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
+        finally { probeGate.Release(); }
+    }
+    private static async Task<IPAddress[]> ResolveGlobalHost(string host, CancellationToken ct)
+    {
+        try {
+            var system = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).WaitAsync(TimeSpan.FromSeconds(4), ct);
+            if (system.Length > 0) return system;
+        }
+        catch (Exception ex) when (ex is SocketException or TimeoutException or IOException or ArgumentException) { }
+        // Global mode may itself be blocking system DNS after the node moved; ask the configured resolvers directly.
+        return await DirectDnsResolver.ResolveAsync(host, DirectDnsResolver.SystemServers(), TimeSpan.FromSeconds(3), ct);
     }
     private void PruneExitedProcesses()
     {
@@ -915,15 +1083,26 @@ public sealed partial class Controller : IDisposable
             var members = b.Kind == "GameGroup" ? config.GameGroups.FirstOrDefault(g => g.Key == b.TargetKey)?.Members.Select(m => m.Identity).ToArray() ?? pids : pids;
             long sent = 0, received = 0; uint tcp = 0, udp = 0;
             foreach (var p in members) if (NativeEngine.Present) { NativeEngine.Core_GetProcessStats((uint)p.Pid, (ulong)p.CreatedFileTime, out var t, out uint pt, out uint pu); sent += (long)t.Sent; received += (long)t.Received; tcp += pt; udp += pu; }
-            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? "本地網路執行中" : DuplicateExit(b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中";
-            return new RuntimeStatus(b.TargetKey, state, running ? "TCP／UDP 規則已下達；實際 IP 仍須從目標內驗證。連入時長為本次代理啟用時長；連線數為核心已建立的 TCP／UDP 關聯。" : engineError, sent, received) { TcpConnections = tcp, UdpAssociations = udp, ConnectedAt = sessions.ConnectedAt(b.TargetKey) };
+            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? "本地網路執行中" : DuplicateExit(b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
+            return new RuntimeStatus(b.TargetKey, state, running ? "TCP／UDP 規則已下達；實際 IP 仍須從目標內驗證。連入時長為本次代理啟用時長；連線數為核心已建立的 TCP／UDP 關聯。" : engineError, sent, received) { TcpConnections = tcp, UdpAssociations = udp, ConnectedAt = sessions.ConnectedAt(b.TargetKey), UdpDegraded = state.StartsWith("代理執行中", StringComparison.Ordinal) && health.UdpDegraded(b.ProxyId) };
         }).ToArray();
         var visibleTargets = targets.Values.Concat(config.Bindings.Select(b => new TargetInstance(b.TargetKey, b.Name, b.Kind, b.Path, b.Index,
             b.Processes.Concat(b.IncludeChildren ? b.Descendants : []).Any(p => LdPlayer.Identity(p.Pid) == p), b.Processes))).DistinctBy(t => t.Key).ToArray();
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), visibleTargets, visibleProbes, statuses,
             new(true, NativeEngine.DriverPresent, NativeEngine.Present, running, AppReleasePackage.CurrentVersion + " 預覽版", NativeEngine.DriverPresent ? engineError : "缺少 WinDivert 驅動，未啟用攔截。", logs.ToArray()))
-            { SupportsGlobalExpiryFallback = true, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray() };
+            { SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(),
+              ProxyHealthStatuses = HealthStatuses(), NetworkRecoveryUntil = health.RecoveryUntil(healthClock()) + HealthToWall() };
+    }
+    // Health timestamps live on the monotonic clock; the window shows wall-clock times.
+    private TimeSpan HealthToWall() => monotonicHealthClock ? DateTimeOffset.UtcNow - healthClock() : TimeSpan.Zero;
+    private ProxyHealthStatus[] HealthStatuses()
+    {
+        var now = healthClock(); var offset = HealthToWall();
+        return config.Proxies.Select(p => {
+            var h = health.Status(p.Id, now);
+            return h with { LastVerified = h.LastVerified + offset, LastAnswered = h.LastAnswered + offset, NextCheck = h.NextCheck + offset };
+        }).ToArray();
     }
     private uint GlobalPolicyState() => !config.GlobalProxy.Enabled ? 0u : Healthy(config.GlobalProxy.ProxyId) ? 1u : 2u;
     private string GlobalStatus()
@@ -931,26 +1110,40 @@ public sealed partial class Controller : IDisposable
         var g = config.GlobalProxy;
         if (!g.Enabled) return g.ExpiryFallbackOn is { } day ? $"全局線路已於 {day:yyyy-MM-dd} 到期，已切換本地網路。" : "全局代理未啟用";
         string name = config.Proxies.FirstOrDefault(p => p.Id == g.ProxyId)?.Name ?? "未知節點";
-        string state = !started || NativeEngine.Core_IsRunning() == 0 ? "核心未啟用" : Healthy(g.ProxyId) ? "代理執行中" : "代理未通過檢測，外網保持封鎖";
+        string state = !started || NativeEngine.Core_IsRunning() == 0 ? "核心未啟用" : Healthy(g.ProxyId) ? "代理執行中" + RoutingNote(g.ProxyId) : "代理未通過檢測，外網保持封鎖";
         string remote = !g.BypassRemoteControl ? "" : NativeEngine.SupportsRemoteControlBypass ? "遠端控制直連 · 其餘" : "遠端直連待更新核心 · ";
         return $"全局：{name} · {state} · IPv4 TCP／UDP · {(g.BypassLan ? "區網直連" : "區網也走代理")} · {remote}外網 IPv6 封鎖";
     }
-    private NetworkFlowEvent[] ReadNetworkEvents() => NativeEngine.FlowEvents().Select(e => new NetworkFlowEvent(e.Sequence, e.Flow,
+    private NetworkFlowEvent[] ReadNetworkEvents() => NativeEngine.FlowEvents().Select(ToNetworkEvent).ToArray();
+    private NetworkFlowEvent ToNetworkEvent(NativeEngine.FlowEvent e) => new(e.Sequence, e.Flow,
         DateTimeOffset.FromFileTime(checked((long)e.At)), new(checked((int)e.Pid), checked((long)e.Created)),
         config.Proxies.FirstOrDefault(p => nativeIds.GetValueOrDefault(p.Id) == e.Proxy)?.Endpoint ?? "未指定", e.Protocol == 6 ? "TCP" : "UDP",
         new System.Net.IPAddress(BitConverter.GetBytes(e.Source)).ToString(), checked((int)e.SourcePort),
         new System.Net.IPAddress(BitConverter.GetBytes(e.Destination)).ToString(), checked((int)e.DestinationPort), e.Stage,
-        NetworkFlowEvent.StageLabel(e.Stage), e.Error, e.Sent, e.Received)).ToArray();
+        NetworkFlowEvent.StageLabel(e.Stage), e.Error, e.Sent, e.Received);
     private void SaveNetworkEvents()
     {
-        var rows = ReadNetworkEvents().Where(e => e.Sequence > lastEventSequence).ToArray();
-        if (rows.Length == 0) return;
+        var raw = NativeEngine.FlowEvents().Where(e => e.Sequence > lastEventSequence).ToArray();
+        if (raw.Length == 0) return;
+        NotePassiveHealth(raw);
+        var rows = raw.Select(ToNetworkEvent).ToArray();
         try {
             string file = Path.Combine(directory, "network-events.jsonl");
             if (File.Exists(file) && new FileInfo(file).Length > 2 * 1024 * 1024) File.Move(file, Path.Combine(directory, "network-events.previous.jsonl"), true);
             File.AppendAllLines(file, rows.Select(e => JsonSerializer.Serialize(e, Json.Options)));
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log("無法保存連線事件，核心規則照常執行；記憶體中仍保留最近事件。"); }
         lastEventSequence = rows[^1].Sequence;
+    }
+    // Passive health: repeated failures dialing a node schedule an immediate background re-check (never a direct fallback).
+    private void NotePassiveHealth(IEnumerable<NativeEngine.FlowEvent> events)
+    {
+        var now = healthClock();
+        foreach (var e in events.Where(e => ProxyHealth.IsProxyDialFailure(e.Stage) && e.Proxy != 0)) {
+            var id = nativeIds.FirstOrDefault(pair => pair.Value == e.Proxy).Key;
+            if (id == Guid.Empty || e.At > long.MaxValue) continue;
+            if (health.NoteDialFailure(id, DateTimeOffset.FromFileTime((long)e.At), now) && config.Proxies.FirstOrDefault(p => p.Id == id) is { } profile)
+                Log($"節點「{profile.Name}」連續出現連線失敗事件；已安排立即背景檢測，未改走直連。");
+        }
     }
     private DiagnosticBundle GetDiagnosticBundle()
     {
@@ -1022,6 +1215,8 @@ public sealed partial class Controller : IDisposable
     }
     public void Dispose() {
         supplementalLifetime.Cancel();sandboxInitialization.GetAwaiter().GetResult();Task.WhenAll(supplementalTasks).GetAwaiter().GetResult();
+        Task[] scheduled; lock (scheduledTasks) scheduled = scheduledTasks.ToArray();
+        try { Task.WhenAll([.. scheduled, globalResolve]).GetAwaiter().GetResult(); } catch (Exception ex) when (ex is not OutOfMemoryException) { Log("背景檢測收尾未完成：" + ex.Message); }
         bool sandboxesStopped=true;
         try { StopManagedSandboxes(); } catch (Exception ex) { sandboxesStopped=false;Log("停止沙盒未完成；保留核心封鎖：" + ex.Message); }
         gameObserver.Dispose(); sandboxRuntime?.Dispose();

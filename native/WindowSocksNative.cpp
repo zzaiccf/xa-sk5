@@ -37,6 +37,27 @@ struct Traffic { uint64_t sent, received, dropped; };
 enum Stage : uint32_t { Captured=1, Connected=2, ClientEof=3, UpstreamEof=4, Closed=5, PolicyClosed=6, SocketGone=7,
     IdleExpired=8, DialFailed=20, SocksFailed=21, SelectFailed=22, ClientReadFailed=23, UpstreamReadFailed=24,
     SendToProxyFailed=25, SendToClientFailed=26, UdpFailed=27, EngineStopped=28 };
+// Relay tuning. Proxy dial and SOCKS negotiation stay bounded; an established relay has no
+// send/receive timeout (a slow reader must not kill a healthy connection) and relies on TCP
+// keepalive plus the socket-owner table to find dead peers. Buffers are left to Windows
+// autotuning: a fixed SO_RCVBUF disables receive-window autotuning for that socket.
+constexpr DWORD dialTimeoutMs=3000,handshakeTimeoutMs=5000;
+constexpr ULONG keepaliveIdleMs=30000,keepaliveIntervalMs=5000;
+// Some SOCKS servers end a UDP association after ~60 s without control traffic (ProxyBridge pb_socks5.c).
+constexpr ULONG controlKeepaliveIdleMs=10000,controlKeepaliveIntervalMs=2000;
+constexpr unsigned maxLiveFlows=2048,maxWorkers=512,udpQueueLimit=128;
+// An answered DNS flow ends 2 s after its last packet (worker), 5 s at the latest (prune backstop).
+constexpr uint64_t udpIdleMs=60000,dnsAnsweredLingerMs=2000,dnsAnsweredBackstopMs=5000,dnsUnansweredIdleMs=15000;
+// Without a relay socket a captured TCP tuple is reaped after 30 minutes. With a live relay,
+// keepalive on both legs detects dead peers, so idle time alone only ends it after 6 hours.
+constexpr uint64_t tcpIdleMs=1800000,tcpRelayIdleMs=21600000;
+// A failed refresh keeps the last good address for at most an hour after it was resolved.
+constexpr uint64_t proxyAddressTtlMs=300000,proxyAddressRetryMs=10000,proxyAddressStaleMs=3600000;
+constexpr uint32_t boundCacheMs=200;
+// Every policy input that stillBound() reads bumps this generation, so a per-flow cached
+// binding decision is discarded immediately by any rule/guard/proxy/identity change.
+static std::atomic<uint32_t> policyGeneration{1};
+static void bumpPolicy(){policyGeneration.fetch_add(1);}
 struct FlowEvent {
     uint64_t sequence,flow,at,created,sent,received;
     uint32_t pid,proxy,src,dst,sp,dp,protocol,stage,error,reserved;
@@ -58,31 +79,63 @@ static bool gatewayDhcpResponse(const Key& key,uint32_t index);
 static uint64_t elapsedSince(uint64_t now,uint64_t timestamp) { return now>=timestamp?now-timestamp:0; }
 static std::atomic<unsigned> liveFlowCount{0};
 static std::shared_mutex quarantineMutex;
-static std::map<Key,uint64_t> retiredTuples;
+// A closed relay's tuple, with the process identity that owned it, so a later owner of the
+// same tuple (another process, or the service's own upstream socket) is never mistaken for it.
+struct RetiredTuple { uint64_t expiry=0;uint32_t pid=0;uint64_t birth=0; };
+static std::map<Key,RetiredTuple> retiredTuples;
 static std::map<uint16_t,uint64_t> retiredAliases;
 static std::atomic<size_t> retiredTupleCount{0};
-static void quarantine(const Key& key,uint16_t alias,uint64_t at){
+static void quarantine(const Key& key,uint16_t alias,uint64_t at,uint32_t pid=0,uint64_t birth=0){
     if(!key.protocol)return;
     std::unique_lock lk(quarantineMutex);
-    if(key.protocol==6){auto& expiry=retiredTuples[key];expiry=(std::max)(expiry,at+240000);retiredTupleCount=retiredTuples.size();}
+    if(key.protocol==6){auto& tuple=retiredTuples[key];if(at+240000>=tuple.expiry){tuple.expiry=at+240000;tuple.pid=pid;tuple.birth=birth;}retiredTupleCount=retiredTuples.size();}
     if(alias){auto& expiry=retiredAliases[alias];expiry=(std::max)(expiry,at+240000);}
 }
-static bool quarantined(const Key& key){
+static bool retiredTuple(const Key& key,RetiredTuple& tuple){
     if(!retiredTupleCount.load())return false;
-    std::shared_lock lk(quarantineMutex);auto it=retiredTuples.find(key);return it!=retiredTuples.end()&&GetTickCount64()<=it->second;
+    std::shared_lock lk(quarantineMutex);auto it=retiredTuples.find(key);if(it==retiredTuples.end()||GetTickCount64()>it->second.expiry)return false;
+    tuple=it->second;return true;
+}
+static void forgetTuple(const Key& key){
+    if(!retiredTupleCount.load())return;
+    std::unique_lock lk(quarantineMutex);retiredTuples.erase(key);retiredTupleCount=retiredTuples.size();
 }
 static bool aliasRetired(uint16_t alias){std::shared_lock lk(quarantineMutex);auto it=retiredAliases.find(alias);return it!=retiredAliases.end()&&GetTickCount64()<=it->second;}
 struct Flow {
     Flow(){++liveFlowCount;}
     uint64_t id=++nextFlow,opened=GetTickCount64();
     Key key{}; RouteRule rule{}; uint16_t alias{}; uint64_t socketCreated{}; WINDIVERT_ADDRESS address{};
+    uint16_t relay=0; // listener port this TCP flow was redirected to; kept if the listener is replaced
     uint32_t gatewayHost=0,gatewayInterface=0;
     std::atomic<SOCKET> client{INVALID_SOCKET}, upstream{INVALID_SOCKET}, datagram{INVALID_SOCKET};
     std::atomic<bool> alive{true}, connected{false}; std::atomic<uint64_t> last{0},closedAt{0};
     std::atomic<uint64_t> sent{0},received{0};
+    // Packed stillBound() cache: bit 63 result, bits 32-62 policy generation, bits 0-31 tick.
+    std::atomic<uint64_t> boundCache{0};
     std::mutex queueMutex; std::deque<std::vector<uint8_t>> queue;
-    void close(uint32_t reason=Closed,uint32_t error=0) { if(alive.exchange(false)){closedAt=GetTickCount64();quarantine(key,alias,closedAt);--liveFlowCount;trace(*this,reason,error);} connected=false; for (auto* p : {&client,&upstream,&datagram}) { SOCKET s=p->exchange(INVALID_SOCKET); if(s!=INVALID_SOCKET) { shutdown(s,SD_BOTH); closesocket(s); } } }
-    ~Flow() { close(); }
+    // UDP doorbell. Created before the flow is published and closed only by the destructor,
+    // so packet threads holding a reference can always signal it.
+    HANDLE wake=nullptr;
+    // Sockets belong to the flow's worker. Other threads only interrupt pending I/O; the worker
+    // alone closes a handle, after removing it from its slot under this mutex. A recycled
+    // handle value can therefore never be cancelled, read or written on behalf of a dead flow.
+    std::mutex socketMutex;
+    void close(uint32_t reason=Closed,uint32_t error=0) { if(alive.exchange(false)){closedAt=GetTickCount64();quarantine(key,alias,closedAt,rule.pid,rule.created);--liveFlowCount;trace(*this,reason,error);} connected=false; interrupt(); }
+    void interrupt() {
+        {std::lock_guard lk(socketMutex);for(auto* p:{&client,&upstream,&datagram}){SOCKET s=p->load();if(s!=INVALID_SOCKET)CancelIoEx((HANDLE)s,nullptr);}}
+        if(wake)SetEvent(wake);
+    }
+    bool claim(std::atomic<SOCKET>& slot,SOCKET s){std::lock_guard lk(socketMutex);if(slot.load()!=INVALID_SOCKET)return false;slot=s;return true;}
+    // Owner only. Returns false when the flow was closed meanwhile; the socket is still released later.
+    bool adopt(std::atomic<SOCKET>& slot,SOCKET s){SOCKET old;{std::lock_guard lk(socketMutex);old=slot.exchange(s);}if(old!=INVALID_SOCKET&&old!=s)closesocket(old);return alive.load();}
+    // Owner only. An abortive release sends RST, so the peer sees a failure instead of a clean EOF.
+    void release(std::atomic<SOCKET>& slot,bool abortive=false){
+        SOCKET s;{std::lock_guard lk(socketMutex);s=slot.exchange(INVALID_SOCKET);}if(s==INVALID_SOCKET)return;
+        if(abortive){linger reset{1,0};setsockopt(s,SOL_SOCKET,SO_LINGER,(const char*)&reset,sizeof(reset));}
+        closesocket(s);
+    }
+    void releaseSockets(bool abortive=false){release(client,abortive);release(upstream,abortive);release(datagram);}
+    ~Flow() { close(); releaseSockets(); if(wake)CloseHandle(wake); }
 };
 static void trace(const Flow& f,uint32_t stage,uint32_t error) {
     if((stage==ClientEof||stage==UpstreamEof)&&!f.alive)return; // A local policy/socket close is not an upstream EOF.
@@ -129,7 +182,9 @@ static std::atomic<bool> active{false};
 static std::atomic<unsigned> workers{0};
 static std::thread captureThread, acceptThread, pruneThread, retryThread;
 static SOCKET listener=INVALID_SOCKET;
-static uint16_t listenPort=0, nextAlias=20000;
+static std::atomic<uint16_t> listenPort{0}; // replaced (never in place) if the listener dies
+static uint16_t nextAlias=20000;
+static std::atomic<bool> stopping{false}; // Core_Stop is draining relays: no new flows
 static bool relayPort(uint16_t port){if(port==listenPort)return true;std::lock_guard lk(listenerPortMutex);auto it=retiredListenerPorts.find(port);return it!=retiredListenerPorts.end()&&elapsedSince(GetTickCount64(),it->second)<=240000;}
 static HANDLE divert=INVALID_HANDLE_VALUE;
 static HMODULE driverLibrary=nullptr;
@@ -151,7 +206,10 @@ struct PacketMetrics {
         classifyUs{0},classifyMaxUs{0},sendUs{0},sendMaxUs{0},ageUs{0},ageMaxUs{0},ageSamples{0},unknown{0},overflow{0},parseErrors{0},
         routeUs{0},routeWaitUs{0},guardUs{0},guardWaitUs{0},ancestryWalks{0},ancestryUs{0},imageUs{0},parentQueries{0},parentErrors{0},
         sendFailures{0},sendHostUnreachable{0},expiredImpostors{0},lastSendError{0},
-        tcpQueueSamples{0},tcpQueueUs{0},tcpQueueMaxUs{0},tcpWouldBlock{0},tcpStallTimeouts{0};
+        tcpQueueSamples{0},tcpQueueUs{0},tcpQueueMaxUs{0},tcpWouldBlock{0},tcpStallTimeouts{0},
+        // Relay health: cap hits fail new TCP connections with RST instead of a silent drop.
+        flowCapHits{0},acceptErrors{0},lastAcceptError{0},spawnFailures{0},dialRetries{0},udpReassociations{0},
+        dnsFallbacks{0},resets{0},proxyResolveFailures{0};
 };
 static PacketMetrics packetMetrics;
 static std::wstring telemetryPath,telemetryDirectory;
@@ -185,8 +243,9 @@ static void saveTelemetry(){
         now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds,GetCurrentProcessId(),m.packets.load(),m.bytes.load(),m.batches.load(),m.impostor.load(),m.loopback.load(),m.icmp.load(),m.ownerQueries.load(),m.ownerUs.load(),m.ownerMaxUs.load(),m.classifyUs.load(),m.classifyMaxUs.load(),m.sendUs.load(),m.sendMaxUs.load(),m.ageUs.load(),m.ageMaxUs.load(),m.ageSamples.load(),m.unknown.load(),m.overflow.load(),m.parseErrors.load());
     fprintf(file,"{\"utc\":\"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ\",\"detail\":true,\"routeUs\":%llu,\"routeWaitUs\":%llu,\"guardUs\":%llu,\"guardWaitUs\":%llu,\"ancestryWalks\":%llu,\"ancestryUs\":%llu,\"imageUs\":%llu,\"parentQueries\":%llu,\"parentErrors\":%llu,\"sendFailures\":%llu,\"sendHostUnreachable\":%llu,\"expiredImpostors\":%llu,\"lastSendError\":%llu}\n",
         now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds,m.routeUs.load(),m.routeWaitUs.load(),m.guardUs.load(),m.guardWaitUs.load(),m.ancestryWalks.load(),m.ancestryUs.load(),m.imageUs.load(),m.parentQueries.load(),m.parentErrors.load(),m.sendFailures.load(),m.sendHostUnreachable.load(),m.expiredImpostors.load(),m.lastSendError.load());
-    fprintf(file,"{\"utc\":\"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ\",\"relay\":true,\"tcpQueueSamples\":%llu,\"tcpQueueUs\":%llu,\"tcpQueueMaxUs\":%llu,\"tcpWouldBlock\":%llu,\"tcpStallTimeouts\":%llu}\n",
-        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds,m.tcpQueueSamples.load(),m.tcpQueueUs.load(),m.tcpQueueMaxUs.load(),m.tcpWouldBlock.load(),m.tcpStallTimeouts.load());
+    fprintf(file,"{\"utc\":\"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ\",\"relay\":true,\"tcpQueueSamples\":%llu,\"tcpQueueUs\":%llu,\"tcpQueueMaxUs\":%llu,\"tcpWouldBlock\":%llu,\"tcpStallTimeouts\":%llu,\"liveFlows\":%u,\"workers\":%u,\"flowCapHits\":%llu,\"acceptErrors\":%llu,\"lastAcceptError\":%llu,\"spawnFailures\":%llu,\"dialRetries\":%llu,\"udpReassociations\":%llu,\"dnsFallbacks\":%llu,\"resets\":%llu,\"proxyResolveFailures\":%llu}\n",
+        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds,m.tcpQueueSamples.load(),m.tcpQueueUs.load(),m.tcpQueueMaxUs.load(),m.tcpWouldBlock.load(),m.tcpStallTimeouts.load(),
+        liveFlowCount.load(),workers.load(),m.flowCapHits.load(),m.acceptErrors.load(),m.lastAcceptError.load(),m.spawnFailures.load(),m.dialRetries.load(),m.udpReassociations.load(),m.dnsFallbacks.load(),m.resets.load(),m.proxyResolveFailures.load());
     fclose(file);
 }
 static void lifecycleEvent(const char* phase){
@@ -194,6 +253,12 @@ static void lifecycleEvent(const char* phase){
     WIN32_FILE_ATTRIBUTE_DATA info{};if(GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info)&&info.nFileSizeLow>1024*1024)MoveFileExW(path.c_str(),(path+L".previous").c_str(),MOVEFILE_REPLACE_EXISTING);
     if(_wfopen_s(&file,path.c_str(),L"a")||!file)return;SYSTEMTIME now;GetSystemTime(&now);
     fprintf(file,"%04u-%02u-%02uT%02u:%02u:%02uZ pid=%lu phase=%s error=%u\n",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,GetCurrentProcessId(),phase,lastError.load());fclose(file);
+}
+// Lifecycle line for a repeating condition, at most once a minute per condition.
+static void rareEvent(std::atomic<uint64_t>& previous,const char* phase){
+    uint64_t now=GetTickCount64(),last=previous.load();
+    if((last&&now-last<60000)||!previous.compare_exchange_strong(last,now))return;
+    lifecycleEvent(phase);
 }
 
 static uint16_t be16(const uint8_t* p) { return (uint16_t)((p[0]<<8)|p[1]); }
@@ -419,6 +484,19 @@ static bool stillBound(const Flow& f) {
     RouteRule r{};if(policyAction(f.rule.pid,birth,false,r,f.key.sp)!=1||r.proxy!=f.rule.proxy)return false;
     std::shared_lock lk(stateMutex);return !(r.reserved&2)||!globalBypassLan||f.key.dp==53||!lan4(f.key.dst);
 }
+// Per-packet/per-read binding check. route() takes stateMutex exclusively, so evaluating it for
+// every packet of every relay serialises the capture thread with all workers. A decision is
+// reused for at most boundCacheMs and never across a policy generation; process exit and
+// identity-driver health are therefore re-evaluated within 200 ms. Policy changes are immediate
+// (and replacePolicy still closes unbound flows directly with the uncached check).
+static bool stillBoundCached(Flow& f) {
+    const uint32_t generation=policyGeneration.load()&0x7fffffffu,now=(uint32_t)GetTickCount64();
+    const uint64_t cached=f.boundCache.load(std::memory_order_relaxed);
+    if(cached&&(uint32_t)((cached>>32)&0x7fffffffu)==generation&&now-(uint32_t)cached<boundCacheMs)return (cached>>63)!=0;
+    const bool result=stillBound(f); // generation was sampled first: a racing change forces a recheck
+    f.boundCache.store(((uint64_t)result<<63)|((uint64_t)generation<<32)|now,std::memory_order_relaxed);
+    return result;
+}
 static PROXY_CONFIG config(uint32_t id) { std::shared_lock lk(stateMutex);auto it=profiles.find(id);return it==profiles.end()?PROXY_CONFIG{}:it->second; }
 static void closeGoneUdpSockets() {
     DWORD bytes=0;if(GetExtendedUdpTable(nullptr,&bytes,FALSE,AF_INET,UDP_TABLE_OWNER_MODULE,0)!=ERROR_INSUFFICIENT_BUFFER)return;
@@ -516,19 +594,79 @@ static bool inject(std::span<uint8_t> p,WINDIVERT_ADDRESS address,bool modified=
     checksums(p,address,modified);
     if(!wdSend(divert,p.data(),(UINT)p.size(),nullptr,&address)){fatalSendError(GetLastError());return false;}return true;
 }
+// IPv4 TCP RST from the original remote endpoint to the local application, answering one of
+// the application's outbound segments (RFC 793 reset generation). Used only where the packet is
+// already being dropped fail-closed: nothing reaches the network, the app just stops waiting.
+static bool resetLocalTcp(std::span<const uint8_t> p,WINDIVERT_ADDRESS addr) {
+    if(p.size()<40||(p[0]>>4)!=4||p[9]!=6)return false;
+    const size_t ip=(p[0]&15)*4,total=(std::min)((size_t)be16(p.data()+2),p.size());
+    if(ip<20||ip+20>total)return false;
+    const uint8_t flags=p[ip+13];const size_t header=(size_t)(p[ip+12]>>4)*4;
+    if((flags&4)||header<20||ip+header>total)return false; // never answer a reset
+    const uint32_t payload=(uint32_t)(total-ip-header),seq=ntohl(word(p.data()+ip+4)),ack=ntohl(word(p.data()+ip+8));
+    std::array<uint8_t,40> r{};r[0]=0x45;put16(r.data()+2,40);r[8]=64;r[9]=6;
+    memcpy(r.data()+12,p.data()+16,4);memcpy(r.data()+16,p.data()+12,4);
+    memcpy(r.data()+20,p.data()+ip+2,2);memcpy(r.data()+22,p.data()+ip,2);
+    const bool acked=(flags&0x10)!=0;const uint32_t rseq=htonl(acked?ack:0),rack=htonl(seq+payload+((flags&2)?1:0)+((flags&1)?1:0));
+    memcpy(r.data()+24,&rseq,4);memcpy(r.data()+28,&rack,4);r[32]=0x50;r[33]=acked?0x04:0x14;
+    addr.Outbound=0;addr.Loopback=0;addr.Impostor=0;
+    if(!inject(r,addr))return false;
+    ++packetMetrics.resets;return true;
+}
+static bool hasTcpPayload(std::span<const uint8_t> p) {
+    if(p.size()<40||(p[0]>>4)!=4||p[9]!=6)return false;
+    const size_t ip=(p[0]&15)*4,total=(std::min)((size_t)be16(p.data()+2),p.size());
+    return ip>=20&&ip+20<=total&&ip+(size_t)(p[ip+12]>>4)*4<total;
+}
+static void tcpOptions(SOCKET s,DWORD timeout) {
+    int on=1;setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(const char*)&on,sizeof(on));
+    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char*)&timeout,sizeof(timeout));setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char*)&timeout,sizeof(timeout));
+}
+// Data phase: no I/O timeout, TCP keepalive instead (ProxyBridge pb_relay.c data-phase setup).
+static void streamOptions(SOCKET s,ULONG idle=keepaliveIdleMs,ULONG interval=keepaliveIntervalMs) {
+    tcpOptions(s,0);BOOL on=TRUE;setsockopt(s,SOL_SOCKET,SO_KEEPALIVE,(const char*)&on,sizeof(on));
+    tcp_keepalive keepalive{1,idle,interval};DWORD bytes=0;WSAIoctl(s,SIO_KEEPALIVE_VALS,&keepalive,sizeof(keepalive),nullptr,0,&bytes,nullptr,nullptr);
+}
 static SOCKET openLocal(uint32_t destination,uint16_t port,bool udp=false) {
     SOCKET s=socket(AF_INET,udp?SOCK_DGRAM:SOCK_STREAM,udp?IPPROTO_UDP:IPPROTO_TCP);if(s==INVALID_SOCKET)return s;
-    if(!udp)configure_tcp_socket(s,65536,5000);
+    if(!udp)tcpOptions(s,handshakeTimeoutMs); // bounded only until the relay starts
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=destination;addr.sin_port=htons(port);
-    if(!destination||(udp?connect(s,(sockaddr*)&addr,sizeof(addr)):connect_with_timeout(s,(sockaddr*)&addr,sizeof(addr),3000))){int error=WSAGetLastError();closesocket(s);WSASetLastError(error);return INVALID_SOCKET;}return s;
+    if(!destination||(udp?connect(s,(sockaddr*)&addr,sizeof(addr)):connect_with_timeout(s,(sockaddr*)&addr,sizeof(addr),dialTimeoutMs))){int error=WSAGetLastError();closesocket(s);WSASetLastError(error);return INVALID_SOCKET;}return s;
+}
+// Proxy host names are resolved at most every five minutes. A failed refresh keeps the last good
+// address, so a resolver blip cannot fail every new flow. Numeric hosts never touch DNS.
+struct ProxyAddress { uint32_t ip=0;uint64_t resolvedAt=0,attemptedAt=0;bool refreshing=false; };
+static std::mutex proxyAddressMutex;
+static std::map<std::string,ProxyAddress> proxyAddresses;
+static uint32_t (*proxyResolver)(const char*)=resolve_hostname; // replaced by packet-path fixtures
+static uint32_t proxyAddress(const char* host) {
+    IN_ADDR numeric{};if(InetPtonA(AF_INET,host,&numeric)==1)return numeric.s_addr;
+    const std::string name(host);uint64_t now=GetTickCount64();
+    auto usable=[](const ProxyAddress& entry,uint64_t at){return entry.ip&&elapsedSince(at,entry.resolvedAt)<proxyAddressStaleMs;};
+    {std::lock_guard lk(proxyAddressMutex);auto& entry=proxyAddresses[name];
+        if(entry.ip&&elapsedSince(now,entry.resolvedAt)<proxyAddressTtlMs)return entry.ip;
+        if(usable(entry,now)&&(entry.refreshing||elapsedSince(now,entry.attemptedAt)<proxyAddressRetryMs))return entry.ip;
+        entry.refreshing=true;entry.attemptedAt=now;}
+    const uint32_t ip=proxyResolver(host);
+    std::lock_guard lk(proxyAddressMutex);auto& entry=proxyAddresses[name];entry.refreshing=false;
+    if(ip){entry.ip=ip;entry.resolvedAt=GetTickCount64();return ip;}
+    ++packetMetrics.proxyResolveFailures;
+    return usable(entry,GetTickCount64())?entry.ip:0; // past the stale limit the dial fails
 }
 static SOCKET dial(const PROXY_CONFIG& cfg) {
     if(!cfg.port||!cfg.host[0])return INVALID_SOCKET;
-    return openLocal(resolve_hostname(cfg.host),cfg.port);
+    const uint32_t ip=proxyAddress(cfg.host);if(!ip){WSASetLastError(WSAHOST_NOT_FOUND);return INVALID_SOCKET;}
+    return openLocal(ip,cfg.port);
 }
+// Proxied DNS goes to a public resolver through the proxy. The last resolver that answered is
+// preferred; a timeout switches to the other one.
+static uint32_t dnsResolver(unsigned index){return index%2?inet_addr("8.8.8.8"):inet_addr("1.1.1.1");}
+static std::atomic<unsigned> preferredDns{0};
+static uint32_t alternateDns(uint32_t resolver){return resolver==dnsResolver(0)?dnsResolver(1):dnsResolver(0);}
+static bool dnsResolverAddress(uint32_t address){return address==dnsResolver(0)||address==dnsResolver(1);}
 static bool localGatewayFlow(const Flow& f){return f.gatewayInterface&&f.rule.proxy==0;}
 static uint32_t relayDestination(const Flow& f) {
-    if(!localGatewayFlow(f))return f.key.dp==53?inet_addr("1.1.1.1"):f.key.dst;
+    if(!localGatewayFlow(f))return f.key.dp==53?dnsResolver(preferredDns.load()):f.key.dst;
     if(f.key.dp!=53||f.key.dst!=f.gatewayHost)return f.key.dst;
     // DHCP advertises the dedicated gateway as DNS. Local routes use the host's IPv4 resolver.
     ULONG size=0;GetNetworkParams(nullptr,&size);if(!size||size>65536)return inet_addr("1.1.1.1");std::vector<uint8_t> data(size);
@@ -539,63 +677,189 @@ static uint32_t relayDestination(const Flow& f) {
         }
     return inet_addr("1.1.1.1");
 }
-static void spawn(std::function<void()> task) {
-    ++workers;try {std::thread([task](){try{task();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;}--workers;}).detach();}catch(...){--workers;throw;}
+// Thread creation can fail under resource pressure. Report that to the caller instead of throwing
+// through the capture/accept loops, which used to end those loops permanently.
+static bool spawn(std::function<void()> task) {
+    ++workers;
+    try {std::thread([task](){try{task();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;}--workers;}).detach();return true;}
+    catch(...){--workers;++packetMetrics.spawnFailures;lastError=ERROR_NOT_ENOUGH_MEMORY;return false;}
 }
+static std::atomic<uint64_t> acceptErrorLogged{0},flowCapLogged{0},spawnFailureLogged{0};
+// Queue one outbound datagram and ring the worker's doorbell, so it is sent immediately
+// instead of on the worker's next polling tick.
+static void enqueueDatagram(Flow& f,const uint8_t* begin,const uint8_t* end,uint32_t pid,uint64_t birth,uint32_t length) {
+    bool queued=false;{std::lock_guard lk(f.queueMutex);if(f.queue.size()<udpQueueLimit){f.queue.emplace_back(begin,end);queued=true;}}
+    if(!queued){count(pid,0,0,length,birth);return;}
+    if(f.wake)SetEvent(f.wake);
+}
+// Per-process accounting takes stateMutex exclusively; relays coalesce it to four updates a second.
+// Flow::sent/received (diagnostic events) are still updated immediately.
+struct TrafficBatch {
+    Flow& f;uint64_t sent=0,received=0,flushed=GetTickCount64();
+    void add(uint64_t up,uint64_t down){sent+=up;received+=down;if(elapsedSince(GetTickCount64(),flushed)>=250)flush();}
+    void flush(){if(sent||received)count(f.rule.pid,sent,received,0,f.rule.created);sent=received=0;flushed=GetTickCount64();}
+    ~TrafficBatch(){flush();}
+};
 static void udpWorker(std::shared_ptr<Flow> f) {
     // Release exited application sockets before requesting another association from the same proxy.
     closeGoneUdpSockets();if(!f->alive)return;
-    bool local=localGatewayFlow(*f);auto cfg=config(f->rule.proxy);SOCKET control=INVALID_SOCKET;
-    sockaddr_in relay{};
-    uint32_t destination=relayDestination(*f);
-    if(!local){control=dial(cfg);f->upstream=control;
-        if(control==INVALID_SOCKET){f->close(DialFailed,WSAGetLastError());return;}
-        WSASetLastError(0);if(socks5_udp_associate_with_config(control,&relay,&cfg)){f->close(SocksFailed,WSAGetLastError());return;}
-        if(relay.sin_addr.s_addr==0)relay.sin_addr.s_addr=resolve_hostname(cfg.host);
-    }
-    SOCKET udp=local?openLocal(destination,f->key.dp,true):socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);f->datagram=udp;
-    if(udp==INVALID_SOCKET||(!local&&connect(udp,(sockaddr*)&relay,sizeof(relay)))){f->close(UdpFailed,WSAGetLastError());return;}
-    f->connected=true;trace(*f,Connected);
-    configure_udp_socket(udp,262144,1000);
-    while(active&&f->alive&&stillBound(*f)&&elapsedSince(GetTickCount64(),f->last.load())<60000) {
-        std::deque<std::vector<uint8_t>> pending;
-        {std::lock_guard lk(f->queueMutex);pending.swap(f->queue);}
-        for(auto& payload:pending) {
-            std::vector<uint8_t> msg;
-            if(!local){msg.resize(10+payload.size());msg[3]=1;memcpy(msg.data()+4,&destination,4);put16(msg.data()+8,f->key.dp);memcpy(msg.data()+10,payload.data(),payload.size());}
-            auto& outgoing=local?payload:msg;
-            if(send(udp,outgoing.empty()?"":(char*)outgoing.data(),(int)outgoing.size(),0)==SOCKET_ERROR){f->close(SendToProxyFailed,WSAGetLastError());break;}
-            f->sent+=payload.size();
-            count(f->rule.pid,payload.size(),0,0,f->rule.created);
+    // Event objects outlive the owner guard: sockets (and their event selections) are released first.
+    struct Events{WSAEVENT udp=WSACreateEvent(),control=WSACreateEvent();~Events(){if(udp!=WSA_INVALID_EVENT)WSACloseEvent(udp);if(control!=WSA_INVALID_EVENT)WSACloseEvent(control);}} events;
+    struct Owner{Flow& f;~Owner(){f.releaseSockets();}} owner{*f};
+    if(events.udp==WSA_INVALID_EVENT||events.control==WSA_INVALID_EVENT){f->close(UdpFailed,WSAGetLastError());return;}
+    const bool local=localGatewayFlow(*f),dnsFlow=f->key.dp==53,proxiedDns=dnsFlow&&!local;const auto cfg=config(f->rule.proxy);
+    uint32_t destination=relayDestination(*f),stage=0,error=0;
+    SOCKET control=INVALID_SOCKET,udp=INVALID_SOCKET;
+    // Sockets are event-driven (non-blocking): the worker waits on datagrams, the control
+    // channel and the enqueue doorbell together.
+    auto establish=[&]()->bool{
+        sockaddr_in relay{};
+        if(!local){
+            control=dial(cfg);if(control==INVALID_SOCKET){stage=DialFailed;error=WSAGetLastError();return false;}
+            if(!f->adopt(f->upstream,control)){stage=Closed;return false;}
+            WSASetLastError(0);if(socks5_udp_associate_with_config(control,&relay,&cfg)){stage=SocksFailed;error=WSAGetLastError();return false;}
+            // BND.ADDR 0.0.0.0 means the address of the control connection (RFC 1928).
+            if(!relay.sin_addr.s_addr){sockaddr_in peer{};int size=sizeof(peer);if(!getpeername(control,(sockaddr*)&peer,&size))relay.sin_addr=peer.sin_addr;}
+            // Keep the association's control channel alive and remove the negotiation timeouts.
+            streamOptions(control,controlKeepaliveIdleMs,controlKeepaliveIntervalMs);
+            if(WSAEventSelect(control,events.control,FD_READ|FD_CLOSE)){stage=UdpFailed;error=WSAGetLastError();return false;}
         }
-        fd_set read;FD_ZERO(&read);FD_SET(udp,&read);if(!local)FD_SET(control,&read);timeval timeout{0,20000};
-        int ready=select(0,&read,nullptr,nullptr,&timeout);if(ready<0)break;
-        if(!local&&FD_ISSET(control,&read)){trace(*f,UpstreamEof);break;} // association lifetime is its TCP control channel
-        if(!FD_ISSET(udp,&read))continue;
-        uint8_t data[65535];int length=recv(udp,(char*)data,sizeof(data),0);
-        int header=local?0:10;
-        if(length<header)continue;
-        if(!local&&(data[0]||data[1]||data[2]||data[3]!=1||word(data+4)!=destination||be16(data+8)!=f->key.dp))continue;
-        int payloadLength=length-header;
-        if(payloadLength>65507)continue;
-        std::vector<uint8_t> response(28+payloadLength);response[0]=0x45;put16(response.data()+2,(uint16_t)response.size());response[8]=64;response[9]=17;
-        memcpy(response.data()+12,&f->key.dst,4);memcpy(response.data()+16,&f->key.src,4);
-        put16(response.data()+20,f->key.dp);put16(response.data()+22,f->key.sp);put16(response.data()+24,(uint16_t)(8+payloadLength));memcpy(response.data()+28,data+header,payloadLength);
-        auto addr=f->address;addr.Outbound=f->gatewayInterface?1:0;addr.Loopback=0;addr.Impostor=0;
-        if(f->gatewayInterface){addr.Layer=WINDIVERT_LAYER_NETWORK;addr.Network.IfIdx=f->gatewayInterface;addr.Network.SubIfIdx=0;}
-        if(stillBound(*f)&&inject(response,addr)){f->received+=payloadLength;count(f->rule.pid,0,payloadLength,0,f->rule.created);}
+        udp=local?openLocal(destination,f->key.dp,true):socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+        if(udp==INVALID_SOCKET){stage=UdpFailed;error=WSAGetLastError();return false;}
+        if(!f->adopt(f->datagram,udp)){stage=Closed;return false;}
+        if(!local&&connect(udp,(sockaddr*)&relay,sizeof(relay))){stage=UdpFailed;error=WSAGetLastError();return false;}
+        configure_udp_socket(udp,262144,1000);
+        if(WSAEventSelect(udp,events.udp,FD_READ)){stage=UdpFailed;error=WSAGetLastError();return false;}
+        stage=0;error=0;return true;
+    };
+    if(!establish()){f->close(stage,error);return;}
+    f->connected=true;trace(*f,Connected);
+    // A lost control channel ends the proxy's association. Re-associate the same flow (a few times
+    // per minute at most) so the application keeps its socket; give up and end the flow otherwise.
+    unsigned reassociations=0;uint64_t reassociationWindow=GetTickCount64();
+    auto reassociate=[&]()->bool{
+        const uint64_t now=GetTickCount64();
+        if(elapsedSince(now,reassociationWindow)>60000){reassociationWindow=now;reassociations=0;}
+        if(++reassociations>3){stage=Closed;error=0;return false;}
+        ++packetMetrics.udpReassociations;
+        for(int attempt=0;attempt<2;attempt++){
+            if(attempt)for(int i=0;i<10&&active&&f->alive;i++)Sleep(50);
+            if(!active||!f->alive||!stillBoundCached(*f)){stage=Closed;error=0;return false;}
+            f->release(f->upstream);f->release(f->datagram);control=udp=INVALID_SOCKET;
+            if(establish()){trace(*f,Connected);return true;}
+        }
+        return false;
+    };
+    TrafficBatch traffic{*f};
+    struct PendingQuery{uint16_t id;std::vector<uint8_t> payload;uint64_t sentAt;bool retried;};
+    std::vector<PendingQuery> queries; // proxied DNS only: unanswered queries, for resolver fallback
+    std::vector<uint8_t> data(65535),message;
+    auto transmit=[&](const std::vector<uint8_t>& payload,uint32_t target)->int{ // 0 or a Winsock error
+        const std::vector<uint8_t>* outgoing=&payload;
+        if(!local){message.assign(10+payload.size(),0);message[3]=1;memcpy(message.data()+4,&target,4);put16(message.data()+8,f->key.dp);
+            if(!payload.empty())memcpy(message.data()+10,payload.data(),payload.size());outgoing=&message;}
+        return send(udp,outgoing->empty()?"":(const char*)outgoing->data(),(int)outgoing->size(),0)==SOCKET_ERROR?WSAGetLastError():0;
+    };
+    uint32_t reason=Closed;
+    for(;;) {
+        // Reset the doorbell before every check: a close() or enqueue after this point rings it
+        // again, so neither can be lost to the reset.
+        if(f->wake)ResetEvent(f->wake);
+        const uint64_t now=GetTickCount64();
+        if(!active){reason=EngineStopped;break;}
+        if(!f->alive)break;
+        if(!stillBoundCached(*f)){reason=PolicyClosed;break;}
+        // A DNS socket is done shortly after its answers; holding its association, control
+        // connection and thread for the full UDP idle time exhausted workers under load.
+        const bool answered=dnsFlow&&f->received.load()&&queries.empty();
+        if(elapsedSince(now,f->last.load())>=(answered?dnsAnsweredLingerMs:dnsFlow?dnsUnansweredIdleMs:udpIdleMs)){reason=IdleExpired;break;}
+        std::deque<std::vector<uint8_t>> pending;{std::lock_guard lk(f->queueMutex);pending.swap(f->queue);}
+        bool failed=false;
+        for(auto& payload:pending) {
+            const int sendError=transmit(payload,destination);
+            if(sendError==WSAEWOULDBLOCK||sendError==WSAENOBUFS){count(f->rule.pid,0,0,payload.size(),f->rule.created);continue;}
+            if(sendError){reason=SendToProxyFailed;error=sendError;failed=true;break;}
+            f->sent+=payload.size();traffic.add(payload.size(),0);
+            if(proxiedDns&&payload.size()>=12){if(queries.size()>=16)queries.erase(queries.begin());queries.push_back({be16(payload.data()),payload,now,false});}
+        }
+        if(failed)break;
+        HANDLE waits[3];DWORD handles=0;waits[handles++]=events.udp;if(!local)waits[handles++]=events.control;if(f->wake)waits[handles++]=f->wake;
+        uint64_t timeout=f->wake?200:20;
+        for(const auto& query:queries)if(!query.retried)timeout=(std::min)(timeout,query.sentAt+1500>now?query.sentAt+1500-now:0);
+        if(WSAWaitForMultipleEvents(handles,waits,FALSE,(DWORD)timeout,FALSE)==WSA_WAIT_FAILED){reason=SelectFailed;error=WSAGetLastError();break;}
+        if(!local) {
+            WSANETWORKEVENTS happened{};bool lost=WSAEnumNetworkEvents(control,events.control,&happened)!=0||(happened.lNetworkEvents&FD_CLOSE);
+            if(!lost&&(happened.lNetworkEvents&FD_READ)){char sink[256];for(;;){int n=recv(control,sink,sizeof(sink),0);if(n>0)continue;if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)lost=true;break;}}
+            if(lost) {
+                trace(*f,UpstreamEof); // the association's lifetime is its TCP control channel
+                if(!reassociate()){reason=stage;break;}
+                continue;
+            }
+        }
+        WSANETWORKEVENTS readable{};WSAEnumNetworkEvents(udp,events.udp,&readable);
+        for(int i=0;i<64;i++) {
+            const int length=recv(udp,(char*)data.data(),(int)data.size(),0);
+            if(length<0){const int e=WSAGetLastError();if(e==WSAEWOULDBLOCK)break;if(e==WSAECONNRESET||e==WSAENETRESET||e==WSAEMSGSIZE)continue;reason=UdpFailed;error=e;failed=true;break;}
+            const int header=local?0:10;if(length<header)continue;
+            uint32_t source=0;
+            if(!local){
+                source=word(data.data()+4);
+                if(data[0]||data[1]||data[2]||data[3]!=1||be16(data.data()+8)!=f->key.dp)continue;
+                if(proxiedDns?!dnsResolverAddress(source):source!=destination)continue;
+            }
+            const int payloadLength=length-header;
+            if(payloadLength>65507)continue;
+            f->last=GetTickCount64(); // inbound traffic keeps receive-only flows (voice, server push) alive
+            if(proxiedDns&&payloadLength>=2){
+                const uint16_t id=be16(data.data()+header);
+                queries.erase(std::remove_if(queries.begin(),queries.end(),[&](const PendingQuery& q){return q.id==id;}),queries.end());
+                preferredDns=source==dnsResolver(1)?1u:0u;
+            }
+            std::vector<uint8_t> response(28+payloadLength);response[0]=0x45;put16(response.data()+2,(uint16_t)response.size());response[8]=64;response[9]=17;
+            memcpy(response.data()+12,&f->key.dst,4);memcpy(response.data()+16,&f->key.src,4);
+            put16(response.data()+20,f->key.dp);put16(response.data()+22,f->key.sp);put16(response.data()+24,(uint16_t)(8+payloadLength));memcpy(response.data()+28,data.data()+header,payloadLength);
+            auto addr=f->address;addr.Outbound=f->gatewayInterface?1:0;addr.Loopback=0;addr.Impostor=0;
+            if(f->gatewayInterface){addr.Layer=WINDIVERT_LAYER_NETWORK;addr.Network.IfIdx=f->gatewayInterface;addr.Network.SubIfIdx=0;}
+            if(stillBoundCached(*f)&&inject(response,addr)){f->received+=payloadLength;traffic.add(0,payloadLength);}
+        }
+        if(failed)break;
+        // Resolver fallback: an unanswered query is re-sent once through the other public resolver.
+        if(proxiedDns) {
+            const uint64_t at=GetTickCount64();bool switched=false;
+            for(auto& query:queries)if(!query.retried&&elapsedSince(at,query.sentAt)>=1500) {
+                if(!switched){destination=alternateDns(destination);preferredDns=destination==dnsResolver(1)?1u:0u;++packetMetrics.dnsFallbacks;switched=true;}
+                query.retried=true;query.sentAt=at;
+                const int sendError=transmit(query.payload,destination);if(!sendError){f->sent+=query.payload.size();traffic.add(query.payload.size(),0);}
+            }
+        }
     }
-    f->close();
+    f->close(reason,error);
 }
 #include "TcpRelay.h"
 static void tcpWorker(std::shared_ptr<Flow> f,SOCKET accepted) {
-    f->client=accepted;bool local=localGatewayFlow(*f);auto cfg=config(f->rule.proxy);uint32_t destination=relayDestination(*f);
-    SOCKET remote=local?openLocal(destination,f->key.dp):dial(cfg);f->upstream=remote;
-    if(remote==INVALID_SOCKET){f->close(DialFailed,WSAGetLastError());return;}
-    WSASetLastError(0);if(!local&&socks5_connect(remote,destination,f->key.dp,&cfg)){f->close(SocksFailed,WSAGetLastError());return;}
-    if(!stillBound(*f)){f->close(PolicyClosed);return;}
-    uint32_t error=0,reason=tcpPump(f,accepted,remote,true,error);
-    // Keep alias briefly so FIN/RST packets still receive reverse translation.
+    struct Owner{Flow& f;bool abortive=true;~Owner(){f.releaseSockets(abortive);}} owner{*f};
+    const bool local=localGatewayFlow(*f);const auto cfg=config(f->rule.proxy);uint32_t destination=relayDestination(*f);
+    uint32_t stage=0,error=0;SOCKET remote=INVALID_SOCKET;
+    // One retry absorbs a transient proxy refusal/reset (proxied DNS retries via the other
+    // resolver). A definitive failure then resets the application's connection immediately
+    // instead of leaving it to its own ~21 s connect timeout. Never a direct fallback.
+    for(int attempt=0;attempt<2;attempt++) {
+        if(attempt){if(!active||!f->alive)break;++packetMetrics.dialRetries;f->release(f->upstream);if(!local&&f->key.dp==53)destination=alternateDns(destination);}
+        remote=local?openLocal(destination,f->key.dp):dial(cfg);
+        if(remote==INVALID_SOCKET){stage=DialFailed;error=WSAGetLastError();continue;}
+        if(!f->adopt(f->upstream,remote)){stage=Closed;error=0;break;}
+        WSASetLastError(0);
+        if(local||!socks5_connect(remote,destination,f->key.dp,&cfg)){stage=0;error=0;break;}
+        stage=SocksFailed;error=WSAGetLastError();
+    }
+    if(!stage&&!stillBound(*f))stage=PolicyClosed;
+    // Reset while the alias still maps the listener's RST back to the application.
+    if(stage){f->release(f->client,true);f->close(stage,error);return;}
+    const uint32_t reason=tcpPump(f,accepted,remote,true,error);
+    // Anything but a clean two-way EOF is a failure: reset both legs instead of presenting a
+    // truncated stream as complete. Keep the alias briefly so FIN/RST still reverse-translate.
+    owner.abortive=reason!=Closed;
+    if(owner.abortive)f->release(f->client,true);
     f->close(reason,error);
 }
 // Actual common relay pump, exercised with loopback socket pairs without loading WinDivert.
@@ -603,23 +867,65 @@ API uint32_t Core_RelayForTest(SOCKET accepted,SOCKET remote,uint32_t pid,uint64
     auto f=std::make_shared<Flow>();f->rule.pid=pid;f->rule.created=birth;f->key.protocol=6;trace(*f,Captured);
     uint32_t error=0,reason=tcpPump(f,accepted,remote,false,error);f->close(reason,error);return reason;
 }
+// Tests shorten the no-progress limit; 0 restores the default.
+API void Core_SetRelayStallLimitForTest(uint32_t milliseconds){relayStallLimitMs=milliseconds?milliseconds:defaultRelayStallMs;}
 API int Core_ReadRelayMetrics(uint64_t* values,uint32_t capacity) {
     if(!values||capacity<5)return 0;
     values[0]=packetMetrics.tcpQueueSamples.load();values[1]=packetMetrics.tcpQueueUs.load();values[2]=packetMetrics.tcpQueueMaxUs.load();
     values[3]=packetMetrics.tcpWouldBlock.load();values[4]=packetMetrics.tcpStallTimeouts.load();return 5;
 }
+static std::atomic<bool> acceptFailed{false};
+static void resetClose(SOCKET s){linger reset{1,0};setsockopt(s,SOL_SOCKET,SO_LINGER,(const char*)&reset,sizeof(reset));closesocket(s);}
+// Per-connection accept errors (a peer that reset before accept, a transient resource shortage)
+// must never end this loop: that silently stopped every new proxied TCP connection. Only a
+// listener that is itself gone ends it, and Core_IsRunning then reports the engine unhealthy.
 static void acceptLoop() {
+    struct Exit{~Exit(){if(active)acceptFailed=true;}} exitGuard;
     while(active) {
         fd_set ready;FD_ZERO(&ready);FD_SET(listener,&ready);timeval timeout{0,200000};
-        int count=select(0,&ready,nullptr,nullptr,&timeout);if(!active)break;if(count==0)continue;if(count<0)break;
-        sockaddr_in peer{};int len=sizeof(peer);SOCKET s=accept(listener,(sockaddr*)&peer,&len);
-        if(s==INVALID_SOCKET){if(WSAGetLastError()==WSAEWOULDBLOCK)continue;break;}
+        int count=select(0,&ready,nullptr,nullptr,&timeout);if(!active)break;if(count==0)continue;
+        sockaddr_in peer{};int len=sizeof(peer);SOCKET s=count>0?accept(listener,(sockaddr*)&peer,&len):INVALID_SOCKET;
+        if(s==INVALID_SOCKET) {
+            const int error=WSAGetLastError();if(count>0&&error==WSAEWOULDBLOCK)continue;
+            ++packetMetrics.acceptErrors;packetMetrics.lastAcceptError=(uint32_t)error;rareEvent(acceptErrorLogged,"accept-error");
+            if(error==WSAENOTSOCK||error==WSAEINVAL||error==WSANOTINITIALISED){lastError=error;break;}
+            // Every other error backs off, so a persistent one (e.g. WSAENETDOWN while select keeps
+            // reporting the listener readable) can never spin. A reset peer is a single event.
+            Sleep(count>0&&error==WSAECONNRESET?10:100);
+            continue;
+        }
         u_long blocking=0;ioctlsocket(s,FIONBIO,&blocking);
         std::shared_ptr<Flow> f;
         {std::lock_guard lk(flowMutex);auto it=aliases.find(ntohs(peer.sin_port));if(it!=aliases.end()&&(it->second->gatewayInterface?it->second->key.src:it->second->key.dst)==peer.sin_addr.s_addr)f=it->second;}
-        if(!f||!f->alive||f->client!=INVALID_SOCKET){closesocket(s);continue;}
-        spawn([f,s](){tcpWorker(f,s);});
+        if(!f||!f->alive||!f->claim(f->client,s)){resetClose(s);continue;}
+        if(!spawn([f,s](){tcpWorker(f,s);})){rareEvent(spawnFailureLogged,"spawn-failed");f->release(f->client,true);f->close(DialFailed,ERROR_NOT_ENOUGH_MEMORY);}
     }
+}
+static bool startAcceptThread() { // lifecycleMutex is held
+    try {acceptThread=std::thread([](){try{acceptLoop();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;}});return true;}
+    catch(...){acceptFailed=true;lastError=ERROR_NOT_ENOUGH_MEMORY;return false;}
+}
+// A listener that is itself gone is replaced on a new port. Established relays keep the port they
+// were redirected to (Flow::relay); prune keeps that port a relay port while they use it, and the
+// usual 240 s afterwards, so their packets are never mistaken for the service's direct traffic.
+static bool replaceListener() { // lifecycleMutex is held, no accept loop is running
+    SOCKET next=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(next==INVALID_SOCKET){lastError=WSAGetLastError();return false;}
+    sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=INADDR_ANY;int size=sizeof(local);u_long nonblocking=1;
+    if(bind(next,(sockaddr*)&local,sizeof(local))||listen(next,SOMAXCONN)||ioctlsocket(next,FIONBIO,&nonblocking)||getsockname(next,(sockaddr*)&local,&size)){lastError=WSAGetLastError();closesocket(next);return false;}
+    {std::lock_guard lk(listenerPortMutex);if(const uint16_t old=listenPort)retiredListenerPorts[old]=GetTickCount64();}
+    listener=next;listenPort=ntohs(local.sin_port);lifecycleEvent("listener-replaced");return true;
+}
+// Restart a failed accept loop; established relays are unaffected.
+static bool restartAccept() { // lifecycleMutex is held
+    if(acceptThread.joinable())acceptThread.join(); // the failed loop has already returned
+    BOOL listening=FALSE;int size=sizeof(listening);
+    const bool valid=listener!=INVALID_SOCKET&&!getsockopt(listener,SOL_SOCKET,SO_ACCEPTCONN,(char*)&listening,&size);
+    if(!valid||!listening) {
+        if(valid)closesocket(listener); // an open handle that no longer listens; a closed handle is never closed twice
+        listener=INVALID_SOCKET;if(!replaceListener())return false;
+    }
+    acceptFailed=false;if(!startAcceptThread())return false;
+    lifecycleEvent("accept-restarted");return true;
 }
 static void prune(uint64_t now=GetTickCount64()) {
     closeGoneUdpSockets();
@@ -640,17 +946,25 @@ static void prune(uint64_t now=GetTickCount64()) {
     for(auto& f:snapshot) {
         if(f->alive&&!f->gatewayInterface&&f->key.protocol==6&&tableValid&&elapsedSince(now,f->opened)>1000&&!tcpSockets.count(f->key))f->close(SocketGone);
         const uint64_t idle=elapsedSince(now,f->last.load());
-        if(f->alive&&((f->key.protocol==17&&idle>60000)||(f->key.protocol==6&&idle>1800000))){f->close(IdleExpired);f->closedAt=now;}
+        // UDP: answered DNS lingers briefly (the worker itself ends it after 2 s; this is the
+        // backstop). TCP with a live relay socket relies on keepalive and the owner table above.
+        uint64_t limit=tcpIdleMs;
+        if(f->key.protocol==17)limit=f->key.dp==53?(f->received.load()?dnsAnsweredBackstopMs:dnsUnansweredIdleMs):udpIdleMs;
+        else if(f->client.load()!=INVALID_SOCKET)limit=tcpRelayIdleMs;
+        if(f->alive&&(f->key.protocol==17||f->key.protocol==6)&&idle>limit){f->close(IdleExpired);f->closedAt=now;}
         if(!f->alive) {
             std::lock_guard lk(flowMutex);auto it=flows.find(f->key);
             if(it!=flows.end()&&it->second==f)flows.erase(it);
         }
     }
+    // A replaced listener's port stays a relay port while live relays still use it.
+    {std::set<uint16_t> relayPorts;for(const auto& f:snapshot)if(f->alive&&f->relay)relayPorts.insert(f->relay);
+        if(!relayPorts.empty()){const uint16_t current=listenPort;std::lock_guard lk(listenerPortMutex);for(uint16_t port:relayPorts)if(port!=current)retiredListenerPorts[port]=now;}}
     {std::lock_guard lk(flowMutex);for(auto it=aliases.begin();it!=aliases.end();){
         if(!it->second->alive)it=aliases.erase(it);else ++it;
     }}
     {std::unique_lock lk(quarantineMutex);
-        for(auto it=retiredTuples.begin();it!=retiredTuples.end();)if(now>it->second)it=retiredTuples.erase(it);else ++it;
+        for(auto it=retiredTuples.begin();it!=retiredTuples.end();)if(now>it->second.expiry)it=retiredTuples.erase(it);else ++it;
         for(auto it=retiredAliases.begin();it!=retiredAliases.end();)if(now>it->second)it=retiredAliases.erase(it);else ++it;
         retiredTupleCount=retiredTuples.size();
     }
@@ -704,12 +1018,28 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
         if(off>=20&&off+20<=length&&!(p[off+13]&2)){
             Key key{word(p.data()+12),word(p.data()+16),be16(p.data()+off),be16(p.data()+off+2),6};
             std::shared_ptr<Flow> existing;if(liveFlowCount.load()){std::lock_guard lk(flowMutex);auto it=flows.find(key);if(it!=flows.end())existing=it->second;}
-            if(existing){
-                if(!existing->alive||!stillBound(*existing))return true;
+            if(existing&&existing->alive&&stillBoundCached(*existing)){
                 existing->last=GetTickCount64();memcpy(p.data()+12,&key.dst,4);memcpy(p.data()+16,&key.src,4);
-                put16(p.data()+off,existing->alias);put16(p.data()+off+2,listenPort);addr.Outbound=0;addr.Loopback=0;inject(p,addr);return true;
+                put16(p.data()+off,existing->alias);put16(p.data()+off+2,existing->relay);addr.Outbound=0;addr.Loopback=0;inject(p,addr);return true;
             }
-            if(quarantined(key))return true;
+            RetiredTuple retired{};
+            if(existing||retiredTuple(key,retired)) {
+                // The relay for this tuple is gone or no longer allowed. Decide by who owns the tuple now:
+                // - the service itself (e.g. an upstream dial reusing the port): never dropped or reset;
+                // - the relay's own process: data it still sends is answered with a reset, so it stops
+                //   retransmitting into the void; pure ACK/FIN tails stay silently dropped;
+                // - another live process identity reusing the tuple: forget the stale tuple and
+                //   classify the packet normally below;
+                // - unknown, ambiguous or exited owner: the fail-closed drop.
+                const uint32_t relayPid=existing?existing->rule.pid:retired.pid;const uint64_t relayBirth=existing?existing->rule.created:retired.birth;
+                // Fresh (per-batch) owner: the 250 ms tuple cache may still name the previous owner.
+                uint64_t socketBirth=0;const uint32_t current=owner(key,socketBirth,true,&owners);
+                if(current==GetCurrentProcessId()){pass();return true;}
+                const uint64_t currentBirth=current&&current!=UINT32_MAX?created(current):0;
+                const bool sameOwner=currentBirth&&current==relayPid&&currentBirth==relayBirth;
+                if(!(currentBirth&&relayPid&&!sameOwner)){if(sameOwner&&hasTcpPayload(p))resetLocalTcp(p,addr);return true;}
+                if(!existing)forgetTuple(key);
+            }
         }
     }
     {std::shared_lock lk(stateMutex);
@@ -740,9 +1070,10 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
     Key key{word(p.data()+12),word(p.data()+16),be16(p.data()+ipLength),be16(p.data()+ipLength+2),protocol};
     if(gatewayDhcpResponse(key,addr.Network.IfIdx)){pass();return true;}
     if(protocol==6&&relayPort(key.sp)) {
-        if(key.sp!=listenPort)return true;
-        std::shared_ptr<Flow> f;{std::lock_guard lk(flowMutex);auto it=aliases.find(key.dp);if(it!=aliases.end()){auto candidate=it->second;if(candidate->gatewayInterface?candidate->key.src==key.dst&&candidate->gatewayHost==key.src:candidate->key.dst==key.dst&&candidate->key.src==key.src)f=candidate;}}
-        if(f){if(!stillBound(*f)&&(ipLength+20>(int)length||!(p[ipLength+13]&5)))return true;reverseTcp(*f,p,addr);inject(p,addr);return true;}
+        // A relay answers from the listener port its flow was redirected to (a replaced listener's
+        // port remains a relay port while used). Nothing from a relay port is ever passed direct.
+        std::shared_ptr<Flow> f;{std::lock_guard lk(flowMutex);auto it=aliases.find(key.dp);if(it!=aliases.end()){auto candidate=it->second;if(candidate->relay==key.sp&&(candidate->gatewayInterface?candidate->key.src==key.dst&&candidate->gatewayHost==key.src:candidate->key.dst==key.dst&&candidate->key.src==key.src))f=candidate;}}
+        if(f){if(!stillBoundCached(*f)&&(ipLength+20>(int)length||!(p[ipLength+13]&5)))return true;reverseTcp(*f,p,addr);inject(p,addr);return true;}
         return true; // Never expose a relay's orphan packet through the service's direct exemption.
     }
     bool freshTcp=protocol==6&&ipLength+20<=(int)length&&(p[ipLength+13]&2);
@@ -752,10 +1083,11 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
     RouteRule rule{};int action=policyAction(pid,created(pid),false,rule,key.sp);
     if((rule.reserved&2)&&globalLanBypass(p.data(),p.size())){pass();return true;}
     if(pid==UINT32_MAX){count(pid,0,0,length);return true;}
-    if(action==0||action==3){pass();return true;}
+    // A new direct connection on a quarantined tuple ends that tuple's relay history.
+    if(action==0||action==3){if(freshTcp)forgetTuple(key);pass();return true;}
     if(action==2){count(pid,0,0,length);return true;}
     if((ntohl(key.dst)&0xf0000000)==0xe0000000||key.dst==INADDR_BROADCAST){count(pid,0,0,length);return true;}
-    std::shared_ptr<Flow> f;bool fresh=false;
+    std::shared_ptr<Flow> f;bool fresh=false,capped=false,refused=false;
     {std::lock_guard lk(flowMutex);
         auto it=flows.find(key);
         if(it!=flows.end()){
@@ -764,21 +1096,32 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
                 f->close();if(f->alias){f->last=GetTickCount64();}flows.erase(it);f.reset();
             }
         }
-        if(!f){
-            if(liveFlowCount.load()>=2048||workers>=256){count(pid,0,0,length);return true;}
-            if(protocol==6&&(ipLength+20>(int)length||!(p[ipLength+13]&2)))return true; // existing TCP sessions must reconnect
+        const bool unrelayable=!f&&protocol==6&&(ipLength+20>(int)length||!(p[ipLength+13]&2)); // existing TCP sessions must reconnect
+        refused=!f&&!unrelayable&&stopping.load(); // Core_Stop is draining relays
+        capped=!f&&!unrelayable&&!refused&&(liveFlowCount.load()>=maxLiveFlows||workers>=maxWorkers);
+        if(!f&&!unrelayable&&!capped&&!refused){
             f=std::make_shared<Flow>();f->key=key;f->rule=rule;f->address=addr;f->socketCreated=socketBirth;
-            if(protocol==6){for(unsigned n=0;n<40000;n++){if(++nextAlias>60000)nextAlias=20000;if(!aliases.count(nextAlias)&&!aliasRetired(nextAlias)){f->alias=nextAlias;break;}}if(!f->alias)return true;aliases[f->alias]=f;}
+            if(protocol==6){f->relay=listenPort;for(unsigned n=0;n<40000;n++){if(++nextAlias>60000)nextAlias=20000;if(!aliases.count(nextAlias)&&!aliasRetired(nextAlias)){f->alias=nextAlias;break;}}if(!f->alias)return true;aliases[f->alias]=f;}
+            else f->wake=CreateEventW(nullptr,TRUE,FALSE,nullptr); // UDP doorbell; without it the worker polls every 20 ms
             flows[key]=f;trace(*f,Captured);fresh=true;
         }
-        f->last=GetTickCount64();
+        if(f)f->last=GetTickCount64();
+    }
+    if(!f) {
+        if(capped){++packetMetrics.flowCapHits;rareEvent(flowCapLogged,"flow-cap");}
+        if(capped||refused)count(pid,0,0,length);
+        // A TCP session not relayed from its SYN can never be relayed, and a capped SYN must fail
+        // fast: reset the application so it reconnects/fails now instead of after its own timeout.
+        // This never forwards anything to the network and is never a direct fallback.
+        if(protocol==6)resetLocalTcp(p,addr);
+        return true;
     }
     if(!f->alive)return true;
-    if(protocol==6){memcpy(p.data()+12,&key.dst,4);memcpy(p.data()+16,&key.src,4);put16(p.data()+ipLength,f->alias);put16(p.data()+ipLength+2,listenPort);addr.Outbound=0;addr.Loopback=0;inject(p,addr);}
+    if(protocol==6){memcpy(p.data()+12,&key.dst,4);memcpy(p.data()+16,&key.src,4);put16(p.data()+ipLength,f->alias);put16(p.data()+ipLength+2,f->relay);addr.Outbound=0;addr.Loopback=0;inject(p,addr);}
     else {
         size_t udpLength=be16(p.data()+ipLength+4);if(udpLength<8||ipLength+udpLength>length)return true;
-        {std::lock_guard lk(f->queueMutex);if(f->queue.size()<128)f->queue.emplace_back(p.begin()+ipLength+8,p.begin()+ipLength+udpLength);else count(pid,0,0,length);}
-        if(fresh)spawn([f](){udpWorker(f);});
+        enqueueDatagram(*f,p.data()+ipLength+8,p.data()+ipLength+udpLength,pid,rule.created,length);
+        if(fresh&&!spawn([f](){udpWorker(f);})){rareEvent(spawnFailureLogged,"spawn-failed");f->close(UdpFailed,ERROR_NOT_ENOUGH_MEMORY);}
     }
     return true;
 }
@@ -848,7 +1191,7 @@ static void captureLoop() {
 API int Core_SetProxy(uint32_t id,const char* host,uint16_t port,const char* user,const char* password) {
     if(!id||!host||strlen(host)>253||!port||!user||!password||strlen(user)>255||strlen(password)>255)return 0;
     PROXY_CONFIG cfg{};cfg.config_id=id;cfg.type=PROXY_TYPE_SOCKS5;strcpy_s(cfg.host,host);cfg.port=port;strcpy_s(cfg.username,user);strcpy_s(cfg.password,password);
-    std::unique_lock lk(stateMutex);profiles[id]=cfg;return 1;
+    std::unique_lock lk(stateMutex);profiles[id]=cfg;bumpPolicy();return 1;
 }
 static int replacePolicy(const RouteRule* entries,uint32_t countRules,const wchar_t* paths,bool replaceGuards,uint32_t nextGlobal=0,uint32_t nextState=0,uint32_t bypassLan=1,
     uint32_t bypassRemote=0,const wchar_t* images=nullptr,uint32_t nextRdpPid=0,uint64_t nextRdpCreated=0,uint32_t nextRdpPort=0) {
@@ -894,6 +1237,7 @@ static int replacePolicy(const RouteRule* entries,uint32_t countRules,const wcha
             bool keep=std::any_of(rules.begin(),rules.end(),[&](const auto&r){return r.pid==it->second.first&&r.created==it->second.second&&(r.reserved&1);});
             if(!keep||created(it->first.first)!=it->first.second)it=descendants.erase(it);else ++it;
         }
+        bumpPolicy();
     }
     std::lock_guard lk(flowMutex);for(auto& [key,f]:flows)if(!stillBound(*f))f->close(PolicyClosed);
     return 1;
@@ -909,7 +1253,7 @@ API uint32_t Core_GetDescendants(uint32_t pid,uint64_t birth,RouteRule* output,u
     for(const auto& [child,parent]:descendants)if(parent==std::make_pair(pid,birth)&&created(child.first)==child.second&&n<capacity)output[n++]={child.first,0,child.second,0,0};return n;
 }
 API int Core_ProcessHandoffMode(uint32_t pid,uint64_t birth){std::shared_lock lk(stateMutex);return processJobs.find({pid,birth})!=processJobs.end()?2:processLifetimes.find({pid,birth})!=processLifetimes.end()?1:0;}
-API int Core_SetOwner(const wchar_t* sid){PSID parsed=nullptr;if(!ConvertStringSidToSidW(sid,&parsed))return 0;DWORD size=GetLengthSid(parsed);std::unique_lock lk(stateMutex);ownerSid.assign((uint8_t*)parsed,(uint8_t*)parsed+size);unrelatedProcesses.clear();guardResults.clear();LocalFree(parsed);return 1;}
+API int Core_SetOwner(const wchar_t* sid){PSID parsed=nullptr;if(!ConvertStringSidToSidW(sid,&parsed))return 0;DWORD size=GetLengthSid(parsed);std::unique_lock lk(stateMutex);ownerSid.assign((uint8_t*)parsed,(uint8_t*)parsed+size);unrelatedProcesses.clear();guardResults.clear();bumpPolicy();LocalFree(parsed);return 1;}
 API int Core_RouteForTest(uint32_t pid,uint64_t birth,int ipv6,uint32_t* proxy) {RouteRule r{};int action=policyAction(pid,birth,ipv6!=0,r);if(proxy)*proxy=r.proxy;return action;}
 API int Core_RoutePacketForTest(uint32_t pid,uint64_t birth,int ipv6,uint16_t localPort,uint32_t* proxy) {RouteRule r{};int action=policyAction(pid,birth,ipv6!=0,r,localPort);if(proxy)*proxy=r.proxy;return action;}
 API int Core_SupportsSandboxGuards(){return 1;}
@@ -917,9 +1261,9 @@ API int Core_SupportsP0RoutingSafety(){return 1;}
 API int Core_CheckSandboxIdentity(){return checkSandboxDriver();}
 API void Core_SandboxIdentityDetail(wchar_t* buffer,int capacity){if(!buffer||capacity<1)return;std::lock_guard lk(sandboxHealthMutex);wcsncpy_s(buffer,capacity,sandboxDriverDetail.c_str(),_TRUNCATE);}
 API int Core_SandboxIdentityState(){return sandboxIdentityState;}
-API void Core_ClearGuards(){std::unique_lock lk(stateMutex);guards.clear();rebuildSandboxBoxes();guardResults.clear();}
-API void Core_AddGuard(const wchar_t* path){if(!path)return;std::unique_lock lk(stateMutex);for(const auto& g:guards)if(_wcsicmp(g.c_str(),path)==0)return;guards.emplace_back(path);rebuildSandboxBoxes();guardResults.clear();}
-API void Core_SetGuards(const wchar_t* paths){std::vector<std::wstring> next;if(paths){for(auto p=paths;*p;p+=wcslen(p)+1)next.emplace_back(p);}std::unique_lock lk(stateMutex);if(guards!=next){guards.swap(next);rebuildSandboxBoxes();guardResults.clear();}}
+API void Core_ClearGuards(){std::unique_lock lk(stateMutex);guards.clear();rebuildSandboxBoxes();guardResults.clear();bumpPolicy();}
+API void Core_AddGuard(const wchar_t* path){if(!path)return;std::unique_lock lk(stateMutex);for(const auto& g:guards)if(_wcsicmp(g.c_str(),path)==0)return;guards.emplace_back(path);rebuildSandboxBoxes();guardResults.clear();bumpPolicy();}
+API void Core_SetGuards(const wchar_t* paths){std::vector<std::wstring> next;if(paths){for(auto p=paths;*p;p+=wcslen(p)+1)next.emplace_back(p);}std::unique_lock lk(stateMutex);if(guards!=next){guards.swap(next);rebuildSandboxBoxes();guardResults.clear();bumpPolicy();}}
 API void Core_GetTraffic(uint32_t pid,Traffic* output){if(!output)return;*output={};std::shared_lock lk(stateMutex);for(const auto& [key,t]:traffic)if(key.first==pid){output->sent+=t.sent;output->received+=t.received;output->dropped+=t.dropped;}}
 API void Core_GetProcessStats(uint32_t pid,uint64_t birth,Traffic* output,uint32_t* tcp,uint32_t* udp){
     if(output){std::shared_lock lk(stateMutex);auto it=traffic.find({pid,birth});*output=it==traffic.end()?Traffic{}:it->second;}
@@ -931,30 +1275,40 @@ API uint32_t Core_GetFlowEvents(FlowEvent* output,uint32_t capacity){
     uint32_t n=(uint32_t)(std::min)((size_t)capacity,events.size());std::copy(events.end()-n,events.end(),output);return n;
 }
 API uint32_t Core_LastError(){return lastError;}
-API int Core_IsRunning(){return active&&!captureFailed;}
+// Healthy only while capture works and new proxied TCP connections are still accepted.
+// A failed accept loop is restarted by Core_ReplaceCapture (the service's recovery path).
+API int Core_IsRunning(){return active&&!captureFailed&&!acceptFailed;}
 static INT16 capturePriority=100;
-API int Core_ReplaceCapture(){
-    std::lock_guard lifecycle(lifecycleMutex);
-    if(!active||!wdOpen||!wdClose||!wdShutdown){lastError=ERROR_INVALID_STATE;return 0;}
-    if(!captureFailed)return 1;
-    if(DWORD error=sandboxFirewall::withdraw()){lastError=error;return 0;}
+static bool replaceCaptureHandle() { // lifecycleMutex is held, captureFailed is set
+    if(DWORD error=sandboxFirewall::withdraw()){lastError=error;return false;}
     // WinDivert higher numeric priorities receive first. Both handles exist
     // throughout the transition; the replacement queues until the old reader ends.
     INT16 nextPriority=capturePriority==100?101:100;
     HANDLE replacement=wdOpen("outbound and (ip or ipv6)",WINDIVERT_LAYER_NETWORK,nextPriority,0);
-    if(replacement==INVALID_HANDLE_VALUE){lastError=GetLastError();return 0;}
+    if(replacement==INVALID_HANDLE_VALUE){lastError=GetLastError();return false;}
     HANDLE old=divert;
     wdShutdown(old,WINDIVERT_SHUTDOWN_RECV);
     if(captureThread.joinable())captureThread.join();
     {std::lock_guard send(sendMutex);divert=replacement;wdClose(old);capturePriority=nextPriority;}
     captureFailed=false;
     try { captureThread=std::thread([](){try{captureLoop();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;markCaptureFailed();}}); }
-    catch(...){markCaptureFailed();lastError=ERROR_NOT_ENOUGH_MEMORY;return 0;} // Keep replacement intercepting.
-    lifecycleEvent("capture-replaced");return 1;
+    catch(...){markCaptureFailed();lastError=ERROR_NOT_ENOUGH_MEMORY;return false;} // Keep replacement intercepting.
+    lifecycleEvent("capture-replaced");return true;
+}
+// The service's recovery call. Capture and the accept loop recover independently: an accept or
+// listener problem never keeps a failed capture handle in place, and vice versa. A dead listener
+// is replaced, so success means Core_IsRunning is healthy again.
+API int Core_ReplaceCapture(){
+    std::lock_guard lifecycle(lifecycleMutex);
+    if(!active||!wdOpen||!wdClose||!wdShutdown){lastError=ERROR_INVALID_STATE;return 0;}
+    bool healthy=true;
+    if(captureFailed&&!replaceCaptureHandle())healthy=false;
+    if(acceptFailed&&!restartAccept())healthy=false;
+    return healthy?1:0;
 }
 API int Core_Start(const wchar_t* libraryPath) {
     std::lock_guard lifecycle(lifecycleMutex);if(active)return Core_IsRunning();
-    lastError=0;captureFailed=false;if(!queryProcessInfo()){lastError=ERROR_PROC_NOT_FOUND;return 0;}
+    lastError=0;captureFailed=false;acceptFailed=false;stopping=false;if(!queryProcessInfo()){lastError=ERROR_PROC_NOT_FOUND;return 0;}
     WSADATA ws{};int startup=WSAStartup(MAKEWORD(2,2),&ws);if(startup){lastError=startup;return 0;}
     auto failed=[&](){if(listener!=INVALID_SOCKET){closesocket(listener);listener=INVALID_SOCKET;}if(driverLibrary){FreeLibrary(driverLibrary);driverLibrary=nullptr;}WSACleanup();return 0;};
     driverLibrary=LoadLibraryExW(libraryPath,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -973,13 +1327,21 @@ API int Core_Start(const wchar_t* libraryPath) {
     if(divert==INVALID_HANDLE_VALUE){lastError=GetLastError();return failed();}
     {std::lock_guard lk(retryMutex);deferredPackets.clear();}
     auto safe=[](auto task,bool capture=false){return std::thread([task,capture](){try{task();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;if(capture)markCaptureFailed();}});};
-    startTelemetry();active=true;captureThread=safe(captureLoop,true);acceptThread=safe(acceptLoop);pruneThread=safe(pruneLoop);retryThread=safe(retryLoop);lifecycleEvent("started");return 1;
+    startTelemetry();active=true;captureThread=safe(captureLoop,true);startAcceptThread();pruneThread=safe(pruneLoop);retryThread=safe(retryLoop);lifecycleEvent("started");return 1;
 }
 API void Core_Stop() {
     if(DWORD error=sandboxFirewall::withdraw()){lastError=error;return;}
     lifecycleEvent("stop-requested");
-    std::lock_guard lifecycle(lifecycleMutex);stopGateway();if(!active.exchange(false))return;
-    {std::lock_guard lk(listenerPortMutex);if(listenPort)retiredListenerPorts[listenPort]=GetTickCount64();}
+    std::lock_guard lifecycle(lifecycleMutex);stopGateway();if(!active)return;
+    // Workers own their sockets and send the relay listener's final RST/FIN when they release them.
+    // Let them finish while capture still diverts, so those packets are translated back to the
+    // application (or held and dropped) and never reach the real interface after RECV shutdown.
+    // No new flow or worker is admitted meanwhile; host traffic keeps flowing.
+    stopping=true;
+    {std::lock_guard lk(flowMutex);for(auto& [k,f]:flows)f->close(EngineStopped);}
+    lifecycleEvent("drain-relays");for(int i=0;workers&&i<500;i++)Sleep(10);
+    active=false;
+    {std::lock_guard lk(listenerPortMutex);if(const uint16_t port=listenPort)retiredListenerPorts[port]=GetTickCount64();}
     closesocket(listener);listener=INVALID_SOCKET;
     {std::lock_guard lk(flowMutex);for(auto& [k,f]:flows)f->close(EngineStopped);}
     wdShutdown(divert,WINDIVERT_SHUTDOWN_RECV);
@@ -992,7 +1354,7 @@ API void Core_Stop() {
     {std::lock_guard lk(sendMutex);wdClose(divert);divert=INVALID_HANDLE_VALUE;}
     // Preserve closed tuple/alias quarantine across an in-process restart.
     if(driverLibrary){FreeLibrary(driverLibrary);driverLibrary=nullptr;}WSACleanup();
-    lifecycleEvent("stopped");
+    stopping=false;lifecycleEvent("stopped");
 }
 API int Core_Connect(SOCKET socket,const char* destination,uint16_t port,const char* user,const char* password) {
     if(!destination||!user||!password||strlen(user)>255||strlen(password)>255)return -1;

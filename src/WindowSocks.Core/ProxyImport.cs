@@ -4,19 +4,48 @@ using System.Text;
 
 namespace WindowSocks.Core;
 
+public sealed record ImportInspection(List<ProxyProfile> Valid, int[] InvalidRows);
+
 public static class ProxyImport
 {
     public static List<ProxyProfile> Parse(string text)
     {
+        var inspection = Inspect(text);
+        if (inspection.InvalidRows.Length > 0)
+            throw new FormatException($"第 {inspection.InvalidRows[0]} 筆代理格式不正確。請使用 host:port、host:port:user:password、host/port/user/password[/yyyy-MM-dd]、SOCKS5 URI 或 CSV；到期時間須為 yyyy-MM-dd 或留空。原始內容已隱藏。");
+        if (inspection.Valid.Count == 0) throw new FormatException("沒有可匯入的代理。");
+        return inspection.Valid;
+    }
+
+    // Parses every row and reports invalid rows instead of stopping at the first one,
+    // so the import dialog can point at the bad lines and still import the rest.
+    public static ImportInspection Inspect(string text)
+    {
         var result = new List<ProxyProfile>();
-        var rows = CsvRows(text.TrimStart('\uFEFF'));
+        var invalid = new List<int>();
+        text = text.TrimStart('\uFEFF');
+        List<List<string>> rows;
+        // A password containing a quote must not make the whole paste unreadable: without
+        // balanced CSV quoting, treat every line as one host:port… style field.
+        try { rows = CsvRows(text); }
+        catch (FormatException) { rows = text.Split('\n').Select(line => new List<string> { line.TrimEnd('\r') }).ToList(); }
         for (var i = 0; i < rows.Count; i++)
         {
             var row = rows[i];
             if (row.Count == 1 && (string.IsNullOrWhiteSpace(row[0]) || row[0].TrimStart().StartsWith('#'))) continue;
             if (i == 0 && row[0].Equals("host", StringComparison.OrdinalIgnoreCase)) continue;
-            try
-            {
+            ProxyProfile p;
+            try { p = ParseRow(row); }
+            catch (Exception ex) when (ex is FormatException or UriFormatException or ArgumentException or OverflowException) { invalid.Add(i + 1); continue; }
+            var existing = result.FirstOrDefault(x => SameProxy(x, p));
+            if (existing is null) result.Add(p);
+            else if (p.ExpiresOn.HasValue) existing.ExpiresOn = p.ExpiresOn;
+        }
+        return new(result, invalid.ToArray());
+    }
+
+    private static ProxyProfile ParseRow(List<string> row)
+    {
                 ProxyProfile p;
                 if (row.Count > 1)
                 {
@@ -46,17 +75,9 @@ public static class ProxyImport
                     p = new() { Host = parts[0], Port = int.Parse(parts[1], CultureInfo.InvariantCulture),
                         Username = parts.Length == 4 ? parts[2] : "", Password = parts.Length == 4 ? parts[3] : "" };
                 }
-                Validate(p);
-                if (p.Name.Length == 0) p.Name = p.Endpoint;
-                var existing = result.FirstOrDefault(x => SameProxy(x, p));
-                if (existing is null) result.Add(p);
-                else if (p.ExpiresOn.HasValue) existing.ExpiresOn = p.ExpiresOn;
-            }
-            catch (Exception ex) when (ex is FormatException or UriFormatException or ArgumentException or OverflowException)
-            { throw new FormatException($"第 {i + 1} 筆代理格式不正確。請使用 host:port、host:port:user:password、host/port/user/password[/yyyy-MM-dd]、SOCKS5 URI 或 CSV；到期時間須為 yyyy-MM-dd 或留空。原始內容已隱藏。"); }
-        }
-        if (result.Count == 0) throw new FormatException("沒有可匯入的代理。");
-        return result;
+        Validate(p);
+        if (p.Name.Length == 0) p.Name = p.Endpoint;
+        return p;
     }
 
     public static void Validate(ProxyProfile p)

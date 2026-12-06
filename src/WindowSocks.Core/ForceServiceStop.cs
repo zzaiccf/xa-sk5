@@ -1,11 +1,36 @@
 namespace WindowSocks.Core;
 
+// Remaining lists programs that may still connect directly; Note explains what the list
+// cannot cover (for example when the service gave no inventory at all).
 public sealed record ForceStopReport(ProcessCloseOutcome[] Outcomes, string[] Remaining)
 {
-    public string Warning => "強制停止會失去代理保護，仍在執行的程式可能直接連線。\n" +
-        "已先使用釘選 handle 核對 PID、建立時間與擁有者，嘗試結束最後已核驗的沙盒成員。\n" +
-        string.Join("\n", Outcomes.Select(p => $"PID {p.Identity.Pid}：{p.Message}")) + "\n仍可能連線的程式：\n" +
-        string.Join("\n", Remaining) + "\n服務沒有回應，清單可能不完整，後續產生的子程序也可能未列出。確認強制停止背景服務？";
+    public const int ListLimit = 10;
+    public string Note { get; init; } = "";
+    public int Failed => Outcomes.Count(p => p.State is not ("closed" or "exited"));
+
+    // Short confirmation text: a plain summary and at most ListLimit names, so the dialog
+    // buttons stay on screen. Detail carries the complete list for the log.
+    public string Warning
+    {
+        get {
+            var lines = new List<string> {
+                "強制停止會失去代理保護。",
+                $"已嘗試關閉 {Outcomes.Length} 個沙盒程序（失敗 {Failed}）；仍有 {Remaining.Length} 個程式可能直接連網。"
+            };
+            lines.AddRange(Remaining.Take(ListLimit).Select(name => "· " + name));
+            if (Remaining.Length > ListLimit) lines.Add($"…另 {Remaining.Length - ListLimit} 個");
+            if (Note.Length > 0) lines.Add(Note);
+            lines.Add("完整清單已寫入紀錄。確定強制停止背景服務？");
+            return string.Join("\n", lines);
+        }
+    }
+
+    public string Detail =>
+        $"強制停止清單：已嘗試關閉 {Outcomes.Length} 個沙盒程序（失敗 {Failed}）。\n" +
+        string.Join("\n", Outcomes.Select(p => $"PID {p.Identity.Pid}：{p.State} · {p.Message}")) +
+        $"\n仍可能直接連網的程式（{Remaining.Length}，以最後已知的 PID 列出，可能已結束或被重用）：\n" +
+        string.Join("\n", Remaining) + (Note.Length > 0 ? "\n" + Note : "") +
+        "\n背景服務沒有回應，清單可能不完整，之後產生的子程序也可能未列出。";
 }
 
 public static class ForceServiceStop
@@ -32,9 +57,9 @@ public static class ForceServiceStop
         var outcomes = await (terminate ?? ManagedProcessTerminator.CloseAsync)(identities, ownerSid);
         var closed = outcomes.Where(p => p.State is "closed" or "exited").Select(p => p.Identity).ToHashSet();
         var remaining = snapshot?.Bindings.SelectMany(b => b.Processes.Concat(b.Descendants)
-            .Where(p => !closed.Contains(p)).Select(p => $"{b.Name} · PID {p.Pid}（最後已知身分，可能已退出或被重用）")).Distinct().ToList() ?? [];
-        remaining.Add(snapshot is null ? "無法取得服務清單，存活程序未知。" : "全局代理涵蓋的程式與未知新程序無法完整列舉。");
-        if (!await confirm(new(outcomes, remaining.ToArray()))) throw new OperationCanceledException("已取消強制停止，背景服務保持執行。");
+            .Where(p => !closed.Contains(p)).Select(p => $"{b.Name}（PID {p.Pid}）")).Distinct().ToArray() ?? [];
+        string note = snapshot is null ? "無法取得服務清單，仍在執行的程式未知。" : "全局代理涵蓋的程式與之後新開的程式無法完整列出。";
+        if (!await confirm(new(outcomes, remaining) { Note = note })) throw new OperationCanceledException("已取消強制停止，背景服務保持執行。");
         await (stop ?? StopScmAsync)();
     }
     private static async Task StopScmAsync()
@@ -42,6 +67,6 @@ public static class ForceServiceStop
         WindowsProxyService.RequestStop();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         try { while (WindowsProxyService.Running()) await Task.Delay(150, timeout.Token); }
-        catch (OperationCanceledException) { throw new IOException("SCM 停止仍未完成；未宣稱服務已停止，也未覆寫程式檔案。"); }
+        catch (OperationCanceledException) { throw new IOException("背景服務在 30 秒內仍未停止；沒有覆寫任何程式檔案，請稍後再試。"); }
     }
 }
