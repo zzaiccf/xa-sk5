@@ -38,7 +38,8 @@ public partial class MainWindow
         sandboxLaunchWindow = new SandboxLaunchWindow(backend, profiles, SandboxLaunchIntervalSeconds) { Owner = this };
         sandboxLaunchWindow.Show();
     }
-    private void StartRuleClick(object sender, RoutedEventArgs e) {
+    private async void StartRuleClick(object sender, RoutedEventArgs e) {
+        if (SelectedContextBrowsers() is { Length: > 0 } browsers) { await LaunchBrowsers(browsers); return; }
         var profiles = SelectedContextSandboxes();
         if (profiles.Length > 0) OpenSandboxLaunch(profiles);
     }
@@ -48,6 +49,7 @@ public partial class MainWindow
     }
     private void StartAllSandboxesClick(object sender, RoutedEventArgs e) => OpenSandboxLaunch(snapshot?.SandboxInstances.OrderBy(p => p.Name, StringComparer.Ordinal).ToArray() ?? []);
     private async void StopSandboxRuleClick(object sender, RoutedEventArgs e) {
+        if (SelectedContextBrowsers() is { Length: > 0 } browsers) { await StopBrowsers(browsers); return; }
         var profiles = SelectedContextSandboxes();
         if (profiles.Length == 0 || backend.SandboxLaunchBusy) return;
         string names = string.Join("、", profiles.Take(5).Select(p => "「" + p.Name + "」")) + (profiles.Length > 5 ? $" 等 {profiles.Length} 個實例" : "");

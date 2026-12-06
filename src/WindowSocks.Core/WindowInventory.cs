@@ -3,7 +3,7 @@ namespace WindowSocks.Core;
 public sealed record WindowListItem(TargetInstance Target, Guid ProxyId, bool UseLocalNetwork, string Rule, string State, string Detail,
     DateTimeOffset? ConnectedAt = null, long? Sent = null, long? Received = null, uint? TcpConnections = null, uint? UdpAssociations = null)
 {
-    public string InstanceDetail => (Target.Kind switch { "Sandbox" => "桌面沙盒", "VMware" => "VMware", "LDPlayer" => "雷電", "MuMu" => "MuMu", "GameGroup" => "遊戲組", _ => "程序" }) +
+    public string InstanceDetail => (Target.Kind switch { "Sandbox" => "桌面沙盒", "Browser" => "瀏覽器", "VMware" => "VMware", "LDPlayer" => "雷電", "MuMu" => "MuMu", "GameGroup" => "遊戲組", _ => "程序" }) +
         (Target.Processes.Length == 0 ? " · 未啟動" : " · PID " + string.Join(", ", Target.Processes.Select(p => p.Pid)));
 }
 

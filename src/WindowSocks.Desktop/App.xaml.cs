@@ -14,6 +14,13 @@ public partial class App : Application
     private bool ownsInstance;
     protected override void OnStartup(StartupEventArgs e)
     {
+        // Desktop shortcut of a browser instance: launch it without opening the main window.
+        int browserLaunch = Array.FindIndex(e.Args, a => a.Equals(Backend.LaunchBrowserArgument, StringComparison.OrdinalIgnoreCase));
+        if (browserLaunch >= 0) {
+            StartupUri = null; ShutdownMode = ShutdownMode.OnExplicitShutdown; base.OnStartup(e);
+            _ = LaunchBrowserFromShortcut(browserLaunch + 1 < e.Args.Length ? e.Args[browserLaunch + 1] : "");
+            return;
+        }
         string name = @"Local\WindowSocks.Desktop." + WindowsIdentity.GetCurrent().User!.Value;
         instance = new Mutex(false, name);
         try { ownsInstance = instance.WaitOne(0); } catch (AbandonedMutexException) { ownsInstance = true; }
@@ -46,6 +53,17 @@ public partial class App : Application
         };
         WindowsShortcuts.SetCurrentAppId();
         base.OnStartup(e);
+    }
+    private async System.Threading.Tasks.Task LaunchBrowserFromShortcut(string value)
+    {
+        try {
+            if (!Guid.TryParseExact(value, "N", out var id)) throw new InvalidOperationException("捷徑參數無效，請在 xa sk5 的「瀏覽器多開」重新建立捷徑。");
+            var backend = new Backend();
+            if (!await backend.ConnectService()) throw new InvalidOperationException("背景服務未連線。請先開啟 xa sk5 並啟動背景服務，再開啟此捷徑。");
+            await backend.LaunchBrowser(id);
+        } catch (Exception ex) when (ex is not OutOfMemoryException) {
+            MessageBox.Show(ex.Message, "xa sk5 瀏覽器實例", MessageBoxButton.OK, MessageBoxImage.Warning);
+        } finally { Shutdown(); }
     }
     protected override void OnExit(ExitEventArgs e)
     {

@@ -16,6 +16,9 @@ static GUID sublayer={0x783a5e92,0x5835,0x43ad,{0x86,0x9e,0x6f,0xcd,0x5a,0x31,0x
 static std::mutex mutex;
 static HANDLE permitSession=nullptr;
 static std::vector<std::wstring> images;
+// Images whose permit does not depend on Sandboxie identity (browser instances identified by
+// directory). They are still blocked whenever capture is unhealthy or the service is gone.
+static std::vector<std::wstring> independentImages;
 static std::vector<std::wstring> permitImages;
 static std::vector<HANDLE> retiredPermitSessions;
 static const GUID* layers[]={&FWPM_LAYER_ALE_AUTH_CONNECT_V4,&FWPM_LAYER_ALE_AUTH_CONNECT_V6,&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
@@ -32,7 +35,40 @@ struct Transaction {
     void commit(){check(FwpmTransactionCommit0(handle));committed=true;}
     ~Transaction(){if(!committed)FwpmTransactionAbort0(handle);}
 };
-struct Blob {FWP_BYTE_BLOB* value=nullptr;explicit Blob(const std::wstring& path){check(FwpmGetAppIdFromFileName0(path.c_str(),&value));}~Blob(){if(value)FwpmFreeMemory0((void**)&value);}};
+// The ALE app ID is the lowercase NT device path of the image. It is built from the path string
+// alone: FwpmGetAppIdFromFileName0 opens the file, so a folder swapped for a junction after the
+// image list was verified would redirect a persistent block onto another program's executable.
+// A string-built ID can only ever match a process whose image really lives at this exact path.
+// Callers pass each image twice when its folder resolves elsewhere: the Win32 path as written and the
+// NT device path resolved once when the list was verified (junctions, mounted folders). Both are kept
+// as strings, so a later swap of a folder can never redirect a block.
+static bool parentSegment(const std::wstring& path){
+    for(size_t at=path.find(L"\\..");at!=std::wstring::npos;at=path.find(L"\\..",at+1))
+        if(at+3==path.size()||path[at+3]==L'\\')return true;
+    return false;
+}
+static std::wstring appIdPath(const std::wstring& path){
+    if(parentSegment(path)||path.find(L'/')!=std::wstring::npos)throw Error{ERROR_INVALID_NAME};
+    std::wstring result;
+    if(path.size()>8&&_wcsnicmp(path.c_str(),L"\\device\\",8)==0)result=path;
+    else {
+        if(path.size()<4||!iswalpha(path[0])||path[1]!=L':'||path[2]!=L'\\')throw Error{ERROR_INVALID_NAME};
+        wchar_t drive[3]={path[0],L':',0},device[MAX_PATH]{};
+        if(!QueryDosDeviceW(drive,device,MAX_PATH))throw Error{GetLastError()};
+        result=std::wstring(device)+path.substr(2);
+    }
+    // Invariant Unicode lowercase (kernel32 only); the system conversion also downcases.
+    if(!result.empty()&&!LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_LOWERCASE,result.c_str(),(int)result.size(),result.data(),(int)result.size(),nullptr,nullptr,0))throw Error{GetLastError()};
+    return result;
+}
+struct Blob {
+    std::vector<UINT8> bytes;FWP_BYTE_BLOB blob{};FWP_BYTE_BLOB* value=&blob;
+    explicit Blob(const std::wstring& path){
+        auto id=appIdPath(path);
+        bytes.resize((id.size()+1)*sizeof(wchar_t));memcpy(bytes.data(),id.c_str(),bytes.size());
+        blob.size=(UINT32)bytes.size();blob.data=bytes.data();
+    }
+};
 static void closeRetiredLocked(){
     DWORD error=0;
     for(auto it=retiredPermitSessions.begin();it!=retiredPermitSessions.end();){
@@ -82,37 +118,46 @@ static void add(HANDLE handle,const std::wstring& path,bool permit){
         filter.numFilterConditions=2;filter.filterCondition=conditions;check(FwpmFilterAdd0(handle,&filter,nullptr,nullptr));
     }
 }
-static void allowLocked(){
+static void allowLocked(bool identityAllowed=true){
     if(!active||captureFailed){revokeLocked();throw Error{ERROR_INVALID_STATE};}
-    if(sandboxIdentityState!=1){revokeLocked();return;}
+    const bool identity=identityAllowed&&sandboxIdentityState==1;
+    const std::vector<std::wstring>& wanted=identity?images:independentImages;
     closeRetiredLocked();
-    if(permitSession&&images==permitImages)return;
-    if(images.empty()){revokeLocked();return;}
+    if(permitSession&&wanted==permitImages)return;
+    if(wanted.empty()){revokeLocked();return;}
+    const auto lease=wanted;
     Session session(true);Transaction transaction(session.handle);
-    for(const auto& path:images)add(session.handle,path,true);
+    for(const auto& path:lease)add(session.handle,path,true);
     transaction.commit();
-    if(!active||captureFailed||sandboxIdentityState!=1){revokeLocked();throw Error{ERROR_INVALID_STATE};}
+    if(!active||captureFailed||(identity&&sandboxIdentityState!=1)){revokeLocked();throw Error{ERROR_INVALID_STATE};}
     // Commit the complete replacement lease before retiring the old one. Keep
     // failed close handles so later allow/withdraw can retry without leaking them.
     if(permitSession)retiredPermitSessions.push_back(permitSession);
-    permitSession=session.handle;session.handle=nullptr;permitImages=images;
+    permitSession=session.handle;session.handle=nullptr;permitImages=lease;
     closeRetiredLocked();
 }
-static DWORD replace(const wchar_t* paths) noexcept {
-    try {std::lock_guard lk(mutex);std::vector<std::wstring> next;
-        if(paths)for(auto p=paths;*p;p+=wcslen(p)+1){if(next.size()>=4096)throw Error{ERROR_BUFFER_OVERFLOW};next.emplace_back(p);}
+static std::vector<std::wstring> parseImages(const wchar_t* paths){
+    std::vector<std::wstring> next;
+    if(paths)for(auto p=paths;*p;p+=wcslen(p)+1){if(next.size()>=8192)throw Error{ERROR_BUFFER_OVERFLOW};next.emplace_back(p);}
+    std::sort(next.begin(),next.end());next.erase(std::unique(next.begin(),next.end()),next.end());
+    return next;
+}
+static DWORD replace(const wchar_t* paths,const wchar_t* independentPaths=nullptr) noexcept {
+    try {std::lock_guard lk(mutex);std::vector<std::wstring> next=parseImages(paths),independent=parseImages(independentPaths);
+        next.insert(next.end(),independent.begin(),independent.end());
         std::sort(next.begin(),next.end());next.erase(std::unique(next.begin(),next.end()),next.end());
+        if(next.size()>8192)throw Error{ERROR_BUFFER_OVERFLOW};
         Session session;Transaction transaction(session.handle);ensureProvider(session.handle);
         for(const auto& f:owned(session.handle))if(f.persistent)check(FwpmFilterDeleteById0(session.handle,f.id));
         for(const auto& path:next)add(session.handle,path,false);
-        transaction.commit();images=std::move(next);
-        if(active&&!captureFailed&&sandboxIdentityState==1)allowLocked();
+        transaction.commit();images=std::move(next);independentImages=std::move(independent);
+        if(active&&!captureFailed)allowLocked();
         else revokeLocked();
         return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
-static DWORD allow() noexcept {
-    try {std::lock_guard lk(mutex);allowLocked();return 0;
+static DWORD allow(bool identityAllowed=true) noexcept {
+    try {std::lock_guard lk(mutex);allowLocked(identityAllowed);return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 static DWORD inspect(UINT32* blocks,UINT32* permits) noexcept {
@@ -124,11 +169,15 @@ static DWORD clear() noexcept {
         for(const auto& f:owned(session.handle))check(FwpmFilterDeleteById0(session.handle,f.id));
         DWORD error=FwpmSubLayerDeleteByKey0(session.handle,&sublayer);if(error!=FWP_E_SUBLAYER_NOT_FOUND)check(error);
         error=FwpmProviderDeleteByKey0(session.handle,&provider);if(error!=FWP_E_PROVIDER_NOT_FOUND)check(error);
-        transaction.commit();images.clear();return 0;
+        transaction.commit();images.clear();independentImages.clear();return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 }
 API DWORD Core_FirewallReplace(const wchar_t* paths){return sandboxFirewall::replace(paths);}
+// Sandbox images (permitted only with verified Sandboxie identity) plus identity-independent images.
+API DWORD Core_FirewallReplace2(const wchar_t* identityPaths,const wchar_t* independentPaths){return sandboxFirewall::replace(identityPaths,independentPaths);}
+// Permit only the identity-independent images (the service could not verify Sandboxie identity).
+API DWORD Core_FirewallAllowIndependent(){return sandboxFirewall::allow(false);}
 API DWORD Core_FirewallWithdraw(){return sandboxFirewall::withdraw();}
 API DWORD Core_FirewallAllow(){return sandboxFirewall::allow();}
 API DWORD Core_FirewallInspect(UINT32* blocks,UINT32* permits){return sandboxFirewall::inspect(blocks,permits);}

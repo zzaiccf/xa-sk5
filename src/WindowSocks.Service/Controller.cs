@@ -103,8 +103,9 @@ public sealed partial class Controller : IDisposable
         var sidFile = Path.Combine(directory, "owner.sid");
         if (!File.Exists(sidFile)) throw new InvalidOperationException("尚未安裝服務，缺少 owner.sid。");
         OwnerSid = File.ReadAllText(sidFile).Trim(); _ = new SecurityIdentifier(OwnerSid);
+        ownerLocalAppData = ResolveOwnerLocalAppData;
         store = new(directory); config = store.Load(); vmwareRuntime = config.VmwareSessions;
-        sandboxFirewallReady=sandboxFirewall is null || config.SandboxInstances.Count==0;
+        sandboxFirewallReady=sandboxFirewall is null || config.SandboxInstances.Count==0 && config.BrowserInstances.Count==0;
         if(!sandboxFirewallReady)foreach(var binding in config.Bindings.Where(b=>b.Kind=="Sandbox"))binding.Enabled=false;
         if (NativeEngine.Present && NativeEngine.Core_SetOwner(OwnerSid) == 0) throw new InvalidDataException("安裝使用者識別無效。");
         // Restart is deliberately blocked until targets and upstreams are revalidated.
@@ -112,6 +113,7 @@ public sealed partial class Controller : IDisposable
         foreach (var binding in config.Bindings.Where(b => b.AutoManaged && b.Kind == "Process")) binding.IncludeChildren = true;
         ConfigureProxies();
         ReconcileGlobalExpiry();
+        InitializeBrowserRoot();
         ApplyRules();
         gameObserver = new(config.AutoProxy, config.GameGroups, IsOwned);
         if ((config.GlobalProxy.Enabled || config.AutoProxy.Enabled || config.Bindings.Count > 0 || config.Vmware.Enabled) && NativeEngine.DriverPresent) {
@@ -143,6 +145,21 @@ public sealed partial class Controller : IDisposable
         if (cmd.Action == "snapshot") return Volatile.Read(ref cachedSnapshot);
         if(cmd.Action=="deleteRule"&&Json.Read<DeleteRuleRequest>(cmd.Data).Key is var ruleKey&&ruleKey.StartsWith("sandbox:",StringComparison.Ordinal)&&Guid.TryParseExact(ruleKey[8..],"N",out var boxId))
             cmd=Command.Create("removeSandbox",new SandboxRequest(boxId));
+        if(cmd.Action=="deleteRule"&&Json.Read<DeleteRuleRequest>(cmd.Data).Key is var browserKey&&browserKey.StartsWith(BrowserInstances.KeyPrefix,StringComparison.Ordinal)&&Guid.TryParseExact(browserKey[BrowserInstances.KeyPrefix.Length..],"N",out var browserId))
+            cmd=Command.Create("removeBrowser",new BrowserRequest(browserId));
+        if (cmd.Action is "saveBrowser" or "browserMirrorReady" or "removeBrowser") {
+            if (Volatile.Read(ref stopping)) return Reply.Failure("代理服務正在結束。");
+            try {
+                switch (cmd.Action) {
+                    case "browserMirrorReady": return Reply.Success(await BrowserMirrorReadyOutsideGate(Json.Read<BrowserMirrorReport>(cmd.Data), ct));
+                    case "removeBrowser": await RemoveBrowserOutsideGate(Json.Read<BrowserRequest>(cmd.Data).Id, ct); return Reply.Success(true);
+                }
+                await Gate.WaitAsync(ct);
+                try { if (stopping) return Reply.Failure("代理服務正在結束。"); return Reply.Success(SaveBrowser(Json.Read<BrowserSaveRequest>(cmd.Data))); }
+                finally { try { PublishSnapshot(); } finally { Gate.Release(); } }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { return Reply.Failure(ex is OperationCanceledException ? "操作逾時或已取消。" : ex.Message); }
+        }
         if(cmd.Action == "beginSandboxRemoval") {
             try {return Reply.Success(await BeginSandboxRemoval(Json.Read<SandboxRequest>(cmd.Data).Id,ct));}
             catch(Exception ex) when(ex is not OutOfMemoryException){return Reply.Failure(ex.Message);}
@@ -180,9 +197,10 @@ public sealed partial class Controller : IDisposable
                 case "reportSandboxLaunch": ReportSandboxLaunch(Json.Read<SandboxLaunchReport>(cmd.Data), callerPid); return Reply.Success(true);
                 case "reportSandboxNetwork": ReportSandboxNetwork(Json.Read<SandboxNetworkReport>(cmd.Data), callerPid); return Reply.Success(true);
                 case "refreshSandboxes": return Reply.Success(SandboxStatuses());
+                case "refreshBrowsers": { var statuses = RefreshBrowsersNow(); PublishSnapshot(); return Reply.Success(statuses); }
                 case "inspectSandboxFirewall": return Reply.Success((sandboxFirewall??throw new InvalidOperationException("此服務未啟用 WFP 管理。請更新已安裝元件。")).Inspect());
                 case "clearSandboxFirewall":
-                    if(config.SandboxInstances.Count>0||sandboxTickets.Count>0)throw new InvalidOperationException("請先停止並移除所有沙盒實例，再清除沙盒連網封鎖。");
+                    if(config.SandboxInstances.Count>0||sandboxTickets.Count>0||config.BrowserInstances.Count>0)throw new InvalidOperationException("請先停止並移除所有沙盒與瀏覽器實例，再清除連網封鎖。");
                     (sandboxFirewall??throw new InvalidOperationException("此服務未啟用 WFP 管理。")).Clear();return Reply.Success(true);
                 case "pauseSandbox": PauseSandbox(Json.Read<SandboxRequest>(cmd.Data).Id); return Reply.Success(true);
                 case "deleteRule": DeleteRule(Json.Read<DeleteRuleRequest>(cmd.Data)); return Reply.Success(true);
@@ -220,6 +238,7 @@ public sealed partial class Controller : IDisposable
                     if (!config.Vmware.RuleDeleted && config.Vmware.Machines.Any(m => m.ProxyId == delId) || vmwareRuntime.Any(m => m.ProxyId == delId)) throw new InvalidOperationException("請先移除 VMware 使用此節點的分配。");
                     if (config.GlobalProxy.Enabled && config.GlobalProxy.ProxyId == delId) throw new InvalidOperationException("請先停用使用此節點的全局代理。");
                     if (config.SandboxInstances.Any(p => p.ProxyId == delId)) throw new InvalidOperationException("請先移除使用此線路的沙盒規則。");
+                    if (config.BrowserInstances.Any(p => p.ProxyId == delId)) throw new InvalidOperationException("請先在「瀏覽器多開」變更或移除使用此節點的實例。");
                     config.Proxies.RemoveAll(x => x.Id == delId); config.AutoProxy = ProxyCapacity.Remove(config.AutoProxy, [delId]); probes.Remove(delId); probeViews.Remove(delId); health.Forget(delId); store.Save(config); return Reply.Success(true);
                 case "syncTargets":
                     var discovered = Json.Read<TargetInstance[]>(cmd.Data);
@@ -249,6 +268,7 @@ public sealed partial class Controller : IDisposable
                 case "enable":
                     var enabled = GetBinding(cmd);
                     if (enabled.Kind == "Sandbox") throw new InvalidOperationException("請由桌面沙盒頁啟動或停止實例。");
+                    if (enabled.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」啟動或關閉實例。");
                     EnsureEngine();
                     // Quarantine before probing/launching; a failed test leaves this target blocked.
                     enabled.Enabled = false; ApplyRules();
@@ -257,10 +277,11 @@ public sealed partial class Controller : IDisposable
                     if (DuplicateExit(enabled.ProxyId)) { store.Save(config); throw new InvalidOperationException("與另一個綁定實例共用出口 IP，請改用不同代理。"); }
                     if (conflicts.Contains(enabled.TargetKey)) throw new InvalidOperationException("多個實例共用無法區分的程序，不支援獨立分流；目前保持封鎖。");
                     enabled.Enabled = true; enabled.AutoPaused = false; store.Save(config); ApplyRules(); return Reply.Success(true);
-                case "pause": var paused = GetBinding(cmd); if (paused.Kind == "Sandbox") { PauseSandbox(config.SandboxInstances.Single(p => p.TargetKey == paused.TargetKey).Id); return Reply.Success(true); } paused.Enabled = false; paused.AutoPaused = true; ApplyRules(); store.Save(config); Log("已暫停並保留實例封鎖。"); return Reply.Success(true);
+                case "pause": var paused = GetBinding(cmd); if (paused.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」關閉實例。"); if (paused.Kind == "Sandbox") { PauseSandbox(config.SandboxInstances.Single(p => p.TargetKey == paused.TargetKey).Id); return Reply.Success(true); } paused.Enabled = false; paused.AutoPaused = true; ApplyRules(); store.Save(config); Log("已暫停並保留實例封鎖。"); return Reply.Success(true);
                 case "unbind":
                     var unbind = GetBinding(cmd);
                     if (unbind.Kind == "Sandbox") throw new InvalidOperationException("請先在桌面沙盒頁停止實例，再移除沙盒規則。");
+                    if (unbind.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」移除瀏覽器實例。");
                     unbind.Enabled = false; ApplyRules();
                     if (unbind.AutoManaged) { if (!config.AutoExcludedTargets.Contains(unbind.TargetKey)) config.AutoExcludedTargets.Add(unbind.TargetKey); automaticUnassigned.Add(unbind.TargetKey); }
                     config.Bindings.Remove(unbind); ApplyRules(); store.Save(config); Log("已解除綁定，恢復原有網路；本目標不會被目前自動規則再次加入。"); return Reply.Success(true);
@@ -289,6 +310,8 @@ public sealed partial class Controller : IDisposable
     {
         if (request.Items.Any(i => i.Target.Kind == "Sandbox" || config.SandboxInstances.Any(p => p.TargetKey == i.Target.Key || p.ProxyId == i.ProxyId)))
             throw new InvalidOperationException("沙盒固定線路請在桌面沙盒頁調整，不能分配給其他窗口。");
+        if (request.Items.Any(i => i.Target.Kind == "Browser" || IsBrowserTarget(i.Target.Key) || config.BrowserInstances.Any(p => p.ProxyId == i.ProxyId)))
+            throw new InvalidOperationException("瀏覽器實例的節點請在「瀏覽器多開」調整，不能分配給其他窗口。");
         RefreshBindingChildren();
         request = new(request.Items.Select(i => i with { Target = CaptureEmulatorIdentity(ResolveHandoffTarget(i)) }).ToArray());
         var next = AssignmentPlanner.Prepare(config.Bindings, config.Proxies, request);
@@ -748,6 +771,12 @@ public sealed partial class Controller : IDisposable
             guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(sandbox.SourceLauncherPath)!) + "\\");
             if (ShouldGuardSandbox(sandbox)) guardPaths.Add("@box:" + sandbox.BoxName);
         }
+        // A browser instance's folder stays blocked until its processes are bound to the instance's node.
+        // Everything started from the Browsers folder (instances, build leftovers, removed folders) stays blocked until bound.
+        if (BrowserRootOrNull is { } browserRoot && (config.BrowserInstances.Count > 0 || Directory.Exists(browserRoot))) {
+            guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(browserRoot) + "\\");
+            if (browserFinalRoot is { } finalRoot) guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(finalRoot) + "\\");
+        }
         if (processStartupGuard) guardPaths.Add(config.AutoProxy.Pattern);
         if (config.AutoProxy.Enabled && config.AutoProxy.Kind == "GameGroup") { guardPaths.Add(config.AutoProxy.Pattern); guardPaths.Add(config.AutoProxy.ClientPath); }
         foreach (var group in config.GameGroups.Where(g => config.Bindings.Any(b => b.TargetKey == g.Key))) { guardPaths.Add(group.LauncherPath); guardPaths.Add(group.ClientPath); }
@@ -874,6 +903,9 @@ public sealed partial class Controller : IDisposable
                 ReconcileAutomaticBindings();
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { autoStatus = "自動分配／監測失敗：" + ex.Message; Log("監測失敗：" + ex.Message); }
+            // Browser binding is independent of the other discovery steps: a failure there must not leave instances unbound.
+            try { DiscoverBrowsers(); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { Log("瀏覽器實例偵測失敗：" + ex.Message); }
             var used = UsedProxies(); health.TrackUse(used, now);
             // Rules are re-applied even after a failed discovery step, so routing and health changes always reach the engine.
             try { ApplyRules(); }
@@ -1091,7 +1123,7 @@ public sealed partial class Controller : IDisposable
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), visibleTargets, visibleProbes, statuses,
             new(true, NativeEngine.DriverPresent, NativeEngine.Present, running, AppReleasePackage.CurrentVersion + " 預覽版", NativeEngine.DriverPresent ? engineError : "缺少 WinDivert 驅動，未啟用攔截。", logs.ToArray()))
-            { SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(),
+            { SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(),
               ProxyHealthStatuses = HealthStatuses(), NetworkRecoveryUntil = health.RecoveryUntil(healthClock()) + HealthToWall() };
     }
     // Health timestamps live on the monotonic clock; the window shows wall-clock times.

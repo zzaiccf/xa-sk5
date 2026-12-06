@@ -1,0 +1,43 @@
+<Window x:Class="WindowSocks.Desktop.BrowserWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Style="{StaticResource {x:Type Window}}" Title="瀏覽器多開" Width="940" Height="680" MinWidth="740" MinHeight="460" WindowStartupLocation="CenterOwner">
+ <Grid Margin="26,22,26,20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel Margin="0,0,0,14"><TextBlock Text="瀏覽器多開" FontSize="24" FontWeight="SemiBold"/><TextBlock Text="每個實例有自己的瀏覽器資料夾、登入資料與固定節點，和平常使用的瀏覽器互不影響。背景服務停止或節點失效時，這些實例會斷網，不會改走直連。" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/></StackPanel>
+  <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel>
+   <Border Style="{StaticResource Card}" Padding="18"><StackPanel>
+    <TextBlock Text="新增實例" Style="{StaticResource SectionTitle}"/>
+    <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="1.6*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <StackPanel Margin="0,0,10,0"><TextBlock Text="瀏覽器" Style="{StaticResource FieldLabel}"/><ComboBox x:Name="BrowserChoice" DisplayMemberPath="Label" SelectionChanged="BrowserChoiceChanged"/></StackPanel>
+     <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="實例名稱" Style="{StaticResource FieldLabel}"/><TextBox x:Name="NewName" MaxLength="40"/></StackPanel>
+     <StackPanel Grid.Column="2" Margin="0,0,10,0"><TextBlock Text="節點（每個實例一個專用節點）" Style="{StaticResource FieldLabel}"/><ComboBox x:Name="NewNode" DisplayMemberPath="Label" SelectedValuePath="Id"/></StackPanel>
+     <Button x:Name="AddButton" Grid.Column="3" Content="＋ 新增實例" Style="{StaticResource PrimaryButton}" Click="AddInstance" VerticalAlignment="Bottom" Margin="0"/>
+    </Grid>
+    <TextBlock x:Name="DetectHint" Text="正在偵測已安裝的瀏覽器…" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,8,0,0"/>
+   </StackPanel></Border>
+   <Border Style="{StaticResource Card}" Padding="0" Margin="0,14,0,0" ClipToBounds="True">
+    <DataGrid x:Name="Instances" Height="230" SelectionMode="Single" IsReadOnly="True" SelectionChanged="InstanceSelectionChanged" MouseDoubleClick="InstanceDoubleClick">
+     <DataGrid.RowStyle><Style TargetType="DataGridRow"><Setter Property="ToolTip" Value="{Binding Detail}"/></Style></DataGrid.RowStyle>
+     <DataGrid.Columns>
+      <DataGridTextColumn Header="實例" Binding="{Binding Name}" Width="1.1*" ElementStyle="{StaticResource CellText}"/>
+      <DataGridTextColumn Header="瀏覽器" Binding="{Binding Browser}" Width="110" ElementStyle="{StaticResource CellText}"/>
+      <DataGridTextColumn Header="節點" Binding="{Binding Node}" Width="1.4*" ElementStyle="{StaticResource CellText}"/>
+      <DataGridTextColumn Header="狀態" Binding="{Binding State}" Width="1.2*" ElementStyle="{StaticResource CellText}"/>
+      <DataGridTextColumn Header="實際 IP" Binding="{Binding Exit}" Width="130" ElementStyle="{StaticResource CellText}"/>
+     </DataGrid.Columns>
+    </DataGrid>
+   </Border>
+   <WrapPanel Margin="0,12,0,6">
+    <Button x:Name="LaunchButton" Content="啟動" Click="LaunchSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在清單選取實例；按兩下列也可以啟動"/>
+    <Button x:Name="LaunchAllButton" Content="全部啟動" Click="LaunchAll" IsEnabled="False"/>
+    <Button x:Name="StopButton" Content="關閉實例" Click="StopSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在清單選取實例"/>
+    <Button x:Name="ShortcutButton" Content="建立桌面捷徑" Click="CreateShortcut" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="捷徑直接開啟此實例；節點仍由 xa sk5 套用"/>
+    <Button x:Name="RemoveButton" Content="移除實例…" Click="RemoveSelected" IsEnabled="False" Foreground="#C24141" ToolTipService.ShowOnDisabled="True" ToolTip="先關閉此實例"/>
+   </WrapPanel>
+   <Grid Margin="0,4,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <TextBlock Text="變更選取實例的節點" VerticalAlignment="Center" Margin="0,0,10,0"/>
+    <ComboBox x:Name="ChangeNode" Grid.Column="1" DisplayMemberPath="Label" SelectedValuePath="Id" IsEnabled="False"/>
+    <Button x:Name="ChangeNodeButton" Grid.Column="2" Content="套用節點" Click="ApplyNode" IsEnabled="False" Margin="10,0,0,0" ToolTip="執行中的實例會立即改用新節點，現有連線需重新建立"/>
+   </Grid>
+   <Border x:Name="LimitNote" Background="#F7F9FC" CornerRadius="8" Padding="12" Margin="0,14,0,0"><TextBlock x:Name="LimitText" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}" Text="第一次啟動會在你的使用者資料夾建立實例專用的瀏覽器資料夾（能用硬連結時幾乎不佔空間，否則複製約數百 MB）；瀏覽器自動更新後，下次啟動前會自動重建。新實例預設使用加密 DNS，網址查詢也經節點送出。限制：瀏覽器指紋（Canvas、WebGL、字型、螢幕、硬體）在各實例之間相同；網頁通知與 Edge 帳戶登入由系統元件處理，可能不經節點。"/></Border>
+  </StackPanel></ScrollViewer>
+  <DockPanel Grid.Row="2" Margin="0,14,0,0"><Button DockPanel.Dock="Right" Content="關閉視窗" Click="CloseWindow" IsCancel="True" Margin="12,0,0,0" VerticalAlignment="Bottom"/><ScrollViewer MaxHeight="90" VerticalScrollBarVisibility="Auto"><TextBlock x:Name="ProgressText" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></ScrollViewer></DockPanel>
+ </Grid>
+</Window>

@@ -520,7 +520,7 @@ public partial class MainWindow : Window
     {
         if (EnableTargetAction is null) return;
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().ToArray();
-        EnableTargetAction.IsEnabled = PauseTargetAction.IsEnabled = UnbindTargetAction.IsEnabled = selected.Length > 0 && selected.All(r => r.Target.Kind is not ("VMware" or "Sandbox"));
+        EnableTargetAction.IsEnabled = PauseTargetAction.IsEnabled = UnbindTargetAction.IsEnabled = selected.Length > 0 && selected.All(r => r.Target.Kind is not ("VMware" or "Sandbox" or "Browser"));
         RuntimeBind.IsEnabled = selected.Length > 0 && (selected.All(r => r.Target.Kind == "VMware") || selected.All(r => r.Target.Kind != "VMware"));
         RuntimeBind.Content = selected.Length > 0 && selected.All(r => r.Target.Kind == "VMware") ? "調整 VM 節點" : "分配節點";
     }
@@ -539,6 +539,7 @@ public partial class MainWindow : Window
     private void EditRuleClick(object sender, RoutedEventArgs e)
     {
         if (RuleGrid.SelectedItems.Count != 1 || RuleGrid.SelectedItem is not ProxyRuleItem rule) return;
+        if (BrowserIdFromKey(rule.Key) is { } browserId) { _ = OpenBrowsersGuarded(browserId); return; }
         if (rule.Key == "vmware") VmwareClick(sender, e);
         else if (rule.Key.StartsWith("sandbox:", StringComparison.Ordinal)) SandboxClick(rule, e);
         else if (rule.Key == "automatic") AutoProxyClick(sender, e);
@@ -578,10 +579,13 @@ public partial class MainWindow : Window
             contextRuleKey = single ? item.Key : null;
             ContextEditRule.IsEnabled = ContextDeleteRule.IsEnabled = single && !busy;
             bool sandbox = contextRuleKeys.Length > 0 && contextRuleKeys.All(key => snapshot?.SandboxInstances.Any(p => p.TargetKey == key) == true);
-            ContextDeleteRule.Header = sandbox ? "移除實例／清理資料…" : "刪除此規則";
-            ContextStartSandbox.Visibility = ContextStopSandbox.Visibility = sandbox ? Visibility.Visible : Visibility.Collapsed;
-            ContextStartSandbox.Header = single ? "啟動此實例" : $"啟動選取的 {contextRuleKeys.Length} 個實例（間隔 10 秒）";
-            ContextStopSandbox.Header = single ? "停止此實例" : $"停止選取的 {contextRuleKeys.Length} 個實例";
+            bool browser = contextRuleKeys.Length > 0 && contextRuleKeys.All(key => snapshot?.BrowserInstances.Any(p => p.TargetKey == key) == true);
+            ContextDeleteRule.Header = sandbox ? "移除實例／清理資料…" : browser ? "移除瀏覽器實例…" : "刪除此規則";
+            ContextStartSandbox.Visibility = ContextStopSandbox.Visibility = sandbox || browser ? Visibility.Visible : Visibility.Collapsed;
+            ContextStartSandbox.Header = browser ? (single ? "啟動此瀏覽器實例" : $"啟動選取的 {contextRuleKeys.Length} 個瀏覽器實例")
+                : single ? "啟動此實例" : $"啟動選取的 {contextRuleKeys.Length} 個實例（間隔 {SandboxLaunchIntervalSeconds} 秒）";
+            ContextStopSandbox.Header = browser ? (single ? "關閉此瀏覽器實例" : $"關閉選取的 {contextRuleKeys.Length} 個瀏覽器實例")
+                : single ? "停止此實例" : $"停止選取的 {contextRuleKeys.Length} 個實例";
             ContextStartSandbox.IsEnabled = ContextStopSandbox.IsEnabled = !backend.SandboxLaunchBusy && !busy;
         }
         ruleContextFromPointer = false;
@@ -594,6 +598,7 @@ public partial class MainWindow : Window
         if (key.StartsWith("sandbox:", StringComparison.Ordinal) && Guid.TryParseExact(key[8..], "N", out var id)) {
             var dialog = new SandboxStorageWindow(backend, id) { Owner = this }; dialog.ShowDialog(); await Run("", () => Refresh(false, skipDiscovery: true), showError: false); return;
         }
+        if (BrowserIdFromKey(key) is { } browserId) { _ = OpenBrowsersGuarded(browserId); return; } // removal deletes files first, in the browser window
         if (!ConfirmRuleDelete(key)) return;
         await Run("正在刪除規則…", async () => { await backend.DeleteRule(key); await Refresh(false, skipDiscovery: true); StatusText.Text = "規則已刪除。"; });
     }
@@ -933,6 +938,7 @@ public partial class MainWindow : Window
     {
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().Select(r => r.Target).ToArray();
         if (selected.Any(t => t.Kind == "Sandbox")) { SandboxClick(sender, e); return; }
+        if (selected.FirstOrDefault(t => t.Kind == "Browser") is { } browserTarget) { _ = OpenBrowsersGuarded(BrowserIdFromKey(browserTarget.Key)); return; }
         if (selected.Any(t => t.Kind == "VMware")) { VmwareClick(sender, e); return; }
         if (selected.Length == 0) { MessageBox.Show(this, "請先在清單中選取窗口，或用「自動代理規則」設定持續套用的規則。", "xa sk5"); return; }
         var state = snapshot ?? backend.EditorState;

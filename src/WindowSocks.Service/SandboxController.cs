@@ -28,16 +28,20 @@ public sealed partial class Controller
     {
         try {
             while(true){
-                SandboxInstanceProfile[] profiles;long revision;
+                SandboxInstanceProfile[] profiles;long revision,browserRevision;BrowserInstanceProfile[] browsers;
                 await Gate.WaitAsync(ct);
-                try{if(stopping||sandboxStopping)return;profiles=config.SandboxInstances.ToArray();revision=sandboxMembershipRevision;}
+                try{if(stopping||sandboxStopping)return;profiles=config.SandboxInstances.ToArray();browsers=config.BrowserInstances.Where(p=>p.MirroredVersion.Length>0).ToArray();revision=sandboxMembershipRevision;browserRevision=browserImageRevision;}
                 finally{Gate.Release();}
                 var images=await Task.Run(()=>discoverSandboxImages(profiles),ct);
+                // Browser folders are read separately: one broken browser folder must not block sandboxes.
+                var browserRead=await Task.Run(()=>ReadBrowserImages(browsers),ct);
                 await Gate.WaitAsync(ct);
                 try{
                     if(stopping||sandboxStopping)return;
-                    if(revision!=sandboxMembershipRevision)continue;
-                    ReplaceSandboxFirewallImages(images);sandboxFirewallReady=true;
+                    if(revision!=sandboxMembershipRevision||browserRevision!=browserImageRevision)continue;
+                    foreach(var (id,error) in browserRead.Errors){browserErrors[id]=error;config.BrowserInstances=config.BrowserInstances.Select(p=>p.Id==id?p with{MirroredVersion=""}:p).ToList();}
+                    if(browserRead.Errors.Count>0)store.Save(config);
+                    ApplyFirewallImages(images,browserRead.Images);browserImageRevision++;sandboxFirewallReady=true;
                     ApplyRules();PublishSnapshot();return;
                 }finally{Gate.Release();}
             }
@@ -83,10 +87,10 @@ public sealed partial class Controller
             // Neither driver polling nor BFE RPC is performed by the packet worker.
             if(handoffClock()>=sandboxNextDriverCheck){
                 bool check;await Gate.WaitAsync(ct);
-                try {check=!stopping&&!sandboxStopping&&config.SandboxInstances.Count>0;} finally{Gate.Release();}
+                try {check=!stopping&&!sandboxStopping&&(config.SandboxInstances.Count>0||config.BrowserInstances.Count>0);} finally{Gate.Release();}
                 if(check){
                     sandboxNextDriverCheck=handoffClock().AddSeconds(5);
-                    try {await Task.Run(()=>SandboxRuntime.VerifyCompatibility(),ct);sandboxDriverError=null;}
+                    if(config.SandboxInstances.Count>0)try {await Task.Run(()=>SandboxRuntime.VerifyCompatibility(),ct);sandboxDriverError=null;}
                     catch(Exception ex) when(ex is not OutOfMemoryException && ex is not OperationCanceledException){sandboxDriverError=ex.Message;}
                     await Gate.WaitAsync(ct);
                     try{if(!sandboxFirewallReady&&sandboxInitialization.IsCompleted&&!stopping&&!sandboxStopping)sandboxInitialization=Task.Run(()=>InitializeSandboxFirewallAsync(supplementalLifetime.Token));}
@@ -94,7 +98,7 @@ public sealed partial class Controller
                 }
             }
             await Gate.WaitAsync(ct);
-            try{if(!stopping&&!sandboxStopping&&!SandboxRuntime.IdentityAvailable)sandboxFirewall?.WithdrawPermit();}
+            try{if(!stopping&&!sandboxStopping&&!SandboxRuntime.IdentityAvailable){if(started&&engineLifecycle.Healthy)sandboxFirewall?.AllowIndependentOnly();else sandboxFirewall?.WithdrawPermit();}}
             finally{Gate.Release();}
             var observations=await ObserveSandboxes(ct);if(observations.Length==0)return;
             await Gate.WaitAsync(ct);
@@ -408,10 +412,14 @@ public sealed partial class Controller
         sandboxLaunchSucceeded.Remove(id); sandboxLaunchDiagnostics.Remove(id);
         targets.Remove(profile.TargetKey); sandboxTickets.Remove(id); sandboxErrors.Remove(id); sandboxLaunchErrors.Remove(id); sandboxStages.Remove(id); sandboxBootstraps.Remove(id); sandboxNetworkChecks.Remove(id); ApplyRules(); store.Save(config);
     }
+    // Keeps the browser instances' images in the same persistent set; fields change only on success.
     private void ReplaceSandboxFirewallImages(string[] images)
     {
-        sandboxFirewall?.ReplaceImages(images);
-        if(started&&engineLifecycle.Healthy)sandboxFirewall?.AllowWhileHealthy();
+        // Before initialisation the browser image list is still empty; replacing the shared persistent
+        // set now would drop the previous session's browser blocks.
+        // Leaving the previous persistent set in place is fail-closed; initialisation rebuilds the full set.
+        if(!sandboxFirewallReady&&config.BrowserInstances.Count>0){sandboxMembershipRevision++;return;}
+        ApplyFirewallImages(images,browserImages);
     }
     private SandboxInstanceStatus[] SandboxStatuses() => config.SandboxInstances.Select(p => {
         var binding = config.Bindings.FirstOrDefault(b => b.TargetKey == p.TargetKey); var members = binding?.Processes ?? [];

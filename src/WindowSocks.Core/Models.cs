@@ -99,6 +99,9 @@ public sealed record Snapshot(ProxyProfile[] Proxies, InstanceBinding[] Bindings
     public bool SupportsSandboxLocalNetwork { get; init; }
     public SandboxInstanceProfile[] SandboxInstances { get; init; } = [];
     public SandboxInstanceStatus[] SandboxStatuses { get; init; } = [];
+    public bool SupportsBrowserInstances { get; init; }
+    public BrowserInstanceProfile[] BrowserInstances { get; init; } = [];
+    public BrowserInstanceStatus[] BrowserStatuses { get; init; } = [];
     public VmwareState? Vmware { get; init; }
     public bool HasPendingEmulatorConfiguration { get; init; }
     public AutoProxyRule AutoProxy { get; init; } = new();
@@ -129,6 +132,7 @@ public sealed record SavedConfig
     public List<ProcessIdentity> AutoExcludedDescendants { get; set; } = [];
     public List<GameLaunchGroup> GameGroups { get; set; } = [];
     public List<SandboxInstanceProfile> SandboxInstances { get; set; } = [];
+    public List<BrowserInstanceProfile> BrowserInstances { get; set; } = [];
     public string LdConsole { get; set; } = @"C:\LDPlayer\LDPlayer9\ldconsole.exe";
     public string MuMuConsole { get; set; } = "";
     public VmwareSettings Vmware { get; set; } = new();

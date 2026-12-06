@@ -430,6 +430,41 @@ static void localSandboxChecks(uint32_t pid,uint64_t birth){
     require(policyAction(pid,birth,false,found)==2,"removed direct permission keeps unknown sandbox quarantined");
     sandboxIdentityQuery={};reset();
 }
+// ---- WFP app IDs are built from the path string (never by opening the file) ----
+static void appIdChecks(){
+    wchar_t system[MAX_PATH];GetSystemDirectoryW(system,MAX_PATH);
+    for(const std::wstring file:{std::wstring(system)+L"\\svchost.exe",std::wstring(system)+L"\\drivers\\etc\\hosts"}){
+        FWP_BYTE_BLOB* expected=nullptr;
+        if(FwpmGetAppIdFromFileName0(file.c_str(),&expected)!=ERROR_SUCCESS){std::puts("app_id: system conversion unavailable here; string form checked only");continue;}
+        sandboxFirewall::Blob built(file);
+        bool same=expected->size==built.value->size&&!memcmp(expected->data,built.value->data,expected->size);
+        FwpmFreeMemory0((void**)&expected);
+        require(same,"string-built WFP app ID equals the system conversion for an existing image");
+    }
+    sandboxFirewall::Blob missing(L"C:\\xa-sk5-missing-folder\\Application\\x\\svchost.exe");
+    std::wstring text((const wchar_t*)missing.value->data);
+    require(text.find(L"\\xa-sk5-missing-folder\\application\\x\\svchost.exe")!=std::wstring::npos&&text.rfind(L"\\device\\",0)==0,"app ID keeps the literal lowercase path and never resolves it");
+    bool rejected=false;try{sandboxFirewall::Blob bad(L"C:\\a\\..\\Windows\\System32\\svchost.exe");}catch(const sandboxFirewall::Error&){rejected=true;}
+    require(rejected,"app ID refuses parent-directory segments");
+    sandboxFirewall::Blob dotted(L"C:\\Games\\..data\\x.exe"); // a folder merely starting with ".." is fine
+    // Junctioned ancestor: the NT path resolved at verification matches what Windows computes.
+    wchar_t temp[MAX_PATH];GetTempPathW(MAX_PATH,temp);
+    std::wstring base=std::wstring(temp)+L"xa-appid-"+std::to_wstring(GetCurrentProcessId()),real=base+L"\\real",link=base+L"\\link";
+    CreateDirectoryW(base.c_str(),nullptr);CreateDirectoryW(real.c_str(),nullptr);CreateDirectoryW((real+L"\\sub").c_str(),nullptr);
+    HANDLE f=CreateFileW((real+L"\\sub\\x.exe").c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,0,nullptr);if(f!=INVALID_HANDLE_VALUE)CloseHandle(f);
+    std::wstring command=L"cmd.exe /c mklink /J \""+link+L"\" \""+real+L"\" >nul";_wsystem(command.c_str());
+    FWP_BYTE_BLOB* system_id=nullptr;
+    if(GetFileAttributesW(link.c_str())!=INVALID_FILE_ATTRIBUTES&&FwpmGetAppIdFromFileName0((link+L"\\sub\\x.exe").c_str(),&system_id)==ERROR_SUCCESS){
+        HANDLE dir=CreateFileW((link+L"\\sub").c_str(),0,7,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+        wchar_t nt[MAX_PATH]{};DWORD n=dir==INVALID_HANDLE_VALUE?0:GetFinalPathNameByHandleW(dir,nt,MAX_PATH,VOLUME_NAME_NT);if(dir!=INVALID_HANDLE_VALUE)CloseHandle(dir);
+        require(n>0&&n<MAX_PATH,"resolved NT path of a junctioned folder");
+        sandboxFirewall::Blob resolved(std::wstring(nt)+L"\\x.exe"),lexical(link+L"\\sub\\x.exe");
+        require(system_id->size==resolved.value->size&&!memcmp(system_id->data,resolved.value->data,system_id->size),"resolved form matches the system app ID through a junction");
+        require(!(system_id->size==lexical.value->size&&!memcmp(system_id->data,lexical.value->data,system_id->size)),"lexical form alone would not match through a junction");
+        FwpmFreeMemory0((void**)&system_id);
+    } else std::puts("app_id: junction check skipped (mklink or conversion unavailable)");
+    RemoveDirectoryW(link.c_str());DeleteFileW((real+L"\\sub\\x.exe").c_str());RemoveDirectoryW((real+L"\\sub").c_str());RemoveDirectoryW(real.c_str());RemoveDirectoryW(base.c_str());
+}
 // ---- Relay stability (accept loop, fail-fast resets, socket ownership, relay pump, UDP/DNS) ----
 // Loopback sockets and in-process fakes only; no capture handle, driver or system setting.
 static double elapsedMs(std::chrono::steady_clock::time_point start){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
@@ -750,7 +785,7 @@ int main(int argc,char** argv){
         wdChecksums=fakeChecksums;wdSend=fakeSend;wdSendEx=fakeSendEx;wdRecvEx=fakeRecvEx;divert=(HANDLE)1;
         WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);listenPort=18000;
         uint32_t pid=parentPid();uint64_t birth=created(pid);require(pid&&birth,"live parent identity required");
-        auto relayChecks=[&]{acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
+        auto relayChecks=[&]{appIdChecks();acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
         if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else throw std::runtime_error("Unknown check");}
         else {localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
         printf("PASS: %u packet-path assertions; no capture handle opened.\n",checks);WSACleanup();return 0;

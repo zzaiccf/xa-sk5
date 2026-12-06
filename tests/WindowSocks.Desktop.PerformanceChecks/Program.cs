@@ -25,6 +25,8 @@ internal static partial class Program
     [STAThread] private static int Main()
     {
         Directory.CreateDirectory(Output);
+        // Checks never read or change the real user's window/interval preferences.
+        UiPreferences.FilePath = Path.Combine(Path.GetTempPath(), "xa-sk5-ui-checks-" + Environment.ProcessId + ".json"); UiPreferences.Reset();
         XNamespace wpf = "http://schemas.microsoft.com/winfx/2006/xaml/presentation", x = "http://schemas.microsoft.com/winfx/2006/xaml";
         var source = XDocument.Load(Path.Combine(Root, "src", "WindowSocks.Desktop", "App.xaml"));
         var resources = new XElement(source.Root!.Element(wpf + "Application.Resources")!.Element(wpf + "ResourceDictionary")!);
@@ -33,7 +35,7 @@ internal static partial class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
         int exit = 1;
         Dispatcher.CurrentDispatcher.BeginInvoke(new Action(async () => {
-            try { if (Environment.GetCommandLineArgs().Contains("--sandbox-storage")) await RunSandboxStorage(); else if (Environment.GetCommandLineArgs().Contains("--sandbox-ui")) await RunSandboxUi(); else if (Environment.GetCommandLineArgs().Contains("--line-capacities")) await RunLineCapacities(); else if (Environment.GetCommandLineArgs().Contains("--unified-program-rules")) RunUnifiedProgramRules(); else if (Environment.GetCommandLineArgs().Contains("--global-duration")) await RunGlobalDuration(); else if (Environment.GetCommandLineArgs().Contains("--tray-behavior")) await RunTrayBehavior(); else if (Environment.GetCommandLineArgs().Contains("--bulk-actions")) await RunBulkActions(); else await Run(); exit = 0; }
+            try { if (Environment.GetCommandLineArgs().Contains("--browser-ui")) await RunBrowserUi(); else if (Environment.GetCommandLineArgs().Contains("--sandbox-storage")) await RunSandboxStorage(); else if (Environment.GetCommandLineArgs().Contains("--sandbox-ui")) await RunSandboxUi(); else if (Environment.GetCommandLineArgs().Contains("--line-capacities")) await RunLineCapacities(); else if (Environment.GetCommandLineArgs().Contains("--unified-program-rules")) RunUnifiedProgramRules(); else if (Environment.GetCommandLineArgs().Contains("--global-duration")) await RunGlobalDuration(); else if (Environment.GetCommandLineArgs().Contains("--tray-behavior")) await RunTrayBehavior(); else if (Environment.GetCommandLineArgs().Contains("--bulk-actions")) await RunBulkActions(); else await Run(); exit = 0; }
             catch (Exception ex) { Console.Error.WriteLine(ex); File.WriteAllText(Path.Combine(Output, "failure.txt"), ex.ToString()); }
             finally { File.WriteAllText(Path.Combine(Output, "checks.json"), JsonSerializer.Serialize(new { exit, checks })); Dispatcher.CurrentDispatcher.InvokeShutdown(); }
         }));
