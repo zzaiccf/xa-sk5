@@ -22,6 +22,8 @@ public sealed record BrowserInstanceProfile
     public string SourceDirectory { get; init; } = "";
     public string MirrorDirectory { get; init; } = "";
     public string MirroredVersion { get; init; } = "";
+    // Window identification colour (InstanceColors.Palette index); -1 = not assigned yet.
+    public int ColorIndex { get; init; } = -1;
     [JsonIgnore] public string TargetKey => BrowserInstances.KeyPrefix + Id.ToString("N");
     [JsonIgnore] public string ExecutablePath => Path.Combine(MirrorDirectory, BrowserCatalog.ExecutableName(Browser));
 }

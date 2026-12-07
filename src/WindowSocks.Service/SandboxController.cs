@@ -165,6 +165,7 @@ public sealed partial class Controller
         ProxyOwnershipLedger.From(config,vmwareRuntime).Require(profile.ProxyId,profile.TargetKey,"Sandbox");
         if (!profile.UseLocalNetwork && !config.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("線路已移除，請重新選取。");
         var old = config.SandboxInstances.SingleOrDefault(p => p.Id == profile.Id);
+        if (profile.ColorIndex < 0) profile = profile with { ColorIndex = old is { ColorIndex: >= 0 } ? old.ColorIndex : InstanceColors.Next(InstanceColors.ForSandboxes(config.SandboxInstances.Where(p => p.Id != profile.Id)).Values) };
         if (old is null && config.SandboxInstances.Count >= 10) throw new InvalidOperationException("最多建立十個沙盒實例。");
         if (old is not null && (old.BoxName != profile.BoxName || old.LauncherPath != profile.LauncherPath || old.WorkingDirectory != profile.WorkingDirectory || old.FileRoot != profile.FileRoot))
             throw new InvalidOperationException("已保存實例不可更換沙盒身分或遊戲位置，請另建實例。");

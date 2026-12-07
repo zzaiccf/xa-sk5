@@ -23,6 +23,8 @@ public sealed record SandboxInstanceProfile
     public bool RemovalPending { get; init; }
     public bool SimulateAdmin { get; init; }
     public bool? IsolateDeviceIdentity { get; init; }
+    // Window identification colour (InstanceColors.Palette index); -1 = not assigned yet.
+    public int ColorIndex { get; init; } = -1;
     public string TargetKey => "sandbox:" + Id.ToString("N");
 }
 public sealed record SandboxInstanceStatus(Guid Id, string State, string Detail, ProcessIdentity[] Processes)
@@ -65,6 +67,7 @@ public static class SandboxInstances
     public static bool Within(string file, string root) => Path.GetFullPath(file).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     public static void Validate(SandboxInstanceProfile profile)
     {
+        if (!InstanceColors.Valid(profile.ColorIndex)) throw new InvalidOperationException("實例顏色無效。");
         if (profile.Id == Guid.Empty || (profile.UseLocalNetwork ? profile.ProxyId != Guid.Empty : profile.ProxyId == Guid.Empty) || string.IsNullOrWhiteSpace(profile.Name) || profile.Name.Length > 80 || profile.Name.Any(char.IsControl))
             throw new InvalidOperationException("沙盒名稱或線路無效。");
         if (!Regex.IsMatch(profile.BoxName, "^Xa_[0-9a-f]{24}$") || profile.BoxName != "Xa_" + profile.Id.ToString("N")[..24])

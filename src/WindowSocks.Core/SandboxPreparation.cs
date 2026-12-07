@@ -57,7 +57,7 @@ public static class SandboxPreparation
     // The caller supplies lines in the displayed order, never in start/stop order.
     public static SandboxInstanceProfile[] Resume(string source, Guid[] proxies, SandboxInstanceProfile[] existing, string? preparationDirectory = null)
         => ResumeNetwork(source, proxies.Select(id => new SandboxNetworkChoice(id)).ToArray(), existing, preparationDirectory);
-    public static SandboxInstanceProfile[] ResumeNetwork(string source, SandboxNetworkChoice[] choices, SandboxInstanceProfile[] existing, string? preparationDirectory = null)
+    public static SandboxInstanceProfile[] ResumeNetwork(string source, SandboxNetworkChoice[] choices, SandboxInstanceProfile[] existing, string? preparationDirectory = null, IEnumerable<SandboxInstanceProfile>? everyone = null)
     {
         source = Path.GetFullPath(source);
         var proxies = choices.Where(c => !c.UseLocalNetwork).Select(c => c.ProxyId).ToArray();
@@ -77,6 +77,10 @@ public static class SandboxPreparation
         }
         while (combined.Count < choices.Length) combined.Add(SandboxInstances.Create(NextName(source, combined.Select(p => p.Name)), source, choices[combined.Count].ProxyId));
         var result = combined.Select((p, i) => p with { ProxyId = choices[i].ProxyId, UseLocalNetwork = choices[i].UseLocalNetwork }).ToArray();
+        // New instances get the first identification colour not used by any other sandbox instance.
+        var others = (everyone ?? existing).Where(p => result.All(r => r.Id != p.Id)).ToArray();
+        var used = InstanceColors.ForSandboxes(others).Values.Concat(result.Where(p => p.ColorIndex >= 0).Select(p => p.ColorIndex)).ToList();
+        for (int i = 0; i < result.Length; i++) if (result[i].ColorIndex < 0) { int color = InstanceColors.Next(used); used.Add(color); result[i] = result[i] with { ColorIndex = color }; }
         ValidateBatch(result);
         File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(result, Json.Options)); File.Move(path + ".tmp", path, true);
         return result;

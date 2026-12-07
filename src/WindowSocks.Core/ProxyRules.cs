@@ -1,6 +1,10 @@
 namespace WindowSocks.Core;
 
-public sealed record ProxyRuleItem(string Key, string Name, string Type, string Allocation, string Capacity, string Members, string State, string Detail);
+public sealed record ProxyRuleItem(string Key, string Name, string Type, string Allocation, string Capacity, string Members, string State, string Detail)
+{
+    // Identification colour of a sandbox or browser instance (null for other rules).
+    public string? Color { get; init; }
+}
 public sealed record DeleteRuleRequest(string Key);
 
 public static class ProxyRules
@@ -19,11 +23,13 @@ public static class ProxyRules
             var settings = vm.Settings;
             rows.Add(new("vmware", "VMware 虛擬機代理", "虛擬機", settings.ByStartup ? "依啟動順序" : "固定虛擬機", settings.ByStartup ? $"每 IP {settings.PerProxy} 個窗口" + (settings.OverflowToLocal ? " · 超額本地" : "") : "依固定對應", $"{settings.Machines.Length} 台虛擬機", !state.Diagnostics.ServiceOnline ? "待服務連線" : settings.PendingPreparation ? settings.PreparationError.Length > 0 ? "已儲存 · 準備未完成" : "已儲存 · 等待準備" : !settings.Enabled ? "已暫停" : !vm.Prepared ? "尚未準備" : "已啟用", string.Join("、", settings.Machines.Select(m => m.Name.Length > 0 ? m.Name : System.IO.Path.GetFileNameWithoutExtension(m.VmxPath))) + "；" + vm.Detail));
         }
-        rows.AddRange(state.SandboxInstances.Select(p => new ProxyRuleItem(p.TargetKey, p.Name, "桌面沙盒", p.UseLocalNetwork ? "本地網路（略過全局代理）" : "固定線路", p.UseLocalNetwork ? "共用本機出口" : "專用 IP", "1 個隔離實例", state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id)?.State ?? "未啟動", p.LauncherPath)));
+        var sandboxColors = InstanceColors.ForSandboxes(state.SandboxInstances);
+        var browserColors = InstanceColors.ForBrowsers(state.BrowserInstances);
+        rows.AddRange(state.SandboxInstances.Select(p => new ProxyRuleItem(p.TargetKey, p.Name, "桌面沙盒", p.UseLocalNetwork ? "本地網路（略過全局代理）" : "固定線路", p.UseLocalNetwork ? "共用本機出口" : "專用 IP", "1 個隔離實例", state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id)?.State ?? "未啟動", p.LauncherPath) { Color = InstanceColors.Hex(sandboxColors[p.Id]) }));
         rows.AddRange(state.BrowserInstances.Select(p => {
             var status = state.BrowserStatuses.FirstOrDefault(s => s.Id == p.Id);
             string node = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId)?.Name ?? "節點已移除";
-            return new ProxyRuleItem(p.TargetKey, p.Name, "瀏覽器多開", "固定節點", node, "1 個瀏覽器實例", status?.State ?? "未啟動", BrowserCatalog.DisplayName(p.Browser) + " · " + p.MirrorDirectory);
+            return new ProxyRuleItem(p.TargetKey, p.Name, "瀏覽器多開", "固定節點", node, "1 個瀏覽器實例", status?.State ?? "未啟動", BrowserCatalog.DisplayName(p.Browser) + " · " + p.MirrorDirectory) { Color = InstanceColors.Hex(browserColors[p.Id]) };
         }));
         rows.AddRange(state.Bindings.Where(b => !b.AutoManaged && b.Kind is not ("Sandbox" or "Browser")).Select(b => new ProxyRuleItem("binding:" + b.TargetKey, b.Name, EmulatorCatalog.IsEmulator(b.Kind) ? "模擬器" : "一般程序", "指定代理", b.SharedProxy ? "共用 IP" : "專用 IP", "1 個窗口", b.Enabled ? "已啟用" : "已暫停", b.Path)));
         return rows.ToArray();

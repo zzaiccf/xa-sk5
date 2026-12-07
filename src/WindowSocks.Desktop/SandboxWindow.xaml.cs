@@ -39,7 +39,10 @@ public partial class SandboxWindow : Window
     }
     private readonly ObservableCollection<LineAssignment> assignments = new();
     private string assignmentSource = "";
-    public sealed record InstanceRow(SandboxInstanceProfile Profile, string Line, string State, int Members, string Detail);
+    public sealed record InstanceRow(SandboxInstanceProfile Profile, string Line, string State, int Members, string Detail)
+    {
+        public string? Color { get; init; }
+    }
     public SandboxWindow(Backend backend, Snapshot state, string initialPath = "")
     {
         this.backend = backend; this.state = state; InitializeComponent();
@@ -90,14 +93,21 @@ public partial class SandboxWindow : Window
     {
         if (!busy && RemoveDraftButton.IsEnabled) { assignments.RemoveAt(assignments.Count - 1); UpdateAssignmentButtons(); }
     }
+    private void ArrangeClick(object sender, RoutedEventArgs e)
+    {
+        var menu = ArrangeButton.ContextMenu;
+        InstanceWindows.FillArrangeMenu(menu, () => InstanceWindows.Groups(state, CurrentProfiles().Select(p => p.TargetKey)), text => ProgressText.Text = text);
+        menu.PlacementTarget = ArrangeButton; menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; menu.IsOpen = true;
+    }
     private void Render()
     {
         Guid? selected = (Instances.SelectedItem as InstanceRow)?.Profile.Id;
+        var colors = InstanceColors.ForSandboxes(state.SandboxInstances.Concat(CurrentProfiles()).DistinctBy(p => p.Id));
         var rows = CurrentProfiles().Select(p => {
             var status = state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id); var line = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId);
             string exit = status?.Network?.TcpExit ?? "待沙盒內驗證";
             return new InstanceRow(p, p.UseLocalNetwork ? "本地網路 · 共用本機出口 · 略過全局代理" : $"{line?.Name} · {line?.Port} · {exit}", status?.State ?? "未啟動", status?.Processes.Length ?? 0,
-                status?.Detail + (status?.Network is { } network ? $"\n沙盒 TCP：{network.TcpExit} · UDP：{network.UdpExit} · 直接 DNS：{(network.DirectDns ? "通過" : "未通過")}" : ""));
+                status?.Detail + (status?.Network is { } network ? $"\n沙盒 TCP：{network.TcpExit} · UDP：{network.UdpExit} · 直接 DNS：{(network.DirectDns ? "通過" : "未通過")}" : "")) { Color = InstanceColors.Hex(colors[p.Id]) };
         }).ToArray();
         Instances.ItemsSource = rows; Instances.SelectedItem = rows.FirstOrDefault(r => r.Profile.Id == selected);
         UpdateAssignmentButtons(); UpdateSelectionButtons();

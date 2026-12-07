@@ -17,6 +17,7 @@ public sealed class UiPreferences
     public bool CloseToTray { get; set; }
     public bool CompactRows { get; set; }
     public bool NotifyProblems { get; set; } = true;
+    public bool ColorInstanceWindows { get; set; } = true;
     public int SandboxLaunchIntervalSeconds { get; set; } = 10;
 
     public const int MinLaunchInterval = 1, MaxLaunchInterval = 300;

@@ -105,6 +105,7 @@ public sealed partial class Controller : IDisposable
         OwnerSid = File.ReadAllText(sidFile).Trim(); _ = new SecurityIdentifier(OwnerSid);
         ownerLocalAppData = ResolveOwnerLocalAppData;
         store = new(directory); config = store.Load(); vmwareRuntime = config.VmwareSessions;
+        AssignInstanceColors();
         sandboxFirewallReady=sandboxFirewall is null || config.SandboxInstances.Count==0 && config.BrowserInstances.Count==0;
         if(!sandboxFirewallReady)foreach(var binding in config.Bindings.Where(b=>b.Kind=="Sandbox"))binding.Enabled=false;
         if (NativeEngine.Present && NativeEngine.Core_SetOwner(OwnerSid) == 0) throw new InvalidDataException("安裝使用者識別無效。");

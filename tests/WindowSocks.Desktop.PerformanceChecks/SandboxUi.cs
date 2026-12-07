@@ -161,7 +161,7 @@ internal static partial class Program
             Select(a.TargetKey, b.TargetKey); RightClick(a.TargetKey);
             Check(rules.SelectedItems.Count == 2, "Right-click inside selection discarded another selected rule.");
             Check((string)startMenu.Header == $"啟動選取的 2 個實例（間隔 {MainWindow.SandboxLaunchIntervalSeconds} 秒）" && (string)stopMenu.Header == "停止選取的 2 個實例", "Multiple-selection menu has wrong scope.");
-            Check(!editMenu.IsEnabled && !deleteMenu.IsEnabled && !((Button)main.FindName("EditSelectedRule")).IsEnabled, "Multi-selection still permits edit/remove.");
+            Check(!editMenu.IsEnabled && deleteMenu.IsEnabled && !((Button)main.FindName("EditSelectedRule")).IsEnabled, "Multi-selection must disable editing and offer batch removal.");
             typeof(MainWindow).GetMethod("RenderSnapshot", Private)!.Invoke(main, []);
             Check(rules.SelectedItems.Count == 2, "Refresh lost multi-selection.");
             RightClick(c.TargetKey); Check(rules.SelectedItems.Count == 1 && (rules.SelectedItem as ProxyRuleItem)?.Key == c.TargetKey, "Right-click outside selection did not replace selection.");

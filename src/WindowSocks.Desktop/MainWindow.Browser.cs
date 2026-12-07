@@ -8,22 +8,27 @@ namespace WindowSocks.Desktop;
 
 public partial class MainWindow
 {
-    private async Task OpenBrowsers(Guid? select = null)
+    private async Task OpenBrowsers(Guid? select = null, Guid[]? selectMany = null)
     {
         if (!backend.Online) {
             MessageBox.Show(this, "瀏覽器多開需要背景服務。請到「設定」啟動背景服務後再試。", "瀏覽器多開", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        var dialog = new BrowserWindow(backend, snapshot ?? backend.EditorState, select) { Owner = this };
+        var dialog = new BrowserWindow(backend, snapshot ?? backend.EditorState, select, selectMany) { Owner = this };
         dialog.ShowDialog();
         await Run("", () => Refresh(false, skipDiscovery: true), false);
     }
     private async void BrowserClick(object sender, RoutedEventArgs e) => await OpenBrowsersGuarded(null);
-    private async Task OpenBrowsersGuarded(Guid? select)
+    private async Task OpenBrowsersGuarded(Guid? select, Guid[]? selectMany = null)
     {
         if (closingService || quitting || ruleDialogOpen) return;
         ruleDialogOpen = true;
-        try { await OpenBrowsers(select); } catch (Exception ex) { StatusText.Text = ex.Message; } finally { ruleDialogOpen = false; }
+        try { await OpenBrowsers(select, selectMany); } catch (Exception ex) { StatusText.Text = ex.Message; } finally { ruleDialogOpen = false; }
+    }
+    private void ArrangeInstancesMenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (e.OriginalSource != ArrangeInstancesMenu) return;
+        InstanceWindows.FillArrangeMenu(ArrangeInstancesMenu, () => InstanceWindows.Groups(snapshot), text => StatusText.Text = text);
     }
     private static Guid? BrowserIdFromKey(string? key) =>
         key is not null && key.StartsWith(BrowserInstances.KeyPrefix, StringComparison.Ordinal) && Guid.TryParseExact(key[BrowserInstances.KeyPrefix.Length..], "N", out var id) ? id : null;

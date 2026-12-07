@@ -13,10 +13,10 @@
     <TextBlock x:Name="DetectHint" Text="正在偵測已安裝的瀏覽器…" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,8,0,0"/>
    </StackPanel></Border>
    <Border Style="{StaticResource Card}" Padding="0" Margin="0,14,0,0" ClipToBounds="True">
-    <DataGrid x:Name="Instances" Height="230" SelectionMode="Single" IsReadOnly="True" SelectionChanged="InstanceSelectionChanged" MouseDoubleClick="InstanceDoubleClick">
+    <DataGrid x:Name="Instances" Height="230" SelectionMode="Extended" IsReadOnly="True" ToolTip="Ctrl／Shift 可多選，一次啟動、關閉、建立捷徑或移除" SelectionChanged="InstanceSelectionChanged" MouseDoubleClick="InstanceDoubleClick">
      <DataGrid.RowStyle><Style TargetType="DataGridRow"><Setter Property="ToolTip" Value="{Binding Detail}"/></Style></DataGrid.RowStyle>
      <DataGrid.Columns>
-      <DataGridTextColumn Header="實例" Binding="{Binding Name}" Width="1.1*" ElementStyle="{StaticResource CellText}"/>
+      <DataGridTemplateColumn Header="實例" SortMemberPath="Name" Width="1.1*"><DataGridTemplateColumn.CellTemplate><DataTemplate><DockPanel VerticalAlignment="Center"><Ellipse Style="{StaticResource InstanceDot}"/><TextBlock Text="{Binding Name}" Style="{StaticResource CellText}" VerticalAlignment="Center"/></DockPanel></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
       <DataGridTextColumn Header="瀏覽器" Binding="{Binding Browser}" Width="110" ElementStyle="{StaticResource CellText}"/>
       <DataGridTextColumn Header="節點" Binding="{Binding Node}" Width="1.4*" ElementStyle="{StaticResource CellText}"/>
       <DataGridTextColumn Header="狀態" Binding="{Binding State}" Width="1.2*" ElementStyle="{StaticResource CellText}"/>
@@ -25,14 +25,15 @@
     </DataGrid>
    </Border>
    <WrapPanel Margin="0,12,0,6">
-    <Button x:Name="LaunchButton" Content="啟動" Click="LaunchSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在清單選取實例；按兩下列也可以啟動"/>
+    <Button x:Name="LaunchButton" Content="啟動選取" Click="LaunchSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在清單選取實例（可多選）；按兩下列也可以啟動"/>
     <Button x:Name="LaunchAllButton" Content="全部啟動" Click="LaunchAll" IsEnabled="False"/>
     <Button x:Name="StopButton" Content="關閉實例" Click="StopSelected" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="先在清單選取實例"/>
+    <Button x:Name="ArrangeButton" Content="排列視窗 ▾" Click="ArrangeClick" ToolTip="把執行中的實例視窗依螢幕平鋪；有選取時只排列選取的實例"><Button.ContextMenu><ContextMenu Background="White"/></Button.ContextMenu></Button>
     <Button x:Name="ShortcutButton" Content="建立桌面捷徑" Click="CreateShortcut" IsEnabled="False" ToolTipService.ShowOnDisabled="True" ToolTip="捷徑直接開啟此實例；節點仍由 xa sk5 套用"/>
     <Button x:Name="RemoveButton" Content="移除實例…" Click="RemoveSelected" IsEnabled="False" Foreground="#C24141" ToolTipService.ShowOnDisabled="True" ToolTip="先關閉此實例"/>
    </WrapPanel>
    <Grid Margin="0,4,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-    <TextBlock Text="變更選取實例的節點" VerticalAlignment="Center" Margin="0,0,10,0"/>
+    <TextBlock Text="變更選取實例的節點（一次一個）" VerticalAlignment="Center" Margin="0,0,10,0"/>
     <ComboBox x:Name="ChangeNode" Grid.Column="1" DisplayMemberPath="Label" SelectedValuePath="Id" IsEnabled="False"/>
     <Button x:Name="ChangeNodeButton" Grid.Column="2" Content="套用節點" Click="ApplyNode" IsEnabled="False" Margin="10,0,0,0" ToolTip="執行中的實例會立即改用新節點，現有連線需重新建立"/>
    </Grid>

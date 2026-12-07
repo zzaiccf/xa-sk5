@@ -49,7 +49,7 @@ public sealed partial class Controller
         if (existing is null && config.BrowserInstances.Count >= BrowserInstances.MaximumInstances)
             throw new InvalidOperationException($"瀏覽器實例最多 {BrowserInstances.MaximumInstances} 個。");
         var profile = existing is null
-            ? new BrowserInstanceProfile { Name = request.Name.Trim(), Browser = request.Browser, ProxyId = request.ProxyId }
+            ? new BrowserInstanceProfile { Name = request.Name.Trim(), Browser = request.Browser, ProxyId = request.ProxyId, ColorIndex = InstanceColors.Next(InstanceColors.ForBrowsers(config.BrowserInstances).Values) }
             : existing with { Name = request.Name.Trim(), ProxyId = request.ProxyId };
         if (existing is not null && existing.Browser != request.Browser) {
             if (browserRunning.Contains(existing.Id)) throw new InvalidOperationException("請先關閉此瀏覽器實例，再更換瀏覽器。");
@@ -157,6 +157,15 @@ public sealed partial class Controller
         return changed;
     }
     // Before the first rule update: a junctioned profile's resolved folder must be guarded from the start.
+    // Instances created before identification colours get a fixed one once, in the order the lists show them.
+    private void AssignInstanceColors()
+    {
+        if (config.SandboxInstances.All(p => p.ColorIndex >= 0) && config.BrowserInstances.All(p => p.ColorIndex >= 0)) return;
+        var sandbox = InstanceColors.ForSandboxes(config.SandboxInstances); var browser = InstanceColors.ForBrowsers(config.BrowserInstances);
+        config.SandboxInstances = config.SandboxInstances.Select(p => p.ColorIndex >= 0 ? p : p with { ColorIndex = sandbox[p.Id] }).ToList();
+        config.BrowserInstances = config.BrowserInstances.Select(p => p.ColorIndex >= 0 ? p : p with { ColorIndex = browser[p.Id] }).ToList();
+        try { store.Save(config); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // kept in memory; saved with the next change
+    }
     private void InitializeBrowserRoot()
     {
         if (config.BrowserInstances.Count == 0 || BrowserRootOrNull is not { } root) return;

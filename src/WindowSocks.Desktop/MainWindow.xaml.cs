@@ -285,7 +285,23 @@ public partial class MainWindow : Window
         probeSchedule.ObserveResults(snapshot.Probes);
         if (probeSchedule.Synchronize(backend.Online ? "service" : "local", snapshot.Proxies.Select(p => p.Id), DateTimeOffset.UtcNow))
             foreach (var request in probeRequests.Where(pair => !probeSchedule.IsCurrent(pair.Key)).ToArray()) request.Value.Cancel();
-        RenderSnapshot(); StartProbeWorker();
+        RenderSnapshot(); StartProbeWorker(); PaintInstanceWindows();
+    }
+    private Task? instancePainting;
+    // Frame colours of running sandbox/browser instance windows (back to normal when the option is off),
+    // and unlocking browser instances stuck behind a dialog whose content never loaded.
+    private void PaintInstanceWindows()
+    {
+        if (instancePainting is { IsCompleted: false }) return;
+        instancePainting = MaintainInstanceWindows(InstanceWindows.Groups(snapshot), preferences.ColorInstanceWindows);
+    }
+    private async Task MaintainInstanceWindows(InstanceWindows.Group[] groups, bool paint)
+    {
+        var unlocked = await Task.Run(() => {
+            try { InstanceWindows.Paint(paint ? groups : []); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
+            try { return InstanceWindows.CloseCollapsedDialogs(groups, TimeSpan.FromSeconds(12)); } catch (Exception ex) when (ex is not OutOfMemoryException) { return []; }
+        });
+        if (unlocked.Length > 0) StatusText.Text = $"「{string.Join("、", unlocked)}」的瀏覽器對話框內容沒有載入、鎖住了整個視窗，已自動關閉。";
     }
     private async Task RefreshAfterDiscovery(Task pending)
     {
@@ -524,7 +540,10 @@ public partial class MainWindow : Window
         RuntimeBind.IsEnabled = selected.Length > 0 && (selected.All(r => r.Target.Kind == "VMware") || selected.All(r => r.Target.Kind != "VMware"));
         RuntimeBind.Content = selected.Length > 0 && selected.All(r => r.Target.Kind == "VMware") ? "調整 VM 節點" : "分配節點";
     }
-    private TargetRow[] BuildWindowRows(Snapshot state) => WindowInventory.List(state, vmwareDiscovered).Select(item => {
+    private TargetRow[] BuildWindowRows(Snapshot state)
+    {
+        var colors = InstanceWindows.KeyColors(state);
+        return WindowInventory.List(state, vmwareDiscovered).Select(item => {
         var target = item.Target; var binding = state.Bindings.FirstOrDefault(b => b.TargetKey == target.Key);
         var profile = state.Proxies.FirstOrDefault(p => p.Id == item.ProxyId); var probe = state.Probes.FirstOrDefault(p => p.ProxyId == item.ProxyId);
         string line = item.UseLocalNetwork ? "本地網路" : profile is null ? item.Rule == "未設定規則" ? "未納管" : "尚未分配" : profile.Name.Length > 0 ? profile.Name : profile.Endpoint;
@@ -533,9 +552,12 @@ public partial class MainWindow : Window
             item.UseLocalNetwork ? "本地出口待核對" : probe?.ExitLabel ?? "未驗證", item.State, item.Sent is { } sent && item.Received is { } received ? $"{Size(sent)} / {Size(received)}" : "—", probe is null ? "未檢測" : $"{(probe.Tcp ? "通過" : "失敗")} / {(probe.Udp ? "通過" : "失敗")}") {
             ConnectedAt = item.State.Contains("未代理") || item.State.Contains("封鎖") ? null : item.ConnectedAt,
             Connections = item.TcpConnections.HasValue ? $"{item.TcpConnections} / {item.UdpAssociations}" : "—", Members = item.Detail + "\n規則：" + item.Rule,
-            Node = profile is null ? null : new ProxyNodeDisplay(profile, probe), AccountPort = profile is null ? "—" : new ProxyNodeDisplay(profile, probe).AccountPort, EntryIp = profile?.Host ?? "—", InstanceDetail = item.InstanceDetail
+            Node = profile is null ? null : new ProxyNodeDisplay(profile, probe), AccountPort = profile is null ? "—" : new ProxyNodeDisplay(profile, probe).AccountPort, EntryIp = profile?.Host ?? "—", InstanceDetail = item.InstanceDetail,
+            Color = colors.GetValueOrDefault(target.Key)
         };
     }).ToArray();
+    }
+
     private void EditRuleClick(object sender, RoutedEventArgs e)
     {
         if (RuleGrid.SelectedItems.Count != 1 || RuleGrid.SelectedItem is not ProxyRuleItem rule) return;
@@ -577,9 +599,10 @@ public partial class MainWindow : Window
             contextRuleKeys = RuleGrid.Items.Cast<ProxyRuleItem>().Where(RuleGrid.SelectedItems.Contains).Select(r => r.Key).ToArray();
             bool single = contextRuleKeys.Length == 1;
             contextRuleKey = single ? item.Key : null;
-            ContextEditRule.IsEnabled = ContextDeleteRule.IsEnabled = single && !busy;
+            ContextEditRule.IsEnabled = single && !busy;
             bool sandbox = contextRuleKeys.Length > 0 && contextRuleKeys.All(key => snapshot?.SandboxInstances.Any(p => p.TargetKey == key) == true);
             bool browser = contextRuleKeys.Length > 0 && contextRuleKeys.All(key => snapshot?.BrowserInstances.Any(p => p.TargetKey == key) == true);
+            ContextDeleteRule.IsEnabled = !busy && (single || sandbox || browser); // several instances can be removed together
             ContextDeleteRule.Header = sandbox ? "移除實例／清理資料…" : browser ? "移除瀏覽器實例…" : "刪除此規則";
             ContextStartSandbox.Visibility = ContextStopSandbox.Visibility = sandbox || browser ? Visibility.Visible : Visibility.Collapsed;
             ContextStartSandbox.Header = browser ? (single ? "啟動此瀏覽器實例" : $"啟動選取的 {contextRuleKeys.Length} 個瀏覽器實例")
@@ -594,7 +617,17 @@ public partial class MainWindow : Window
     { if (EditSelectedRule is not null) EditSelectedRule.IsEnabled = RuleGrid.SelectedItems.Count == 1; }
     private async void DeleteRuleClick(object sender, RoutedEventArgs e)
     {
-        string? key = contextRuleKey; if (key is null || RuleGrid.SelectedItems.Count != 1 || (RuleGrid.SelectedItem as ProxyRuleItem)?.Key != key) return;
+        string? key = contextRuleKey; if (key is null) return;
+        // Several sandbox or browser instances: open their removal window with all of them selected.
+        var keys = contextRuleKeys.Length > 1 ? contextRuleKeys : [key];
+        if (keys.Length > 1) {
+            var boxes = keys.Select(k => k.StartsWith("sandbox:", StringComparison.Ordinal) && Guid.TryParseExact(k[8..], "N", out var g) ? g : (Guid?)null).ToArray();
+            if (boxes.All(g => g is not null)) { var many = new SandboxStorageWindow(backend, null, boxes.Select(g => g!.Value)) { Owner = this }; many.ShowDialog(); await Run("", () => Refresh(false, skipDiscovery: true), showError: false); return; }
+            var browsers = keys.Select(BrowserIdFromKey).ToArray();
+            if (browsers.All(g => g is not null)) { await OpenBrowsersGuarded(null, browsers.Select(g => g!.Value).ToArray()); return; }
+            return;
+        }
+        if (RuleGrid.SelectedItems.Count != 1 || (RuleGrid.SelectedItem as ProxyRuleItem)?.Key != key) return;
         if (key.StartsWith("sandbox:", StringComparison.Ordinal) && Guid.TryParseExact(key[8..], "N", out var id)) {
             var dialog = new SandboxStorageWindow(backend, id) { Owner = this }; dialog.ShowDialog(); await Run("", () => Refresh(false, skipDiscovery: true), showError: false); return;
         }
@@ -1080,6 +1113,7 @@ public partial class MainWindow : Window
         public string AccountPort { get; init; } = "—";
         public string EntryIp { get; init; } = "—";
         public string InstanceDetail { get; init; } = "";
+        public string? Color { get; init; }
     }
     public sealed record ProxyRow(ProxyProfile Profile, ProbeResult? Probe, int Count, string Owners, bool Probing, bool Queued = false)
     {

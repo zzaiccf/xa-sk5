@@ -20,8 +20,13 @@ public partial class Backend
     public virtual Task<SandboxieSetupState> SandboxEnvironment(CancellationToken ct) => Task.Run(SandboxieInstaller.Inspect, ct);
     public virtual Task EnsureSandboxInstalled(IProgress<UpdateProgress>? progress, CancellationToken ct) => Task.Run(() => new SandboxieInstaller().EnsureInstalled(progress, ct), ct);
     public virtual Task<SandboxInstanceProfile[]> ResumeSandboxPreparation(string source, Guid[] proxies, SandboxInstanceProfile[] existing, CancellationToken ct) => Task.Run(() => SandboxPreparation.Resume(source, proxies, existing), ct);
-    public virtual Task<SandboxInstanceProfile[]> ResumeSandboxNetworkPreparation(string source, SandboxNetworkChoice[] choices, SandboxInstanceProfile[] existing, CancellationToken ct) =>
-        Task.Run(() => SandboxPreparation.ResumeNetwork(source, choices, existing), ct);
+    public virtual async Task<SandboxInstanceProfile[]> ResumeSandboxNetworkPreparation(string source, SandboxNetworkChoice[] choices, SandboxInstanceProfile[] existing, CancellationToken ct)
+    {
+        // Every sandbox instance (all games), so a new instance never repeats another's colour.
+        SandboxInstanceProfile[] everyone = existing;
+        try { everyone = (await SandboxSnapshot(ct).ConfigureAwait(false)).SandboxInstances; } catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { }
+        return await Task.Run(() => SandboxPreparation.ResumeNetwork(source, choices, existing, everyone: everyone), ct).ConfigureAwait(false);
+    }
     public virtual Task<bool> DetectYongOrigin(string path, CancellationToken ct) => Task.Run(() => SandboxCompatibility.IsYongOrigin(path), ct);
     public virtual async Task SaveSandboxNetworks(SandboxInstanceProfile[] profiles, IProgress<string>? progress, CancellationToken ct)
     {

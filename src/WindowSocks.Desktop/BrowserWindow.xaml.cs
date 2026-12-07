@@ -16,17 +16,20 @@ public partial class BrowserWindow : Window
     private Snapshot state;
     private BrowserInstall[] installs = [];
     private bool busy, refreshing;
-    private Guid? preferred;
+    private HashSet<Guid> preferred;
     private string nodeStamp = "";
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(3) };
     public sealed record NodeOption(Guid Id, string Label);
-    public sealed record BrowserRow(BrowserInstanceProfile Profile, string Name, string Browser, string Node, string State, string Exit, string Detail, bool Running, bool Preparing);
+    public sealed record BrowserRow(BrowserInstanceProfile Profile, string Name, string Browser, string Node, string State, string Exit, string Detail, bool Running, bool Preparing)
+    {
+        public string? Color { get; init; }
+    }
     public bool Changed { get; private set; }
 
-    public BrowserWindow(Backend backend, Snapshot state, Guid? select = null)
+    public BrowserWindow(Backend backend, Snapshot state, Guid? select = null, IEnumerable<Guid>? selectMany = null)
     {
-        this.backend = backend; this.state = state; preferred = select;
+        this.backend = backend; this.state = state; preferred = (selectMany ?? []).Concat(select is { } one ? [one] : []).ToHashSet();
         InitializeComponent(); WindowFit.Attach(this);
         HighContrastFallback.Note(LimitNote, LimitText);
         Render();
@@ -63,19 +66,26 @@ public partial class BrowserWindow : Window
         return state.Proxies.Where(p => !used.Contains(p.Id)).Select(p => new NodeOption(p.Id, ProxyNodeDisplay.PickerLabelFor(p, state.Probes))).ToArray();
     }
 
+    private void ArrangeClick(object sender, RoutedEventArgs e)
+    {
+        var menu = ArrangeButton.ContextMenu;
+        InstanceWindows.FillArrangeMenu(menu, () => InstanceWindows.Groups(state, (Selected() is { Length: > 0 } rows ? rows.Select(r => r.Profile) : state.BrowserInstances).Select(p => p.TargetKey)), text => ProgressText.Text = text);
+        menu.PlacementTarget = ArrangeButton; menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; menu.IsOpen = true;
+    }
     private void Render()
     {
+        var colors = InstanceColors.ForBrowsers(state.BrowserInstances);
         var rows = state.BrowserInstances.Select(p => {
             var status = state.BrowserStatuses.FirstOrDefault(s => s.Id == p.Id);
             var node = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId);
             var probe = state.Probes.FirstOrDefault(r => r.ProxyId == p.ProxyId);
             return new BrowserRow(p, p.Name, BrowserCatalog.ShortName(p.Browser), node is null ? "節點已移除" : ProxyNodeDisplay.PickerLabelFor(node, state.Probes),
-                status?.State ?? "未啟動", probe?.TcpExit ?? "未驗證", status?.Detail ?? "", status?.Running == true, status?.Preparing == true);
+                status?.State ?? "未啟動", probe?.TcpExit ?? "未驗證", status?.Detail ?? "", status?.Running == true, status?.Preparing == true) { Color = InstanceColors.Hex(colors[p.Id]) };
         }).ToArray();
-        Guid? selected = (Instances.SelectedItem as BrowserRow)?.Profile.Id ?? preferred;
+        var selected = Selected().Select(r => r.Profile.Id).ToHashSet(); selected.UnionWith(preferred);
         Instances.ItemsSource = rows;
-        Instances.SelectedItem = rows.FirstOrDefault(r => r.Profile.Id == selected);
-        if (Instances.SelectedItem is not null) preferred = null;
+        foreach (var row in rows.Where(r => selected.Contains(r.Profile.Id))) Instances.SelectedItems.Add(row);
+        if (Instances.SelectedItems.Count > 0) preferred.Clear();
         string stamp = string.Join("|", state.Proxies.Select(p => p.Id + ProxyNodeDisplay.PickerLabelFor(p, state.Probes))) + "#" + string.Join(",", UsedNodes(null));
         if (stamp != nodeStamp) {
             nodeStamp = stamp;
@@ -88,23 +98,25 @@ public partial class BrowserWindow : Window
             NewName.Text = BrowserInstances.NextName((BrowserChoice.SelectedItem as BrowserInstall)?.Browser ?? "Chrome", state.BrowserInstances.Select(p => p.Name));
         UpdateButtons();
     }
+    private BrowserRow[] Selected() => Instances.SelectedItems.OfType<BrowserRow>().ToArray();
     private void RenderChangeNode()
     {
-        if (Instances.SelectedItem is BrowserRow row) {
+        if (Selected() is [var row]) {
             ChangeNode.ItemsSource = Nodes(row.Profile.Id);
             ChangeNode.SelectedValue = row.Profile.ProxyId;
         } else ChangeNode.ItemsSource = Array.Empty<NodeOption>();
     }
     private void UpdateButtons()
     {
-        var row = Instances.SelectedItem as BrowserRow;
+        var rows = Selected(); var row = rows.Length == 1 ? rows[0] : null;
         AddButton.IsEnabled = !busy && installs.Length > 0 && NewNode.Items.Count > 0 && state.BrowserInstances.Length < BrowserInstances.MaximumInstances;
         AddButton.ToolTip = installs.Length == 0 ? "找不到可用的瀏覽器" : NewNode.Items.Count == 0 ? "沒有可用的節點：每個實例需要一個未被其他窗口使用的節點" : state.BrowserInstances.Length >= BrowserInstances.MaximumInstances ? $"最多 {BrowserInstances.MaximumInstances} 個實例" : null;
-        LaunchButton.IsEnabled = !busy && row is { Preparing: false };
+        LaunchButton.IsEnabled = !busy && rows.Any(r => !r.Preparing);
         LaunchAllButton.IsEnabled = !busy && state.BrowserInstances.Length > 0;
-        StopButton.IsEnabled = !busy && row is { Running: true };
-        ShortcutButton.IsEnabled = !busy && row is not null;
-        RemoveButton.IsEnabled = !busy && row is { Running: false, Preparing: false };
+        StopButton.IsEnabled = !busy && rows.Any(r => r.Running);
+        ShortcutButton.IsEnabled = !busy && rows.Length > 0;
+        RemoveButton.IsEnabled = !busy && rows.Any(r => !r.Running && !r.Preparing);
+        RemoveButton.Content = rows.Length > 1 ? $"移除選取（{rows.Count(r => !r.Running && !r.Preparing)} 個）…" : "移除實例…";
         ChangeNode.IsEnabled = ChangeNodeButton.IsEnabled = !busy && row is not null;
     }
 
@@ -131,7 +143,7 @@ public partial class BrowserWindow : Window
             NewName.Text = BrowserInstances.NextName(install.Browser, state.BrowserInstances.Select(p => p.Name));
     }
     private void InstanceSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) { RenderChangeNode(); UpdateButtons(); }
-    private void InstanceDoubleClick(object sender, MouseButtonEventArgs e) { if (LaunchButton.IsEnabled) LaunchSelected(sender, e); }
+    private void InstanceDoubleClick(object sender, MouseButtonEventArgs e) { if (LaunchButton.IsEnabled && Selected().Length == 1) LaunchSelected(sender, e); }
 
     private async void AddInstance(object sender, RoutedEventArgs e)
     {
@@ -139,14 +151,22 @@ public partial class BrowserWindow : Window
         string name = NewName.Text.Trim();
         await Work(async ct => {
             var profile = await backend.SaveBrowser(new(null, name, install.Browser, node), ct);
-            preferred = profile.Id;
+            preferred.Clear(); preferred.Add(profile.Id);
             return $"已新增「{profile.Name}」。按「啟動」開始使用；第一次啟動會建立專用資料夾。";
         });
     }
     private async void LaunchSelected(object sender, RoutedEventArgs e)
     {
-        if (Instances.SelectedItem is not BrowserRow row) return;
-        await Work(async ct => { await backend.LaunchBrowser(row.Profile.Id, Progress(), ct); return $"已啟動「{row.Name}」。請在瀏覽器內開啟 IP 查詢網站核對實際 IP。"; });
+        var rows = Selected().Where(r => !r.Preparing).ToArray();
+        if (rows.Length == 0) return;
+        await Work(async ct => {
+            var failures = new List<string>(); int started = 0;
+            foreach (var row in rows)
+                try { await backend.LaunchBrowser(row.Profile.Id, Progress(), ct); started++; }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { failures.Add($"{row.Name}：{ex.Message}"); }
+            string done = rows.Length == 1 && started == 1 ? $"已啟動「{rows[0].Name}」。請在瀏覽器內開啟 IP 查詢網站核對實際 IP。" : $"已啟動 {started} 個實例。";
+            return failures.Count == 0 ? done : done + "未完成：\n" + string.Join("\n", failures);
+        });
     }
     private async void LaunchAll(object sender, RoutedEventArgs e) => await Work(async ct => {
         var failures = new List<string>(); int started = 0;
@@ -159,32 +179,44 @@ public partial class BrowserWindow : Window
     });
     private async void StopSelected(object sender, RoutedEventArgs e)
     {
-        if (Instances.SelectedItem is not BrowserRow row) return;
-        if (MessageBox.Show(this, $"關閉「{row.Name}」的所有視窗？未儲存的網頁內容可能遺失。", "關閉瀏覽器實例", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        await Work(async ct => { await backend.StopBrowser(row.Profile.Id, ct); return $"已關閉「{row.Name}」。"; });
+        var rows = Selected().Where(r => r.Running).ToArray();
+        if (rows.Length == 0) return;
+        string names = string.Join("、", rows.Take(6).Select(r => "「" + r.Name + "」")) + (rows.Length > 6 ? $" 等 {rows.Length} 個" : "");
+        if (MessageBox.Show(this, $"關閉{names}的所有視窗？未儲存的網頁內容可能遺失。", "關閉瀏覽器實例", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await Work(async ct => { foreach (var row in rows) await backend.StopBrowser(row.Profile.Id, ct); return rows.Length == 1 ? $"已關閉「{rows[0].Name}」。" : $"已關閉 {rows.Length} 個實例。"; });
     }
     private void CreateShortcut(object sender, RoutedEventArgs e)
     {
-        if (Instances.SelectedItem is not BrowserRow row) return;
-        try {
-            if (row.Profile.MirroredVersion.Length == 0) { ProgressText.Text = "請先啟動一次，建立專用資料夾後再建立捷徑。"; return; }
-            ProgressText.Text = "已建立桌面捷徑：" + Backend.CreateBrowserShortcut(row.Profile);
-        } catch (Exception ex) when (ex is not OutOfMemoryException) { ProgressText.Text = "無法建立捷徑：" + ex.Message; }
+        var rows = Selected();
+        if (rows.Length == 0) return;
+        var made = new List<string>(); var failures = new List<string>();
+        foreach (var row in rows)
+            try { Backend.CreateBrowserShortcut(row.Profile); made.Add(row.Name); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { failures.Add($"{row.Name}：{ex.Message}"); }
+        ProgressText.Text = (made.Count > 0 ? $"已在桌面建立 {made.Count} 個捷徑：{string.Join("、", made)}。" : "") + (failures.Count > 0 ? "\n無法建立：" + string.Join("；", failures) : "");
     }
     private async void RemoveSelected(object sender, RoutedEventArgs e)
     {
-        if (Instances.SelectedItem is not BrowserRow row) return;
-        var answer = MessageBox.Show(this, $"移除「{row.Name}」？\n\n按「是」：一併刪除此實例的登入資料、Cookie 與擴充功能。\n按「否」：只移除實例，保留這些資料在本機。\n\n移除後此實例的節點即可分配給其他窗口。",
+        var rows = Selected().Where(r => !r.Running && !r.Preparing).ToArray();
+        int skipped = Selected().Length - rows.Length;
+        if (rows.Length == 0) return;
+        string names = string.Join("、", rows.Take(6).Select(r => "「" + r.Name + "」")) + (rows.Length > 6 ? $" 等 {rows.Length} 個" : "");
+        var answer = MessageBox.Show(this, $"移除{names}？" + (skipped > 0 ? $"（{skipped} 個執行中的實例會略過）" : "") + "\n\n按「是」：一併刪除這些實例的登入資料、Cookie 與擴充功能。\n按「否」：只移除實例，保留這些資料在本機。\n\n移除後這些節點即可分配給其他窗口。",
             "移除瀏覽器實例", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
         if (answer == MessageBoxResult.Cancel) return;
+        bool deleteData = answer == MessageBoxResult.Yes;
         await Work(async ct => {
-            await backend.RemoveBrowser(row.Profile.Id, deleteData: answer == MessageBoxResult.Yes, ct);
-            return answer == MessageBoxResult.Yes ? $"已移除「{row.Name}」及其登入資料。" : $"已移除「{row.Name}」；登入資料保留在本機。";
+            var failures = new List<string>(); int removed = 0;
+            foreach (var row in rows)
+                try { ProgressText.Text = $"正在移除「{row.Name}」…"; await backend.RemoveBrowser(row.Profile.Id, deleteData, ct); removed++; }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { failures.Add($"{row.Name}：{ex.Message}"); }
+            string done = $"已移除 {removed} 個實例" + (deleteData ? "及其登入資料。" : "；登入資料保留在本機。");
+            return failures.Count == 0 ? done : done + "\n未完成：\n" + string.Join("\n", failures);
         });
     }
     private async void ApplyNode(object sender, RoutedEventArgs e)
     {
-        if (Instances.SelectedItem is not BrowserRow row || ChangeNode.SelectedValue is not Guid node) return;
+        if (Selected() is not [var row] || ChangeNode.SelectedValue is not Guid node) return;
         if (node == row.Profile.ProxyId) { ProgressText.Text = "節點沒有變更。"; return; }
         await Work(async ct => {
             await backend.SaveBrowser(new(row.Profile.Id, row.Profile.Name, row.Profile.Browser, node), ct);

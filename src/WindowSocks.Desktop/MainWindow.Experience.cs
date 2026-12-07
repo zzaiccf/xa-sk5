@@ -40,7 +40,7 @@ public partial class MainWindow
         TargetGrid.ItemsSource = targetItems; ProxyGrid.ItemsSource = proxyItems; RuleGrid.ItemsSource = ruleItems;
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); RenderProxyList(); };
         if (integrateShell) { preferences = UiPreferences.Current; preferencesLoaded = true; }
-        CloseToTrayOption.IsChecked = preferences.CloseToTray; CompactRowsOption.IsChecked = preferences.CompactRows; NotifyProblemsOption.IsChecked = preferences.NotifyProblems;
+        CloseToTrayOption.IsChecked = preferences.CloseToTray; CompactRowsOption.IsChecked = preferences.CompactRows; NotifyProblemsOption.IsChecked = preferences.NotifyProblems; ColorInstanceWindowsOption.IsChecked = preferences.ColorInstanceWindows;
         ApplyRowDensity();
         MuMuPath.Text = backend.MuMuConsolePath;
         SandboxBatchLabelChanged += (_, _) => BatchSandboxButton.Content = SandboxBatchLabel;
@@ -67,7 +67,7 @@ public partial class MainWindow
         for (int i = 0; i < directions.Length && i < ProxyGrid.Columns.Count; i++) ProxyGrid.Columns[i].SortDirection = directions[i];
     }
     private static string TargetSignature(TargetRow r) => string.Join("\u001f", r.Name, r.Proxy, r.Exit, r.State, r.Traffic, r.Protocols, r.ConnectedAt?.UtcTicks, r.Connections,
-        r.Members, r.AccountPort, r.EntryIp, r.InstanceDetail, r.Target.Running, r.Node?.Account, r.Node?.Profile.Port);
+        r.Members, r.AccountPort, r.EntryIp, r.InstanceDetail, r.Target.Running, r.Node?.Account, r.Node?.Profile.Port, r.Color);
     private static string ProxySignature(ProxyRow r) => string.Join("\u001f", r.Profile.Name, r.Profile.Host, r.Profile.Port, r.Profile.Username, r.Expiration, r.Probe?.At.UtcTicks,
         r.Probe?.CheckId, r.Probe?.UdpPending, r.Probe?.TcpExit, r.Probe?.UdpExit, r.Probe?.Location?.Label, r.Count, r.Owners, r.Probing, r.Queued, r.StaleAtBuild, r.Latency);
 
@@ -144,7 +144,10 @@ public partial class MainWindow
         preferences.CloseToTray = CloseToTrayOption.IsChecked == true;
         preferences.CompactRows = CompactRowsOption.IsChecked == true;
         preferences.NotifyProblems = NotifyProblemsOption.IsChecked == true;
+        bool recolor = preferences.ColorInstanceWindows != (ColorInstanceWindowsOption.IsChecked == true);
+        preferences.ColorInstanceWindows = ColorInstanceWindowsOption.IsChecked == true;
         ApplyRowDensity();
+        if (recolor && preferencesLoaded) PaintInstanceWindows();
         if (preferencesLoaded) preferences.Save();
     }
 
