@@ -37,6 +37,18 @@
     <ComboBox x:Name="ChangeNode" Grid.Column="1" DisplayMemberPath="Label" SelectedValuePath="Id" IsEnabled="False"/>
     <Button x:Name="ChangeNodeButton" Grid.Column="2" Content="套用節點" Click="ApplyNode" IsEnabled="False" Margin="10,0,0,0" ToolTip="執行中的實例會立即改用新節點，現有連線需重新建立"/>
    </Grid>
+   <Border Style="{StaticResource Card}" Padding="18" Margin="0,14,0,0"><StackPanel>
+    <TextBlock Text="啟動時開啟的網頁" Style="{StaticResource SectionTitle}"/>
+    <TextBlock Text="勾選的網頁會在實例啟動時依序開啟，最上面的是第一個分頁；預設開啟查詢 IP 的網頁，可直接確認實例的出口 IP。套用到所有瀏覽器實例與桌面捷徑。" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,8"/>
+    <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <ListBox x:Name="StartPageList" Height="132" SelectionChanged="StartPageSelectionChanged"><ListBox.ItemTemplate><DataTemplate><CheckBox IsChecked="{Binding Enabled, Mode=TwoWay}" Click="StartPageToggled" VerticalContentAlignment="Center"><TextBlock Text="{Binding Url}" TextTrimming="CharacterEllipsis"/></CheckBox></DataTemplate></ListBox.ItemTemplate></ListBox>
+     <StackPanel Grid.Column="1" Margin="10,0,0,0"><Button x:Name="StartPageUp" Content="上移" Click="MoveStartPageUp" IsEnabled="False" Margin="0,0,0,6"/><Button x:Name="StartPageDown" Content="下移" Click="MoveStartPageDown" IsEnabled="False" Margin="0,0,0,6"/><Button x:Name="StartPageRemove" Content="移除" Click="RemoveStartPage" IsEnabled="False" Margin="0,0,0,6"/><Button x:Name="ResetStartPageButton" Content="還原預設" Click="ResetStartPages"/></StackPanel>
+    </Grid>
+    <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <TextBox x:Name="NewStartPage" MaxLength="500" KeyDown="NewStartPageKeyDown" ToolTip="例如 ipinfo.io 或 https://www.google.com"/>
+     <Button x:Name="AddStartPageButton" Grid.Column="1" Content="＋ 加入網址" Click="AddStartPage" Margin="10,0,0,0"/>
+    </Grid>
+   </StackPanel></Border>
    <Border x:Name="LimitNote" Background="#F7F9FC" CornerRadius="8" Padding="12" Margin="0,14,0,0"><TextBlock x:Name="LimitText" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}" Text="第一次啟動會在你的使用者資料夾建立實例專用的瀏覽器資料夾（能用硬連結時幾乎不佔空間，否則複製約數百 MB）；瀏覽器自動更新後，下次啟動前會自動重建。新實例預設使用加密 DNS，網址查詢也經節點送出。限制：瀏覽器指紋（Canvas、WebGL、字型、螢幕、硬體）在各實例之間相同；網頁通知與 Edge 帳戶登入由系統元件處理，可能不經節點。"/></Border>
   </StackPanel></ScrollViewer>
   <DockPanel Grid.Row="2" Margin="0,14,0,0"><Button DockPanel.Dock="Right" Content="關閉視窗" Click="CloseWindow" IsCancel="True" Margin="12,0,0,0" VerticalAlignment="Bottom"/><ScrollViewer MaxHeight="90" VerticalScrollBarVisibility="Auto"><TextBlock x:Name="ProgressText" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></ScrollViewer></DockPanel>

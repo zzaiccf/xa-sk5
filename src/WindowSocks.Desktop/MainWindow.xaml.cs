@@ -302,6 +302,7 @@ public partial class MainWindow : Window
             try { return InstanceWindows.CloseCollapsedDialogs(groups, TimeSpan.FromSeconds(12)); } catch (Exception ex) when (ex is not OutOfMemoryException) { return []; }
         });
         if (unlocked.Length > 0) StatusText.Text = $"「{string.Join("、", unlocked)}」的瀏覽器對話框內容沒有載入、鎖住了整個視窗，已自動關閉。";
+        try { InstanceWindows.UpdateFrames(groups, paint && !quitting); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
     }
     private async Task RefreshAfterDiscovery(Task pending)
     {

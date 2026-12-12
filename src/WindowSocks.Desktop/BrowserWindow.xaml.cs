@@ -32,11 +32,73 @@ public partial class BrowserWindow : Window
         this.backend = backend; this.state = state; preferred = (selectMany ?? []).Concat(select is { } one ? [one] : []).ToHashSet();
         InitializeComponent(); WindowFit.Attach(this);
         HighContrastFallback.Note(LimitNote, LimitText);
+        LoadStartPages();
         Render();
         timer.Tick += async (_, _) => { if (!busy) await RefreshState(); };
         Loaded += async (_, _) => { await DetectInstalls(); await RefreshState(); timer.Start(); };
         Closed += (_, _) => { timer.Stop(); lifetime.Cancel(); };
     }
+
+    // ---- start pages (stored per user in UiPreferences, applied when xa sk5 starts an instance) ----
+    public sealed class StartPageRow : System.ComponentModel.INotifyPropertyChanged
+    {
+        private bool enabled;
+        public StartPageRow(string url, bool enabled) { Url = url; this.enabled = enabled; }
+        public string Url { get; }
+        public bool Enabled { get => enabled; set { enabled = value; PropertyChanged?.Invoke(this, new(nameof(Enabled))); } }
+        public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+    }
+    private readonly System.Collections.ObjectModel.ObservableCollection<StartPageRow> startPages = [];
+    private void LoadStartPages()
+    {
+        startPages.Clear();
+        foreach (var page in UiPreferences.Current.BrowserStartPages ?? []) startPages.Add(new(page.Url, page.Enabled));
+        StartPageList.ItemsSource = startPages; UpdateStartPageButtons();
+    }
+    private void SaveStartPages()
+    {
+        UiPreferences.Current.BrowserStartPages = startPages.Select(p => new BrowserStartPage(p.Url, p.Enabled)).ToList();
+        UiPreferences.Current.Save();
+        int opened = StartPages.Opened(UiPreferences.Current.BrowserStartPages).Length;
+        ProgressText.Text = opened == 0 ? "已儲存：啟動時不開啟網頁。" : $"已儲存：啟動時開啟 {opened} 個網頁，第一個分頁是 {StartPages.Opened(UiPreferences.Current.BrowserStartPages)[0]}。";
+        UpdateStartPageButtons();
+    }
+    private void UpdateStartPageButtons()
+    {
+        int index = StartPageList.SelectedIndex;
+        StartPageUp.IsEnabled = index > 0; StartPageDown.IsEnabled = index >= 0 && index < startPages.Count - 1; StartPageRemove.IsEnabled = index >= 0;
+        AddStartPageButton.IsEnabled = startPages.Count < StartPages.Max;
+    }
+    private void StartPageSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => UpdateStartPageButtons();
+    private void StartPageToggled(object sender, RoutedEventArgs e) => SaveStartPages();
+    private void MoveStartPage(int delta)
+    {
+        int index = StartPageList.SelectedIndex, target = index + delta;
+        if (index < 0 || target < 0 || target >= startPages.Count) return;
+        startPages.Move(index, target); StartPageList.SelectedIndex = target; SaveStartPages();
+    }
+    private void MoveStartPageUp(object sender, RoutedEventArgs e) => MoveStartPage(-1);
+    private void MoveStartPageDown(object sender, RoutedEventArgs e) => MoveStartPage(1);
+    private void RemoveStartPage(object sender, RoutedEventArgs e)
+    {
+        int index = StartPageList.SelectedIndex; if (index < 0) return;
+        startPages.RemoveAt(index); StartPageList.SelectedIndex = Math.Min(index, startPages.Count - 1); SaveStartPages();
+    }
+    private void ResetStartPages(object sender, RoutedEventArgs e)
+    {
+        startPages.Clear(); foreach (var page in StartPages.Defaults()) startPages.Add(new(page.Url, page.Enabled));
+        SaveStartPages();
+    }
+    private void AddStartPage(object sender, RoutedEventArgs e)
+    {
+        string url;
+        try { url = StartPages.Normalize(NewStartPage.Text); } catch (InvalidOperationException ex) { ProgressText.Text = ex.Message; return; }
+        if (startPages.Count >= StartPages.Max) { ProgressText.Text = $"最多 {StartPages.Max} 個網頁。"; return; }
+        if (startPages.FirstOrDefault(p => p.Url == url) is { } existing) { existing.Enabled = true; StartPageList.SelectedItem = existing; }
+        else { startPages.Add(new(url, true)); StartPageList.SelectedIndex = startPages.Count - 1; }
+        NewStartPage.Clear(); SaveStartPages();
+    }
+    private void NewStartPageKeyDown(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) { AddStartPage(sender, e); e.Handled = true; } }
 
     private async Task DetectInstalls()
     {

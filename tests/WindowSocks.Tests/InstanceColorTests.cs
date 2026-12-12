@@ -69,3 +69,27 @@ public sealed class InstanceColorTests : IDisposable
         Assert.Empty(WindowGrid.Plan(0, [big], 0));
     }
 }
+
+public sealed class StartPageTests
+{
+    [Fact] public void DefaultsOpenOnlyTheIpLookupPage()
+    {
+        Assert.Equal(["https://ipinfo.io/"], StartPages.Opened(StartPages.Defaults()));
+        Assert.Empty(StartPages.Opened(null));
+    }
+    [Fact] public void AddressesAreNormalisedAndUnsafeOnesRejected()
+    {
+        Assert.Equal("https://ipinfo.io/", StartPages.Normalize("ipinfo.io"));
+        Assert.Equal("http://example.com/a?b=%22c%22", StartPages.Normalize("http://example.com/a?b=\"c\""));
+        foreach (var bad in new[] { "", "javascript:alert(1)", "file:///C:/x", "https://user:pw@example.com/", "--disable-web-security", "https://a b.com" })
+            Assert.Throws<InvalidOperationException>(() => StartPages.Normalize(bad));
+    }
+    [Fact] public void TickedPagesOpenInOrderAfterTheSwitches()
+    {
+        var pages = new[] { new BrowserStartPage("https://b.example/", true), new BrowserStartPage("https://skip.example/", false), new BrowserStartPage("a.example", true), new BrowserStartPage("not a url", true) };
+        string[] opened = StartPages.Opened(pages);
+        Assert.Equal(["https://b.example/", "https://a.example/"], opened);
+        string args = BrowserInstances.LaunchArguments(Guid.NewGuid(), opened);
+        Assert.EndsWith("--no-default-browser-check \"https://b.example/\" \"https://a.example/\"", args);
+    }
+}

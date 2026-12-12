@@ -109,7 +109,9 @@ public static class BrowserInstances
     public static string CurrentUserRoot => MirrorRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
     // Per-user browser data (cookies, logins, extensions).
     public static string ProfileDirectory(Guid id) => Path.Combine(CurrentUserRoot, id.ToString("N"), "Profile");
-    public static string LaunchArguments(Guid id) => $"--user-data-dir=\"{ProfileDirectory(id)}\" --no-first-run --no-default-browser-check";
+    // Start pages are appended as tabs in order; only canonical http(s) URLs (StartPages.Normalize) are passed.
+    public static string LaunchArguments(Guid id, IEnumerable<string>? startPages = null) => $"--user-data-dir=\"{ProfileDirectory(id)}\" --no-first-run --no-default-browser-check" +
+        string.Concat((startPages ?? []).Select(StartPages.Normalize).Select(url => " \"" + url + "\""));
     public static bool Within(string path, string root) => SandboxInstances.Within(path, root);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, nint security, uint disposition, uint flags, nint template);

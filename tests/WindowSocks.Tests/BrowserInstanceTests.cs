@@ -160,7 +160,9 @@ public sealed class BrowserInstanceTests
         var state = new Snapshot([node], [], [], [], [], new(true, true, true, true, "0.1.40", "", [])) {
             BrowserInstances = [profile], BrowserStatuses = [new(profile.Id, true, false, true, "120", "代理執行中", "")] };
         var row = Assert.Single(ProxyRules.List(state));
-        Assert.Equal((profile.TargetKey, "瀏覽器多開", "東京", "代理執行中"), (row.Key, row.Type, row.Capacity, row.State));
+        Assert.Equal((profile.TargetKey, "瀏覽器多開", "出口未驗證（東京）", "代理執行中"), (row.Key, row.Type, row.Capacity, row.State));
+        var probed = state with { Probes = [new ProbeResult(node.Id, true, true, true, true, "198.51.100.7", "198.51.100.7", 5, "ok", DateTimeOffset.UtcNow)] };
+        Assert.Equal("198.51.100.7（東京）", Assert.Single(ProxyRules.List(probed)).Capacity);
         Assert.Throws<InvalidOperationException>(() => ProxyPoolUsage.RequireUnused(new SavedConfig { Proxies = [node], BrowserInstances = [profile] }));
     }
 

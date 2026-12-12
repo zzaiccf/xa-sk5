@@ -10,7 +10,7 @@ namespace WindowSocks.Desktop;
 
 // Windows of running sandbox/browser instances: identification colour on the frame (Windows 11 DWM
 // border/caption colours) and tiling over a monitor's work area.
-public static class InstanceWindows
+public static partial class InstanceWindows
 {
     public sealed record Group(string Key, string Name, string Color, ProcessIdentity[] Members);
     public sealed record Screen(LayoutRect Work, bool Primary);
@@ -120,12 +120,16 @@ public static class InstanceWindows
     public static string ScreenLabel(Screen screen, int index) => $"螢幕 {index + 1}{(screen.Primary ? "（主螢幕）" : "")} · {screen.Work.Width}×{screen.Work.Height}";
 
     // Tiles every visible window of the groups (group order, then window order); monitor -1 spreads them over all monitors.
-    public static int Arrange(Group[] groups, int monitor) => WithPerMonitorDpi(() => {
+    public static int Arrange(Group[] groups, int monitor, bool framed = false) => WithPerMonitorDpi(() => {
         var screens = Screens();
         var order = Live(groups);
         var windows = TopLevel(order.Keys.ToHashSet()).Select((w, i) => (w.Window, Group: order[w.Pid], Index: i)).OrderBy(w => w.Group).ThenBy(w => w.Index).Select(w => w.Window).ToArray();
         var cells = WindowGrid.Plan(windows.Length, screens.Select(s => s.Work).ToArray(), monitor);
-        for (int i = 0; i < windows.Length && i < cells.Length; i++) Place(windows[i], cells[i]);
+        for (int i = 0; i < windows.Length && i < cells.Length; i++) {
+            var cell = cells[i];
+            if (framed) { int t = FrameThickness(GetDpiForWindow(windows[i])); cell = new(cell.X + t, cell.Y + t, Math.Max(1, cell.Width - 2 * t), Math.Max(1, cell.Height - 2 * t)); }
+            Place(windows[i], cell);
+        }
         return Math.Min(windows.Length, cells.Length);
     });
     private static void Place(nint window, LayoutRect cell)
@@ -153,7 +157,8 @@ public static class InstanceWindows
                 var selected = groups();
                 if (selected.Length == 0) { report("沒有執行中的多開實例可排列。"); return; }
                 try {
-                    int moved = await Task.Run(() => Arrange(selected, monitor));
+                    bool framed = UiPreferences.Current.ColorInstanceWindows;
+                    int moved = await Task.Run(() => Arrange(selected, monitor, framed));
                     report(moved == 0 ? "找不到可排列的實例視窗（視窗可能尚未開啟或已最小化到系統匣）。" : $"已排列 {moved} 個視窗（{selected.Length} 個實例）。");
                 } catch (Exception ex) when (ex is not OutOfMemoryException) { report("排列視窗失敗：" + ex.Message); }
             };

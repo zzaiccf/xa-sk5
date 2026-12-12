@@ -18,6 +18,8 @@ public sealed class UiPreferences
     public bool CompactRows { get; set; }
     public bool NotifyProblems { get; set; } = true;
     public bool ColorInstanceWindows { get; set; } = true;
+    // Pages a browser instance opens when started from xa sk5 (ticked ones, in order).
+    public System.Collections.Generic.List<BrowserStartPage> BrowserStartPages { get; set; } = StartPages.Defaults();
     public int SandboxLaunchIntervalSeconds { get; set; } = 10;
 
     public const int MinLaunchInterval = 1, MaxLaunchInterval = 300;

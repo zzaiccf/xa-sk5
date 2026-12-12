@@ -51,6 +51,21 @@ internal static partial class Program
             Check(!((Button)window.FindName("StopButton")).IsEnabled && !((Button)window.FindName("LaunchButton")).IsEnabled, "Instance actions must wait for a selection.");
             grid.SelectedIndex = 0; await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(((Button)window.FindName("StopButton")).IsEnabled && !((Button)window.FindName("RemoveButton")).IsEnabled, "A running instance can be closed but not removed.");
+            // Start pages: defaults with the IP lookup page ticked first; reorder, add and untick are saved.
+            var pages = (ListBox)window.FindName("StartPageList");
+            var rows = pages.Items.Cast<BrowserWindow.StartPageRow>().ToArray();
+            Check(rows.Length == 3 && rows[0].Url == "https://ipinfo.io/" && rows[0].Enabled && !rows[1].Enabled, "Default start pages wrong.");
+            ((TextBox)window.FindName("NewStartPage")).Text = "example.com/start";
+            ((Button)window.FindName("AddStartPageButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            pages.SelectedIndex = 3; ((Button)window.FindName("StartPageUp")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(StartPages.Opened(UiPreferences.Current.BrowserStartPages).SequenceEqual(["https://ipinfo.io/", "https://example.com/start"]), "Added start page was not saved in order.");
+            pages.SelectedIndex = 2; ((Button)window.FindName("StartPageUp")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            pages.SelectedIndex = 1; ((Button)window.FindName("StartPageUp")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(StartPages.Opened(UiPreferences.Current.BrowserStartPages)[0] == "https://example.com/start", "Moved start page is not the first tab.");
+            ((TextBox)window.FindName("NewStartPage")).Text = "javascript:alert(1)";
+            ((Button)window.FindName("AddStartPageButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(pages.Items.Count == 4, "An unsafe start page address was accepted.");
+            ((Button)window.FindName("ResetStartPageButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var change = (ComboBox)window.FindName("ChangeNode");
             Check(change.Items.Cast<BrowserWindow.NodeOption>().Any(o => o.Id == nodes[0].Id), "Changing node must offer the instance's current node.");
             ((Button)window.FindName("AddButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

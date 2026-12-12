@@ -25,14 +25,25 @@ public static class ProxyRules
         }
         var sandboxColors = InstanceColors.ForSandboxes(state.SandboxInstances);
         var browserColors = InstanceColors.ForBrowsers(state.BrowserInstances);
-        rows.AddRange(state.SandboxInstances.Select(p => new ProxyRuleItem(p.TargetKey, p.Name, "桌面沙盒", p.UseLocalNetwork ? "本地網路（略過全局代理）" : "固定線路", p.UseLocalNetwork ? "共用本機出口" : "專用 IP", "1 個隔離實例", state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id)?.State ?? "未啟動", p.LauncherPath) { Color = InstanceColors.Hex(sandboxColors[p.Id]) }));
+        rows.AddRange(state.SandboxInstances.Select(p => {
+            var status = state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id);
+            return new ProxyRuleItem(p.TargetKey, p.Name, "桌面沙盒", p.UseLocalNetwork ? "本地網路（略過全局代理）" : "固定線路", p.UseLocalNetwork ? "共用本機出口" : ExitWithNode(state, p.ProxyId, status?.Network?.TcpExit), "1 個隔離實例", status?.State ?? "未啟動", p.LauncherPath) { Color = InstanceColors.Hex(sandboxColors[p.Id]) };
+        }));
         rows.AddRange(state.BrowserInstances.Select(p => {
             var status = state.BrowserStatuses.FirstOrDefault(s => s.Id == p.Id);
-            string node = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId)?.Name ?? "節點已移除";
-            return new ProxyRuleItem(p.TargetKey, p.Name, "瀏覽器多開", "固定節點", node, "1 個瀏覽器實例", status?.State ?? "未啟動", BrowserCatalog.DisplayName(p.Browser) + " · " + p.MirrorDirectory) { Color = InstanceColors.Hex(browserColors[p.Id]) };
+            return new ProxyRuleItem(p.TargetKey, p.Name, "瀏覽器多開", "固定節點", ExitWithNode(state, p.ProxyId), "1 個瀏覽器實例", status?.State ?? "未啟動", BrowserCatalog.DisplayName(p.Browser) + " · " + p.MirrorDirectory) { Color = InstanceColors.Hex(browserColors[p.Id]) };
         }));
         rows.AddRange(state.Bindings.Where(b => !b.AutoManaged && b.Kind is not ("Sandbox" or "Browser")).Select(b => new ProxyRuleItem("binding:" + b.TargetKey, b.Name, EmulatorCatalog.IsEmulator(b.Kind) ? "模擬器" : "一般程序", "指定代理", b.SharedProxy ? "共用 IP" : "專用 IP", "1 個窗口", b.Enabled ? "已啟用" : "已暫停", b.Path)));
         return rows.ToArray();
+    }
+    // Verified exit IP of the node (for sandboxes the one seen inside the sandbox, when reported), then the node name.
+    public static string ExitWithNode(Snapshot state, Guid proxyId, string? inside = null)
+    {
+        var node = state.Proxies.FirstOrDefault(n => n.Id == proxyId);
+        if (node is null) return "節點已移除";
+        string name = node.Name.Length > 0 ? node.Name : node.Endpoint;
+        string? exit = !string.IsNullOrEmpty(inside) ? inside : state.Probes.FirstOrDefault(r => r.ProxyId == proxyId)?.TcpExit;
+        return string.IsNullOrEmpty(exit) ? $"出口未驗證（{name}）" : $"{exit}（{name}）";
     }
     public static SavedConfig Delete(SavedConfig current, string key)
     {

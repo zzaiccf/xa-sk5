@@ -106,7 +106,7 @@ public partial class Backend
         if (!running)
             try { BrowserInstances.EnsureSecureDns(BrowserInstances.ProfileDirectory(id)); } // Chrome rewrites Local State while running
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { progress?.Report("加密 DNS 預設值未寫入：" + ex.Message); }
-        using (Process.Start(new ProcessStartInfo(profile.ExecutablePath) { Arguments = BrowserInstances.LaunchArguments(id), WorkingDirectory = profile.MirrorDirectory, UseShellExecute = false })) { }
+        using (Process.Start(new ProcessStartInfo(profile.ExecutablePath) { Arguments = BrowserInstances.LaunchArguments(id, StartPages.Opened(UiPreferences.Current.BrowserStartPages)), WorkingDirectory = profile.MirrorDirectory, UseShellExecute = false })) { }
         progress?.Report($"已啟動「{profile.Name}」，正在綁定節點…");
         // The service must see and bind the instance; otherwise close it rather than leave it unconfirmed.
         bool bound = false;

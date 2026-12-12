@@ -26,6 +26,7 @@ internal static partial class Program
             InstanceWindows.Paint([group]); await Task.Delay(500);
             var caption = Sample(windows[0]);
             Check(Near(caption, InstanceColors.Hex(0)), $"Caption colour was not applied (got #{caption:X6}).");
+            await CheckFrames(group, windows[0]);
             var screens = InstanceWindows.Screens(); int primary = Array.FindIndex(screens, s => s.Primary);
             Check(primary >= 0, "No primary monitor found.");
             int moved = await Task.Run(() => InstanceWindows.Arrange([group], primary));
@@ -42,6 +43,47 @@ internal static partial class Program
             Console.WriteLine($"Instance window colour/arrange PASS; monitors {screens.Length}; work {work.Width}x{work.Height}.");
         } finally { foreach (var w in windows) w.Close(); }
     }
+    // Thick frame: drawn just outside the window, follows a move, never takes clicks, removed when switched off.
+    private static async Task CheckFrames(InstanceWindows.Group group, Window window)
+    {
+        InstanceWindows.UpdateFrames([group], true); await Task.Delay(500);
+        Check(InstanceWindows.FrameCount == 2, $"Expected 2 frames, got {InstanceWindows.FrameCount}.");
+        int t = InstanceWindows.FrameThickness((uint)Math.Round(96 * System.Windows.Media.VisualTreeHelper.GetDpi(window).DpiScaleX));
+        var b = Visible(window);
+        int left = Pixel(b.Left - t / 2 - 1, (b.Top + b.Bottom) / 2);
+        Check(Near(left, InstanceColors.Hex(0)), $"Frame is not drawn left of the window (got #{left:X6}, thickness {t}).");
+        nint handle = new WindowInteropHelper(window).Handle;
+        Check(PointWindow(b.Left - t / 2 - 1, (b.Top + b.Bottom) / 2) is var hit && hit != 0 && !InstanceWindows.IsFrame(hit), "The frame takes mouse input.");
+        window.Top += 420; await Task.Delay(700); // clear of the other test window
+        var moved = Visible(window);
+        int follow = Pixel(moved.Left - t / 2 - 1, (moved.Top + moved.Bottom) / 2);
+        Check(Near(follow, InstanceColors.Hex(0)), $"Frame did not follow the moved window (got #{follow:X6}).");
+        var extra = new Window { Title = "xa sk5 外框關閉測試", Width = 300, Height = 200, Left = 700, Top = 120, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+        extra.Show(); await Task.Delay(300);
+        InstanceWindows.UpdateFrames([group], true); await Task.Delay(300);
+        Check(InstanceWindows.FrameCount == 3, $"Expected a frame for the new window, got {InstanceWindows.FrameCount}.");
+        extra.Close(); await Task.Delay(500);
+        Check(InstanceWindows.FrameCount == 2, $"Frame of a closed window was not removed ({InstanceWindows.FrameCount}).");
+        InstanceWindows.UpdateFrames([], false); await Task.Delay(400);
+        Check(InstanceWindows.FrameCount == 0 && !Near(Pixel(moved.Left - t / 2 - 1, (moved.Top + moved.Bottom) / 2), InstanceColors.Hex(0)), "Frame stayed after switching off.");
+        window.Top -= 420;
+    }
+    private static int Pixel(int x, int y)
+    {
+        nint previous = SetThreadDpiAwarenessContext(-4);
+        try {
+            nint dc = GetDC(0);
+            try { uint bgr = GetPixel(dc, x, y); return (int)((bgr & 0xFF) << 16 | (bgr & 0xFF00) | (bgr >> 16 & 0xFF)); }
+            finally { ReleaseDC(0, dc); }
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+    private static nint PointWindow(int x, int y)
+    {
+        nint previous = SetThreadDpiAwarenessContext(-4);
+        try { return WindowFromPhysicalPoint(new PhysicalPoint { X = x, Y = y }); } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct PhysicalPoint { public int X, Y; }
+    [DllImport("user32.dll")] private static extern nint WindowFromPhysicalPoint(PhysicalPoint point);
     // A tiny owned dialog that disables its browser window is closed after the grace period, and only for browser instances.
     private static async Task CheckCollapsedDialog(ProcessIdentity identity, Window owner)
     {
