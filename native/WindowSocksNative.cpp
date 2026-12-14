@@ -1278,13 +1278,34 @@ API uint32_t Core_LastError(){return lastError;}
 // Healthy only while capture works and new proxied TCP connections are still accepted.
 // A failed accept loop is restarted by Core_ReplaceCapture (the service's recovery path).
 API int Core_IsRunning(){return active&&!captureFailed&&!acceptFailed;}
+// Proxied flows still alive. The service stops an idle capture only when none remain.
+API uint32_t Core_LiveFlows(){return liveFlowCount.load();}
+// The host's own DHCP client stays out of capture. Reinjected from user mode, its broadcasts from
+// 0.0.0.0 never got an address back, so a lost lease stayed lost until xa sk5 was closed. Only
+// client-to-server packets that stay on the local network are left out (broadcast, unspecified
+// source, private or link-local server, DHCPv6 relay multicast). Port 67/68 to an internet host is
+// still captured, so binding those ports is no way around the proxy. Server replies (67 to 68, the
+// VMware gateway) are still captured. WinDivert 2.2 cannot negate a group with "!(...)"; the
+// "(X? false: true)" ternary is its form of "not X".
+static const char captureFilter[]=
+    "outbound and (ip or ipv6) and (("
+        "(ip and udp.SrcPort == 68 and udp.DstPort == 67 and ("
+            "ip.SrcAddr == 0.0.0.0 or ip.DstAddr == 255.255.255.255"
+            " or (ip.DstAddr >= 10.0.0.0 and ip.DstAddr <= 10.255.255.255)"
+            " or (ip.DstAddr >= 172.16.0.0 and ip.DstAddr <= 172.31.255.255)"
+            " or (ip.DstAddr >= 192.168.0.0 and ip.DstAddr <= 192.168.255.255)"
+            " or (ip.DstAddr >= 169.254.0.0 and ip.DstAddr <= 169.254.255.255)))"
+        " or (ipv6 and udp.SrcPort == 546 and udp.DstPort == 547 and ("
+            "ipv6.DstAddr == ff02::1:2"
+            " or (ipv6.DstAddr >= fe80:: and ipv6.DstAddr <= febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff)))"
+    ")? false: true)";
 static INT16 capturePriority=100;
 static bool replaceCaptureHandle() { // lifecycleMutex is held, captureFailed is set
     if(DWORD error=sandboxFirewall::withdraw()){lastError=error;return false;}
     // WinDivert higher numeric priorities receive first. Both handles exist
     // throughout the transition; the replacement queues until the old reader ends.
     INT16 nextPriority=capturePriority==100?101:100;
-    HANDLE replacement=wdOpen("outbound and (ip or ipv6)",WINDIVERT_LAYER_NETWORK,nextPriority,0);
+    HANDLE replacement=wdOpen(captureFilter,WINDIVERT_LAYER_NETWORK,nextPriority,0);
     if(replacement==INVALID_HANDLE_VALUE){lastError=GetLastError();return false;}
     HANDLE old=divert;
     wdShutdown(old,WINDIVERT_SHUTDOWN_RECV);
@@ -1322,7 +1343,7 @@ API int Core_Start(const wchar_t* libraryPath) {
     if(bind(listener,(sockaddr*)&local,sizeof(local))||listen(listener,SOMAXCONN)){lastError=WSAGetLastError();return failed();}
     u_long nonblocking=1;if(ioctlsocket(listener,FIONBIO,&nonblocking)){lastError=WSAGetLastError();return failed();}
     int len=sizeof(local);getsockname(listener,(sockaddr*)&local,&len);listenPort=ntohs(local.sin_port);
-    divert=wdOpen("outbound and (ip or ipv6)",WINDIVERT_LAYER_NETWORK,100,0);
+    divert=wdOpen(captureFilter,WINDIVERT_LAYER_NETWORK,100,0);
     capturePriority=100;
     if(divert==INVALID_HANDLE_VALUE){lastError=GetLastError();return failed();}
     {std::lock_guard lk(retryMutex);deferredPackets.clear();}

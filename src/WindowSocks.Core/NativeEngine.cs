@@ -72,6 +72,13 @@ public static class NativeEngine
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_Stop();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_ReplaceCapture();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_IsRunning();
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern uint Core_LiveFlows();
+    // Older cores lack the export; they report no live flows.
+    public static uint LiveFlows()
+    {
+        if (!Present) return 0;
+        try { return Core_LiveFlows(); } catch (EntryPointNotFoundException) { return 0; }
+    }
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint Core_LastError();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_GetTraffic(uint pid, out Traffic traffic);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_GetProcessStats(uint pid, ulong birth, out Traffic traffic, out uint tcp, out uint udp);

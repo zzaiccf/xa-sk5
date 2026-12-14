@@ -37,12 +37,8 @@ public partial class UpdateWindow : Window
         ServiceScope.Text = includeService ? "將一併更新背景服務（需管理員授權）。"
             : UpdatePaths.ServiceInstalled ? "此為可攜版：只更新這個資料夾的程式，不會變更已安裝的背景服務；背景服務請用官方安裝程式更新。"
             : "此為可攜版：只更新這個資料夾的程式。";
-        try {
-            string file = File.Exists(this.preferencesFile) ? this.preferencesFile : Path.Combine(AppContext.BaseDirectory, "update-source.json");
-            if (File.Exists(file)) SourceText.Text = JsonSerializer.Deserialize<SourcePreference>(File.ReadAllText(file), Json.Options)?.ManifestUrl ?? "";
-            else SourceText.Text = ReleaseClient.DefaultSource;
-            if (SourceText.Text.Equals(ReleaseClient.LegacyDefaultSource, StringComparison.OrdinalIgnoreCase)) SourceText.Text = ReleaseClient.DefaultSource;
-        } catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { UpdateStatus.Text = "無法讀取更新來源，請在下方重新設定。"; }
+        try { SourceText.Text = UpdateReminder.ReadSource(this.preferencesFile, AppContext.BaseDirectory); }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { UpdateStatus.Text = "無法讀取更新來源，請在下方重新設定。"; }
         Closing += (_, e) => { if (working) { cancellation?.Cancel(); e.Cancel = true; UpdateStatus.Text = CancelDownload.IsEnabled ? "正在取消準備，請稍候…" : "更新程式正在接手，完成後會自動關閉。"; } };
         Closed += (_, _) => { cancellation?.Dispose(); client.Dispose(); };
         Loaded += async (_, _) => {
@@ -86,7 +82,7 @@ public partial class UpdateWindow : Window
     private Task CheckForUpdates() => Operation(async ct => {
         candidate = null; localManifest = null; ReleaseNotes.Visibility = Visibility.Collapsed; ReleaseDetails.Text = ""; TechnicalExpander.Visibility = Visibility.Collapsed; UpdateStatus.Text = "正在檢查最新發布版本…"; AvailableVersionText.Text = "檢查中";
         var source = ReleaseClient.SourceUri(SourceText.Text); var release = await client.CheckAsync(source, ct); checkedSource = source;
-        Directory.CreateDirectory(Path.GetDirectoryName(preferencesFile)!); File.WriteAllText(preferencesFile, JsonSerializer.Serialize(new SourcePreference(source.AbsoluteUri), Json.Options)); DisplayRelease(release);
+        Directory.CreateDirectory(Path.GetDirectoryName(preferencesFile)!); File.WriteAllText(preferencesFile, JsonSerializer.Serialize(new UpdateSourcePreference(source.AbsoluteUri), Json.Options)); DisplayRelease(release);
     });
     private void DisplayRelease(AppRelease release)
     {
@@ -160,5 +156,4 @@ public partial class UpdateWindow : Window
         ReadyToExit = true;
     }
     private void CancelClick(object sender, RoutedEventArgs e) => cancellation?.Cancel();
-    private sealed record SourcePreference(string ManifestUrl);
 }

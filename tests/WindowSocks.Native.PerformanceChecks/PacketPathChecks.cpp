@@ -776,6 +776,40 @@ static void boundCacheChecks(uint32_t pid,uint64_t birth){
     Sleep(boundCacheMs+50);require(!stillBoundCached(f),"cached bindings are re-evaluated within 200 ms");
     f.close();reset();
 }
+// The capture filter, evaluated by the official WinDivert helper (no handle, no driver).
+static void captureFilterChecks(HMODULE dll){
+    auto compile=(decltype(&WinDivertHelperCompileFilter))GetProcAddress(dll,"WinDivertHelperCompileFilter");
+    auto eval=(decltype(&WinDivertHelperEvalFilter))GetProcAddress(dll,"WinDivertHelperEvalFilter");
+    require(compile&&eval,"official filter helpers must exist");
+    const char* error=nullptr;UINT position=0;
+    if(!compile(captureFilter,WINDIVERT_LAYER_NETWORK,nullptr,0,&error,&position))fprintf(stderr,"filter error at %u: %s\n",position,error?error:"?");
+    require(compile(captureFilter,WINDIVERT_LAYER_NETWORK,nullptr,0,nullptr,nullptr),"capture filter must compile");
+    auto udp4=[](const char* src,const char* dst,uint16_t sp,uint16_t dp){
+        std::vector<uint8_t> p(28+16);p[0]=0x45;put16(p.data()+2,(uint16_t)p.size());p[8]=64;p[9]=17;
+        inet_pton(AF_INET,src,p.data()+12);inet_pton(AF_INET,dst,p.data()+16);
+        put16(p.data()+20,sp);put16(p.data()+22,dp);put16(p.data()+24,(uint16_t)(p.size()-20));return p;};
+    auto udp6=[](const char* src,const char* dst,uint16_t sp,uint16_t dp){
+        std::vector<uint8_t> p(48+16);p[0]=0x60;put16(p.data()+4,(uint16_t)(p.size()-40));p[6]=17;p[7]=64;
+        inet_pton(AF_INET6,src,p.data()+8);inet_pton(AF_INET6,dst,p.data()+24);
+        put16(p.data()+40,sp);put16(p.data()+42,dp);put16(p.data()+44,(uint16_t)(p.size()-40));return p;};
+    auto captured=[&](std::vector<uint8_t> p,bool outbound=true){
+        WINDIVERT_ADDRESS a{};a.Layer=WINDIVERT_LAYER_NETWORK;a.Outbound=outbound;a.IPv6=(p[0]>>4)==6;
+        SetLastError(0);bool hit=eval(captureFilter,p.data(),(UINT)p.size(),&a)!=FALSE;
+        require(hit||GetLastError()==0,"filter evaluation must not fail");return hit;};
+    require(!captured(udp4("0.0.0.0","255.255.255.255",68,67)),"DHCP discover from 0.0.0.0 stays out of capture");
+    require(!captured(udp4("192.168.202.112","255.255.255.255",68,67)),"DHCP rebinding broadcast stays out of capture");
+    require(!captured(udp4("192.168.202.112","192.168.202.1",68,67)),"DHCP renewal to a LAN server stays out of capture");
+    require(!captured(udp4("10.1.2.3","10.0.0.1",68,67))&&!captured(udp4("172.20.0.5","172.31.0.1",68,67)),"DHCP renewal to private servers stays out of capture");
+    require(!captured(udp6("fe80::1","ff02::1:2",546,547)),"DHCPv6 solicit stays out of capture");
+    require(!captured(udp6("fe80::1","fe80::2",546,547)),"DHCPv6 to a link-local server stays out of capture");
+    require(captured(udp4("192.168.202.112","8.8.8.8",68,67)),"ports 68/67 to an internet host are still captured");
+    require(captured(udp4("192.168.202.112","172.32.0.1",68,67))&&captured(udp4("192.168.202.112","192.169.0.1",68,67)),"public neighbours of private ranges are still captured");
+    require(captured(udp6("2001:db8::1","2001:db8::2",546,547)),"DHCPv6 to a global address is still captured");
+    require(captured(udp4("192.168.202.112","192.168.202.1",50000,53))&&captured(udp6("2001:db8::1","2001:4860:4860::8888",50000,53)),"DNS is still captured");
+    require(captured(udp4("192.168.202.112","255.255.255.255",50000,67))&&captured(udp4("192.168.202.112","255.255.255.255",68,5000)),"only the DHCP client port pair is left out");
+    require(captured(udp4("192.168.56.1","255.255.255.255",67,68)),"DHCP server replies (VMware gateway) are still captured");
+    require(!captured(udp4("192.168.202.112","8.8.8.8",50000,53),false),"inbound packets are never captured");
+}
 int main(int argc,char** argv){
     try{
         if(argc<2)throw std::runtime_error("Pass the official WinDivert.dll path.");
@@ -786,8 +820,8 @@ int main(int argc,char** argv){
         WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);listenPort=18000;
         uint32_t pid=parentPid();uint64_t birth=created(pid);require(pid&&birth,"live parent identity required");
         auto relayChecks=[&]{appIdChecks();acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
-        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else throw std::runtime_error("Unknown check");}
-        else {localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
+        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else if(!strcmp(argv[2],"FILTER"))captureFilterChecks(dll);else throw std::runtime_error("Unknown check");}
+        else {captureFilterChecks(dll);localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
         printf("PASS: %u packet-path assertions; no capture handle opened.\n",checks);WSACleanup();return 0;
     }catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

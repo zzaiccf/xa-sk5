@@ -46,6 +46,9 @@ public sealed partial class Controller : IDisposable
     private readonly ISandboxFirewall? sandboxFirewall;
     private readonly Func<IEnumerable<SandboxInstanceProfile>,string[]> discoverSandboxImages;
     private DateTimeOffset? engineFailureSince;
+    private DateTimeOffset? engineIdleSince;
+    internal static readonly TimeSpan EngineIdleGrace = TimeSpan.FromSeconds(10);
+    internal const string EngineIdleText = "閒置：沒有任何規則或實例需要代理，未攔截任何流量。";
     private bool stopping;
     private string engineError = "尚未啟動";
     private string autoStatus = "尚未啟用自動分配";
@@ -117,9 +120,9 @@ public sealed partial class Controller : IDisposable
         InitializeBrowserRoot();
         ApplyRules();
         gameObserver = new(config.AutoProxy, config.GameGroups, IsOwned);
-        if ((config.GlobalProxy.Enabled || config.AutoProxy.Enabled || config.Bindings.Count > 0 || config.Vmware.Enabled) && NativeEngine.DriverPresent) {
+        if (EngineNeeded && NativeEngine.DriverPresent) {
             try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; }
-        }
+        } else if (!EngineNeeded) engineError = EngineIdleText;
         Log("背景服務啟動；等待程序身分及代理檢測。");
         PublishSnapshot();
         if(!sandboxFirewallReady)sandboxInitialization=Task.Run(()=>InitializeSandboxFirewallAsync(supplementalLifetime.Token));
@@ -366,6 +369,29 @@ public sealed partial class Controller : IDisposable
         if (!engineLifecycle.Start(Path.Combine(AppContext.BaseDirectory, "WinDivert.dll"))) { engineError = $"驅動啟動失敗，Windows 錯誤 {engineLifecycle.Error}。"; throw new InvalidOperationException(engineError); }
         started = true;engineFailureSince=null; engineError = "核心執行中（實機相容性須驗收）";
         sandboxFirewall?.AllowWhileHealthy();
+    }
+    // Anything configured keeps the capture: enabled rules proxy, paused rules block, and instance and
+    // game guards hold new processes until they are bound. With nothing configured, no packet is intercepted.
+    private bool EngineNeeded =>
+        config.GlobalProxy.Enabled || config.AutoProxy.Enabled || config.Bindings.Count > 0 ||
+        config.SandboxInstances.Count > 0 || config.BrowserInstances.Count > 0 ||
+        config.Vmware.Enabled || config.Vmware.Machines.Length > 0 && VmwarePrepared;
+    // Under Gate. Closes an unneeded capture after a grace period, once no proxied connection remains,
+    // then unloads the driver this program installed. EnsureEngine opens it again when a rule needs it.
+    internal void StopIdleEngine(DateTimeOffset now)
+    {
+        if (!started) { engineIdleSince = null; return; }
+        engineIdleSince ??= now;
+        if (now - engineIdleSince < EngineIdleGrace) return;
+        uint live = engineLifecycle.LiveFlows;
+        if (live > 0) { engineError = $"沒有規則需要代理；等待 {live} 條既有代理連線結束後停止攔截。"; return; }
+        sandboxFirewall?.WithdrawPermit();
+        engineLifecycle.Stop();
+        if (engineLifecycle.Healthy) { engineError = $"停止閒置攔截失敗（{engineLifecycle.Error}），核心保持執行。"; return; }
+        started = false; engineIdleSince = null; engineFailureSince = null; engineError = EngineIdleText;
+        Log("沒有任何規則或實例需要代理，已停止攔截。");
+        try { if (engineLifecycle.ReleaseDriver() is { } released) Log(released); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Log("卸載 WinDivert 驅動未完成：" + ex.Message); }
     }
     private DateOnly LocalToday => DateOnly.FromDateTime(handoffClock().LocalDateTime);
     private void ReconcileGlobalExpiry()
@@ -891,7 +917,9 @@ public sealed partial class Controller : IDisposable
             var now = healthClock();
             if (gap) BeginRecoveryLocked("背景排程中斷後恢復（可能為休眠／睡眠）", now);
             // Capture recovery runs first and never waits behind discovery or network checks.
-            if ((config.GlobalProxy.Enabled || config.Bindings.Count > 0 || config.AutoProxy.Enabled || config.Vmware.Machines.Length > 0 && VmwarePrepared) && NativeEngine.DriverPresent && (!started || NativeEngine.Core_IsRunning() == 0)) { try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; } }
+            if (!EngineNeeded) StopIdleEngine(now);
+            else if (NativeEngine.DriverPresent && (!started || NativeEngine.Core_IsRunning() == 0)) { engineIdleSince = null; try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; } }
+            else engineIdleSince = null;
             try {
                 SaveNetworkEvents();
                 await CompleteVmwareSetup(ct);
@@ -1255,7 +1283,13 @@ public sealed partial class Controller : IDisposable
         gameObserver.Dispose(); sandboxRuntime?.Dispose();
         sandboxFirewall?.Dispose();
         try { SuspendVmwareNetwork(); } catch (Exception ex) { Log("暫停 VMware 轉送未完成：" + ex.Message); }
-        if (NativeEngine.Present && started && sandboxesStopped) NativeEngine.Core_Stop();
+        if (NativeEngine.Present && started && sandboxesStopped) {
+            NativeEngine.Core_Stop();
+            // The driver stays loaded after its last handle closes; release it with the service.
+            if (NativeEngine.Core_IsRunning() == 0)
+                try { if (engineLifecycle.ReleaseDriver() is { } released) Log(released); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { Log("卸載 WinDivert 驅動未完成：" + ex.Message); }
+        }
         supplementalLifetime.Dispose(); supplementalGate.Dispose(); probeGate.Dispose(); Gate.Dispose();
     }
 }

@@ -80,6 +80,7 @@ public partial class MainWindow : Window
         InitializeComponent(); InitializeExperience(); LdPath.Text = backend.ConsolePath; ProductVersionText.Text = AboutVersionText.Text = AppReleasePackage.CurrentVersion + " · 預覽版";
         RenderStartup();
         Activated += async (_, _) => { if (this.integrateShell && !taskbarRequesting) await RefreshTaskbar(); };
+        Activated += (_, _) => { if (pendingRecommendation is not null) Dispatcher.BeginInvoke(new Action(ShowPendingRecommendation)); };
         trayIcon = LoadTrayIcon();
         tray = new() { Icon = trayIcon, Visible = integrateShell, Text = "xa sk5" };
         var menu = new System.Windows.Forms.ContextMenuStrip();
@@ -103,6 +104,7 @@ public partial class MainWindow : Window
                 } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException) { ShellHint.Text = "捷徑設定未完成：" + ex.Message; }
             }
             string[] arguments = Environment.GetCommandLineArgs(); int index = Array.IndexOf(arguments, "--update-result");
+            if (this.integrateShell && UpdateReminder.IsAutostart(arguments)) _ = RecommendUpdateAtStartup();
             if (index >= 0 && index + 1 < arguments.Length) try {
                 string path = Path.GetFullPath(arguments[index + 1]);
                 if (path.StartsWith(Path.Combine(UpdatePaths.UserData, "Updates") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && new FileInfo(path).Length < 32768) {
@@ -140,12 +142,7 @@ public partial class MainWindow : Window
         try { await startup.StartServiceAsync(); await Refresh(false); }
         finally { StartBackgroundService.IsEnabled = true; RenderStartup(); }
     });
-    private void CheckUpdatesClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new UpdateWindow { Owner = this };
-        dialog.ShowDialog();
-        if (dialog.ReadyToExit) { quitting = true; Close(); }
-    }
+    private void CheckUpdatesClick(object sender, RoutedEventArgs e) => OpenUpdateWindow();
     private static string DesktopExecutable => Path.Combine(AppContext.BaseDirectory, File.Exists(Path.Combine(AppContext.BaseDirectory, "xa sk5.exe")) ? "xa sk5.exe" : "WindowSocks.exe");
     private void CreateDesktopShortcutClick(object sender, RoutedEventArgs e)
     {

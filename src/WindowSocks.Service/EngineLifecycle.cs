@@ -12,6 +12,10 @@ public interface IEngineLifecycle
     bool Start(string path);
     void Stop();
     bool ReplaceCapture(string path);
+    // Proxied flows still relaying through the capture.
+    uint LiveFlows => 0;
+    // Unloads the driver this program installed once its capture is closed; returns a log line or null.
+    string? ReleaseDriver() => null;
 }
 
 internal sealed class NativeEngineLifecycle : IEngineLifecycle
@@ -24,4 +28,6 @@ internal sealed class NativeEngineLifecycle : IEngineLifecycle
     public bool Start(string path) => NativeEngine.Core_Start(path) != 0;
     public void Stop() => NativeEngine.Core_Stop();
     public bool ReplaceCapture(string path) => NativeEngine.Core_ReplaceCapture() != 0;
+    public uint LiveFlows => NativeEngine.LiveFlows();
+    public string? ReleaseDriver() => WinDivertDriver.Release(Path.Combine(AppContext.BaseDirectory, "WinDivert64.sys"));
 }
