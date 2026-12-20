@@ -46,7 +46,7 @@ internal static partial class Program
         }
         catch (Exception ex) {
             if (args.Contains("--set-startup") || args.Contains("--start-service")) { Console.Error.WriteLine(ex.Message); return ex is AggregateException ? 6 : 5; }
-            if (args.Contains("--verify-payload") || args.Contains("--setup-worker")) Console.Error.WriteLine(ex.Message); else MessageBox.Show(ex.Message, "xa sk5 安裝未完成", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1;
+            if (args.Contains("--verify-payload") || args.Contains("--setup-worker")) Console.Error.WriteLine(ex.Message); else MessageBox.Show(ex.Message, args.Contains("--uninstall") ? "xa sk5 解除安裝未完成" : "xa sk5 安裝未完成", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1;
         }
     }
     private static void NotifyBootstrapReady()
@@ -99,12 +99,6 @@ internal static partial class Program
     }
     private static Stream Payload() => Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip") ?? throw new InvalidDataException("安裝包缺少 payload.zip，請使用 scripts/Build.ps1 產生安裝包。");
     private static Process[] DesktopProcesses() => new[] { "WindowSocks", "xa sk5" }.SelectMany(Process.GetProcessesByName).ToArray();
-    private static bool DesktopRunning()
-    {
-        var processes = DesktopProcesses();
-        try { return processes.Length > 0; }
-        finally { foreach (var process in processes) process.Dispose(); }
-    }
     private static string SafePath(string entry)
     {
         string path = Path.GetFullPath(Path.Combine(InstallDirectory, entry));
@@ -155,35 +149,106 @@ internal static partial class Program
     }
     private static void Uninstall()
     {
-        if (MessageBox.Show("解除安裝將停止代理服務並恢復原有連線。\n請先關閉受管遊戲／模擬器。加密設定將保留。", "解除安裝 xa sk5", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-        if (DesktopRunning()) throw new InvalidOperationException("請先從系統匣結束 xa sk5。");
+        // The uninstaller runs from the folder it removes; a working directory inside it would keep the folder.
+        Environment.CurrentDirectory = Environment.SystemDirectory;
+        if (MessageBox.Show("解除安裝將停止代理服務並恢復原有連線。\n請先關閉受管遊戲／模擬器。\n\n節點與規則設定會保留，重新安裝後可沿用。\n沙盒遊戲副本與瀏覽器資料不會刪除；如要一併清除，請先在「沙盒多開」按「移除實例／儲存空間」。", "解除安裝 xa sk5", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+        if (!CloseInstalledDesktop()) return;
         string vmwareBackup = Path.Combine(DataDirectory, "vmware-network-backup.json");
         if (File.Exists(vmwareBackup)) {
             using var record = System.Text.Json.JsonDocument.Parse(File.ReadAllText(vmwareBackup));
             if (record.RootElement.GetProperty("phase").GetString() != "restored") throw new InvalidOperationException("請先啟動 xa sk5，將 VMware 虛擬機關機後，在「VMware 虛擬機」按「回復原網路」，再解除安裝。");
         }
-        string ownerFile = Path.Combine(DataDirectory, "owner.sid");
-        string ownerSid = File.Exists(ownerFile) ? new SecurityIdentifier(File.ReadAllText(ownerFile).Trim()).Value : installOwnerSid;
-        using (var user = Registry.Users.OpenSubKey(ownerSid, true)) { if (user is not null) { new StartupRegistry(user).RemoveForDirectory(InstallDirectory); WindowsShortcuts.RemoveDesktopForDirectory(user, InstallDirectory); } }
-        WindowSocks.Recovery.ForceStopDialog.Stop(); WaitForServiceStop();
-        using(var firewall=new NativeSandboxFirewall())firewall.Clear();
-        Run("sc.exe", ["delete", "WindowSocks"], false);
-        Run("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=WindowSocks relay"], false);
-        Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WindowSocks", false);
-        foreach (string name in new[] { "xa sk5.lnk", "窗流 WindowSocks.lnk" }) {
-            string shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), name); if (File.Exists(shortcut)) File.Delete(shortcut);
-        }
-        foreach (string file in Directory.EnumerateFiles(InstallDirectory, "*", SearchOption.AllDirectories))
-        {
-            if (!Path.GetFullPath(file).StartsWith(InstallDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new IOException("拒絕刪除安裝範圍之外的檔案。");
-            try { File.Delete(file); } catch (IOException) { MoveFileEx(file, null, 4); }
-        }
-        foreach (string folder in Directory.EnumerateDirectories(InstallDirectory, "*", SearchOption.AllDirectories).OrderByDescending(path => path.Length)) {
-            if (!Path.GetFullPath(folder).StartsWith(InstallDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new IOException("拒絕刪除安裝範圍之外的目錄。");
-            try { Directory.Delete(folder, recursive: false); } catch (IOException) { MoveFileEx(folder, null, 4); }
-        }
-        try { Directory.Delete(InstallDirectory, recursive: false); } catch (IOException) { MoveFileEx(InstallDirectory, null, 4); }
-        MessageBox.Show("xa sk5 已解除安裝。被鎖定的檔案將於重新啟動後移除；設定仍保留於 ProgramData\\WindowSocks。", "xa sk5");
+        string trash = Path.Combine(DataDirectory, "uninstall-" + Guid.NewGuid().ToString("N"));
+        InstallationRemover.Result removed = null!;
+        RunWithProgress("正在解除安裝 xa sk5", report => {
+            string ownerFile = Path.Combine(DataDirectory, "owner.sid");
+            string ownerSid = File.Exists(ownerFile) ? new SecurityIdentifier(File.ReadAllText(ownerFile).Trim()).Value : installOwnerSid;
+            using (var user = Registry.Users.OpenSubKey(ownerSid, true)) { if (user is not null) { new StartupRegistry(user).RemoveForDirectory(InstallDirectory); WindowsShortcuts.RemoveDesktopForDirectory(user, InstallDirectory); } }
+            report("正在停止背景代理服務…");
+            WindowSocks.Recovery.ForceStopDialog.Stop(); WaitForServiceStop();
+            // The service normally unloads WinDivert when it stops; a stop after a crash or a forced
+            // stop leaves the driver loaded and its .sys file in the folder locked until reboot.
+            report("正在卸載 WinDivert 驅動…");
+            if (WinDivertDriver.Release(Path.Combine(InstallDirectory, "WinDivert64.sys")) == WinDivertDriver.Released) WinDivertDriver.WaitUntilStopped(TimeSpan.FromSeconds(10));
+            report("正在移除網路保護規則與背景服務…");
+            using (var firewall = new NativeSandboxFirewall()) firewall.Clear();
+            Run("sc.exe", ["delete", "WindowSocks"], false);
+            Run("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=WindowSocks relay"], false);
+            foreach (string name in new[] { "xa sk5.lnk", "窗流 WindowSocks.lnk" }) {
+                string shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), name); if (File.Exists(shortcut)) File.Delete(shortcut);
+            }
+            report("正在刪除程式檔案…");
+            removed = InstallationRemover.Remove(InstallDirectory, trash);
+            RemoveStagingCopies();
+            Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WindowSocks", false);
+        });
+        if (removed.Moved > 0) EmptyTrashAfterExit(trash);
+        string kept = $"節點與規則設定保留在 {DataDirectory}；不再使用時可刪除該資料夾。";
+        if (removed.Left.Count == 0) { MessageBox.Show("xa sk5 已解除安裝。\n\n" + kept, "xa sk5", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+        MessageBox.Show($"xa sk5 已解除安裝，但有 {removed.Left.Count} 個項目正被其他程式使用，暫時無法刪除：\n" + string.Join("\n", removed.Left.Take(5)) + (removed.Left.Count > 5 ? "\n…" : "") +
+            $"\n\n請關閉使用中的程式或重新開機後，手動刪除 {InstallDirectory}。\n" + kept, "xa sk5", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
+    // Returns false when the user declines to close the interface.
+    private static bool CloseInstalledDesktop()
+    {
+        var all = DesktopProcesses();
+        var installed = all.Where(process => {
+            try { return string.Equals(Path.GetDirectoryName(process.MainModule?.FileName), InstallDirectory, StringComparison.OrdinalIgnoreCase); }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
+        }).ToArray();
+        try {
+            if (installed.Length == 0) return true;
+            if (MessageBox.Show("xa sk5 介面仍在執行。\n要自動關閉介面並繼續解除安裝嗎？", "解除安裝 xa sk5", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
+            foreach (var process in installed) {
+                try { if (!process.HasExited) { process.Kill(); process.WaitForExit(10000); } }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            }
+            if (installed.Any(process => { try { return !process.HasExited; } catch (InvalidOperationException) { return false; } }))
+                throw new InvalidOperationException("無法關閉 xa sk5 介面，請從系統匣結束後再解除安裝。");
+            return true;
+        }
+        finally { foreach (var process in all) process.Dispose(); }
+    }
+    // Installer and updater staging folders hold program copies and settings backups for rollback;
+    // without the program they are only used disk space. settings.dpapi itself stays.
+    private static void RemoveStagingCopies()
+    {
+        if (!Directory.Exists(DataDirectory)) return;
+        foreach (string stage in Directory.EnumerateDirectories(DataDirectory, "*-stage-*")) {
+            string name = Path.GetFileName(stage);
+            if (!name.StartsWith("setup-stage-", StringComparison.Ordinal) && !name.StartsWith("update-stage-", StringComparison.Ordinal)) continue;
+            if ((File.GetAttributes(stage) & FileAttributes.ReparsePoint) != 0) continue;
+            try { Directory.Delete(stage, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+    // Files this process (and a non-elevated parent waiting for it) still maps can only be deleted
+    // after exit. A detached command retries for ten minutes; a reboot removes whatever is left.
+    private static void EmptyTrashAfterExit(string trash)
+    {
+        foreach (string file in Directory.EnumerateFiles(trash)) MoveFileEx(file, null, MoveFileDelayUntilReboot);
+        MoveFileEx(trash, null, MoveFileDelayUntilReboot);
+        string ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe")) {
+            Arguments = $"/d /q /s /c \"for /l %i in (1,1,300) do @(\"{ping}\" -n 3 127.0.0.1 >nul & rd /s /q \"{trash}\" 2>nul & if not exist \"{trash}\" exit /b 0)\"",
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory };
+        try { Process.Start(start)?.Dispose(); } catch (System.ComponentModel.Win32Exception) { }
+    }
+    private static void RunWithProgress(string title, Action<Action<string>> work)
+    {
+        using var form = new Form { Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, ControlBox = false, StartPosition = FormStartPosition.CenterScreen,
+            ClientSize = new Size(440, 104), Font = new Font("Microsoft JhengHei UI", 10), Padding = new Padding(16), TopMost = true };
+        var label = new Label { Dock = DockStyle.Top, Height = 40, Text = "準備中…" };
+        var bar = new ProgressBar { Dock = DockStyle.Top, Height = 18, Style = ProgressBarStyle.Marquee };
+        form.Controls.Add(bar); form.Controls.Add(label);
+        Exception? failure = null;
+        form.Shown += async (_, _) => {
+            try { await Task.Run(() => work(text => { try { form.BeginInvoke(() => label.Text = text); } catch (InvalidOperationException) { } })); }
+            catch (Exception ex) { failure = ex; }
+            form.Close();
+        };
+        form.ShowDialog();
+        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
+    private const int MoveFileDelayUntilReboot = 4;
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool MoveFileEx(string existing, string? destination, int flags);
 }

@@ -10,6 +10,7 @@ namespace WindowSocks.Core;
 public static class WinDivertDriver
 {
     public const string ServiceName = "WinDivert";
+    public const string Released = "已卸載 WinDivert 驅動。";
     private const uint ManagerConnect = 0x1, QueryConfig = 0x1, QueryStatus = 0x4, Stop = 0x20, ControlStop = 1, Stopped = 1;
 
     // Returns a log line, or null when there was nothing to do.
@@ -29,9 +30,27 @@ public static class WinDivertDriver
                     int error = Marshal.GetLastWin32Error();
                     return error == 1062 ? null : $"無法卸載 WinDivert 驅動（Windows 錯誤 {error}）。";
                 }
-                return "已卸載 WinDivert 驅動。";
+                return Released;
             } finally { CloseServiceHandle(service); }
         } finally { CloseServiceHandle(manager); }
+    }
+
+    // Stopping a driver returns before it unloads; its image file stays locked until then.
+    public static bool WaitUntilStopped(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true) {
+            nint manager = OpenSCManager(null, null, ManagerConnect);
+            if (manager == 0) return false;
+            try {
+                nint service = OpenService(manager, ServiceName, QueryStatus);
+                if (service == 0) return Marshal.GetLastWin32Error() == 1060;
+                try { if (QueryServiceStatus(service, out var status) && status.State == Stopped) return true; }
+                finally { CloseServiceHandle(service); }
+            } finally { CloseServiceHandle(manager); }
+            if (DateTime.UtcNow >= deadline) return false;
+            Thread.Sleep(200);
+        }
     }
 
     // The service image is recorded as an NT path such as \??\C:\Program Files\...\WinDivert64.sys.
