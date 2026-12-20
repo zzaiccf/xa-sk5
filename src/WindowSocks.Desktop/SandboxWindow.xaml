@@ -15,10 +15,11 @@
     <TextBlock Text="③ 每個實例的網路" Style="{StaticResource SectionTitle}" Margin="0,20,0,0"/>
     <TextBlock Text="選一個節點＝這個實例固定用該節點的 IP；選「跟隨全局代理」＝開啟全局代理時走全局節點，沒開全局時用本機網路。兩個實例不能選同一個節點。" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,6,0,8"/>
     <ItemsControl x:Name="LineAssignments"><ItemsControl.ItemTemplate><DataTemplate>
-     <Grid Margin="0,3"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid Margin="0,3"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/><ColumnDefinition Width="190"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
       <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" VerticalAlignment="Center" Margin="0,0,12,0" FontWeight="SemiBold"/>
-      <ComboBox Grid.Column="1" ItemsSource="{Binding Options}" DisplayMemberPath="Label" SelectedValuePath="Id" SelectedValue="{Binding ProxyId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-      <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Problem}" Foreground="#C75353" FontSize="12" TextWrapping="Wrap" Margin="2,4,0,2"><TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
+      <ComboBox Grid.Column="1" ItemsSource="{Binding Options}" DisplayMemberPath="Label" SelectedValuePath="Id" SelectedValue="{Binding ProxyId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding Editable}" AutomationProperties.Name="{Binding Name, StringFormat={}{0} 的網路}"/>
+      <TextBlock Grid.Column="2" Text="{Binding Note}" ToolTip="執行中的實例不能換節點；在下方「實例」按「停止」後再選。" Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" Margin="10,0,0,0"/>
+      <StackPanel Grid.Row="1" Grid.Column="1"><TextBlock Text="{Binding Problem}" Foreground="#C75353" FontSize="12" TextWrapping="Wrap" Margin="2,4,0,2"><TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers></Style></TextBlock.Style></TextBlock></StackPanel>
      </Grid>
     </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
     <WrapPanel Margin="0,8,0,0"><Button x:Name="AddInstanceButton" Content="＋ 新增實例" Click="AddInstance"/><Button x:Name="RemoveDraftButton" Content="移除最後新增" Click="RemoveDraft"/><TextBlock x:Name="InstanceCountText" VerticalAlignment="Center" Margin="8,0,0,0" Foreground="{StaticResource Muted}"/></WrapPanel>
@@ -27,7 +28,7 @@
     <TextBlock Text="按視窗最下方的「準備環境並保存」：為每個實例建立遊戲副本（原始遊戲不變，已建立的副本不會重做）。已準備好的實例只改網路時會直接保存，不重建副本。" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,6,0,0"/>
    </StackPanel></Border>
 
-   <Border Style="{StaticResource Card}" Padding="20" Margin="0,16,0,0"><StackPanel>
+   <Border x:Name="InstancesCard" Style="{StaticResource Card}" Padding="20" Margin="0,16,0,0"><StackPanel>
     <DockPanel><TextBlock Text="實例" Style="{StaticResource SectionTitle}" VerticalAlignment="Center"/>
      <WrapPanel HorizontalAlignment="Right"><Button x:Name="StartAllButton" Content="依序啟動全部" Click="StartAll" Style="{StaticResource PrimaryButton}"/><Button x:Name="ArrangeButton" Content="排列視窗 ▾" Click="ArrangeClick" ToolTip="把此遊戲執行中的實例視窗依螢幕平鋪（可選擇螢幕）"><Button.ContextMenu><ContextMenu Background="White"/></Button.ContextMenu></Button><Button Content="移除實例／儲存空間" Click="ManageStorage"/><Button Content="重新整理" Click="RefreshClick" Margin="0"/></WrapPanel></DockPanel>
     <WrapPanel Margin="0,10,0,4"><TextBlock Text="依序啟動間隔（秒）" VerticalAlignment="Center"/><TextBox x:Name="LaunchInterval" Width="55" Margin="8,0" TextAlignment="Center" MaxLength="3" LostFocus="IntervalLostFocus" KeyDown="IntervalKeyDown" ToolTip="1–300 秒；所有批量啟動共用此設定"/><TextBlock Text="上一個實例開好之後再等候；會記住此設定" VerticalAlignment="Center" Foreground="{StaticResource Muted}"/></WrapPanel>

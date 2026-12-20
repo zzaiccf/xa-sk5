@@ -203,7 +203,9 @@ internal static partial class Program
         }
         public override Task<bool> SandboxInstalled(CancellationToken ct) => Task.FromResult(true);
         public override Task<bool> DetectYongOrigin(string path, CancellationToken ct) => Task.FromResult(path.Contains("SyntheticGame"));
-        public override Task<SandboxStartResult> StartSandbox(Guid id, CancellationToken ct = default) { SandboxStarts.Enqueue(id); return Task.FromResult(SandboxAlreadyRunning.Contains(id) ? SandboxStartResult.AlreadyRunning : SandboxStartResult.Started); }
+        // Holds every start until released, like a slow first launch of Sandboxie.
+        public TaskCompletionSource? SandboxStartGate;
+        public override async Task<SandboxStartResult> StartSandbox(Guid id, CancellationToken ct = default) { SandboxStarts.Enqueue(id); if (SandboxStartGate is { } gate) await gate.Task.WaitAsync(ct); return await Task.FromResult(SandboxAlreadyRunning.Contains(id) ? SandboxStartResult.AlreadyRunning : SandboxStartResult.Started); }
         public override Task PrepareSandboxes(SandboxInstanceProfile[] profiles, IProgress<string>? progress, CancellationToken ct) {
             SandboxPreparation.ValidateBatch(profiles); PreparedProfiles = profiles;
             fixture.State = fixture.State with { SandboxInstances = fixture.State.SandboxInstances.Where(p => !profiles.Any(next => next.Id == p.Id)).Concat(profiles).ToArray() };

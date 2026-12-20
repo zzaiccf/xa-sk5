@@ -48,6 +48,11 @@ internal static partial class Program
             Check(Choices().All(r => r.Problem.Length == 0), "Fixing the duplicate left a problem on a row.");
             Check(((CheckBox)window.FindName("SimulateAdmin")).IsChecked == true, "Compatibility setting was not restored.");
             Check(((DataGrid)window.FindName("Instances")).Items.Count == 3, "Instances missing from sandbox list.");
+            var instancesCard = (FrameworkElement)window.FindName("InstancesCard");
+            var pageViewer = (ScrollViewer)((FrameworkElement)instancesCard.Parent).Parent;
+            var instanceGrid = (DataGrid)window.FindName("Instances");
+            // The list itself (not just the card edge) is on screen when the window opens with saved instances.
+            await Until(() => { double top = instanceGrid.TranslatePoint(new Point(0, 0), pageViewer).Y; return top >= 0 && top + 80 <= pageViewer.ViewportHeight; });
             Check(!((Button)window.FindName("RemoveDraftButton")).IsEnabled, "Saved instances could be silently removed.");
             for (int i = 3; i < 10; i++) ((Button)window.FindName("AddInstanceButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Check(rows.Items.Count == 10 && Choices().Select(r => r.ProxyId).Distinct().Count() == 10, "Adding instances did not allocate ten distinct draft lines.");
@@ -99,6 +104,39 @@ internal static partial class Program
             typeof(SandboxWindow).GetMethod("StartRow", Private)!.Invoke(window, [new Button { DataContext = rowC }, new RoutedEventArgs(Button.ClickEvent)]);
             await Until(() => backend.SandboxStarts.Count == 2 && ((Button)window.FindName("PrepareButton")).IsEnabled);
             Check(backend.SandboxStarts.Last() == c.Id, "The row's Start did not target C.");
+            SandboxWindow.InstanceRow Row(Guid id) => grid.Items.Cast<SandboxWindow.InstanceRow>().Single(r => r.Profile.Id == id);
+            void Start(Guid id) => typeof(SandboxWindow).GetMethod("StartRow", Private)!.Invoke(window, [new Button { DataContext = Row(id) }, new RoutedEventArgs(Button.ClickEvent)]);
+            // A row started while another instance is still launching is queued and runs next, never dropped.
+            int startsBefore = backend.SandboxStarts.Count;
+            backend.SandboxStartGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Start(a.Id);
+            await Until(() => backend.SandboxStarts.Count == startsBefore + 1);
+            Check(Row(b.Id).CanStart, "Another row's Start was disabled while one instance launched.");
+            Check(Row(a.Id).State.Contains("啟動中") && !Row(a.Id).CanStart, "The launching row did not show that it is starting.");
+            Start(b.Id);
+            Check(Row(b.Id).State.Contains("排隊") && !Row(b.Id).CanStart, "A queued start was not shown on its row.");
+            var startGate = backend.SandboxStartGate; backend.SandboxStartGate = null; startGate.SetResult();
+            await Until(() => backend.SandboxStarts.Count == startsBefore + 2 && ((Button)window.FindName("PrepareButton")).IsEnabled);
+            Check(backend.SandboxStarts.Skip(startsBefore).SequenceEqual(new[] { a.Id, b.Id }), "A start clicked during another launch was dropped or reordered.");
+            // Unchanged rows are not rebuilt (a rebuild drops a click that lands in between).
+            var shownRows = grid.ItemsSource;
+            typeof(SandboxWindow).GetMethod("Render", Private, Type.EmptyTypes)!.Invoke(window, []);
+            Check(ReferenceEquals(shownRows, grid.ItemsSource), "Unchanged instance rows were rebuilt on refresh.");
+            // A running instance cannot change node: its dropdown is locked, says why, and an unsaved change is undone.
+            Choices()[2].ProxyId = nodes[8].Id;
+            var savedStatuses = fixture.State.SandboxStatuses;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            double listTop = grid.TranslatePoint(new Point(0, 0), window).Y;
+            fixture.State = fixture.State with { SandboxStatuses = [.. savedStatuses.Where(s => s.Id != c.Id), new(c.Id, "代理執行中", "", [new ProcessIdentity(4242, 1)])] };
+            await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            // A start/stop must not move the list under the mouse (a click aimed at the next row would miss).
+            Check(Math.Abs(grid.TranslatePoint(new Point(0, 0), window).Y - listTop) < 0.5, "Starting an instance shifted the instance list.");
+            Check(!Choices()[2].Editable && Choices()[2].Note.Contains("停止") && Choices()[2].ProxyId == c.ProxyId, "A running instance's node could be edited or kept an unsaved change.");
+            fixture.State = fixture.State with { SandboxStatuses = savedStatuses };
+            await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!;
+            Check(Choices()[2].Editable && Choices()[2].Note.Length == 0, "A stopped instance's node stayed locked.");
+            Check(Choices()[0].Options[0].ToString() == SandboxWindow.FollowGlobalLabel, "Network options are announced by their record text instead of their label.");
             backend.EnvironmentStatus = new(false, true, "合成：未安裝");
             await (Task)typeof(SandboxWindow).GetMethod("CheckEnvironmentState", Private)!.Invoke(window, [])!;
             Check(((Button)window.FindName("InstallSandboxButton")).IsEnabled, "Missing installation did not enable one-click setup.");
