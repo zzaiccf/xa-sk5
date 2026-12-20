@@ -417,6 +417,13 @@ static void localSandboxChecks(uint32_t pid,uint64_t birth){
     require(policyAction(pid,birth+1,false,found)==2,"PID reuse cannot inherit explicit local permission");
     entries[0].blocked=1;Core_ReplacePolicyEx(entries,2,guards,910,1,0);
     require(policyAction(pid,birth,false,found)==2,"paused local sandbox remains blocked, not global fallback");
+    // A bound sandbox without its own node (rule 3) follows the global proxy; unbound box processes still wait.
+    entries[0].blocked=3;require(Core_ReplacePolicyEx(entries,2,guards,910,1,0)==1,"follow-global sandbox rule accepted");
+    require(policyAction(pid,birth,false,found)==1&&found.proxy==910,"bound sandbox without its own node follows the global proxy");
+    Core_ReplacePolicyEx(entries,2,guards,910,2,0);require(policyAction(pid,birth,false,found)==2,"follow-global sandbox is blocked while the global node is down");
+    Core_ReplacePolicyEx(entries,2,guards,0,0,0);require(policyAction(pid,birth,false,found)==0,"follow-global sandbox uses the local network while the global proxy is off");
+    require(policyAction(pid,birth+1,false,found)==2,"an unbound process in a managed box still waits for identity");
+    entries[0].blocked=1;Core_ReplacePolicyEx(entries,2,guards,910,1,0);
     entries[0].blocked=2;entries[1].blocked=1;Core_ReplacePolicyEx(entries,2,guards,910,1,0);
     require(policyAction(4242424242u,42,false,found)==2,"proxy failure cannot turn a proxied sandbox into local mode");
     require(policyAction(pid,birth,false,found)==3,"another sandbox proxy failure does not change local selection");

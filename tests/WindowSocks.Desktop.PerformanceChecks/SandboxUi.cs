@@ -35,12 +35,17 @@ internal static partial class Program
             SandboxWindow.LineAssignment[] Choices() => rows.Items.Cast<SandboxWindow.LineAssignment>().ToArray();
             Check(Choices().Select(r => r.ProxyId).SequenceEqual(new[] { a.ProxyId, b.ProxyId, c.ProxyId }), "Reverse profile order changed fixed lines.");
             Check(Choices().All(r => !r.UseLocalNetwork), "Existing proxied instances silently became local.");
-            Choices()[0].UseLocalNetwork = true;
+            Choices()[0].ProxyId = Guid.Empty; // "跟隨全局代理"
             fixture.State = fixture.State with { Proxies = nodes.Select(p => p with { Name = p.Name + " updated" }).ToArray() };
             await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!;
-            Check(Choices()[0].UseLocalNetwork && !Choices()[0].CanSelectProxy && Choices()[0].Choice.ProxyId == Guid.Empty && Choices()[0].InstanceId == a.Id, "Refresh lost explicit local choice or instance identity.");
-            Choices()[0].UseLocalNetwork = false;
-            Check(Choices()[0].CanSelectProxy && Choices()[0].ProxyId == a.ProxyId, "Switching back to proxy did not restore the draft line.");
+            Check(Choices()[0].UseLocalNetwork && Choices()[0].Choice.ProxyId == Guid.Empty && Choices()[0].Choice.UseLocalNetwork && Choices()[0].InstanceId == a.Id, "Refresh lost the follow-global choice or instance identity.");
+            Check(Choices()[0].Options[0].Id == Guid.Empty && Choices()[0].Options[0].Label.Contains("跟隨全局"), "Follow-global is not the first network option.");
+            Choices()[0].ProxyId = a.ProxyId;
+            Check(!Choices()[0].UseLocalNetwork && Choices()[0].ProxyId == a.ProxyId && Choices().All(r => r.Problem.Length == 0), "Switching back to a node did not restore the line or left a problem.");
+            Choices()[1].ProxyId = a.ProxyId;
+            Check(Choices()[1].Problem.Contains(Choices()[0].Name) && Choices()[0].Problem.Length > 0, "Two instances on one node were not flagged on their rows.");
+            Choices()[1].ProxyId = b.ProxyId;
+            Check(Choices().All(r => r.Problem.Length == 0), "Fixing the duplicate left a problem on a row.");
             Check(((CheckBox)window.FindName("SimulateAdmin")).IsChecked == true, "Compatibility setting was not restored.");
             Check(((DataGrid)window.FindName("Instances")).Items.Count == 3, "Instances missing from sandbox list.");
             Check(!((Button)window.FindName("RemoveDraftButton")).IsEnabled, "Saved instances could be silently removed.");
@@ -89,10 +94,11 @@ internal static partial class Program
             Check(rejected, "Old service was accepted for sandbox launch.");
             fixture.State = fixture.State with { SupportsSandboxInstances = true };
             var grid = (DataGrid)window.FindName("Instances");
-            grid.SelectedItem = grid.Items.Cast<SandboxWindow.InstanceRow>().Single(r => r.Profile.Id == c.Id);
-            ((Button)window.FindName("StartSelectedButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await Until(() => backend.SandboxStarts.Count == 2 && ((Button)window.FindName("StartSelectedButton")).IsEnabled);
-            Check(backend.SandboxStarts.Last() == c.Id, "Selected-instance launch did not target C.");
+            var rowC = grid.Items.Cast<SandboxWindow.InstanceRow>().Single(r => r.Profile.Id == c.Id);
+            Check(rowC.CanStart && !rowC.CanStop, "A stopped instance must offer Start on its own row.");
+            typeof(SandboxWindow).GetMethod("StartRow", Private)!.Invoke(window, [new Button { DataContext = rowC }, new RoutedEventArgs(Button.ClickEvent)]);
+            await Until(() => backend.SandboxStarts.Count == 2 && ((Button)window.FindName("PrepareButton")).IsEnabled);
+            Check(backend.SandboxStarts.Last() == c.Id, "The row's Start did not target C.");
             backend.EnvironmentStatus = new(false, true, "合成：未安裝");
             await (Task)typeof(SandboxWindow).GetMethod("CheckEnvironmentState", Private)!.Invoke(window, [])!;
             Check(((Button)window.FindName("InstallSandboxButton")).IsEnabled, "Missing installation did not enable one-click setup.");
@@ -121,12 +127,12 @@ internal static partial class Program
             Check(backend.Installs == 2 && backend.PreparedProfiles!.Select(p => p.ProxyId).SequenceEqual(requestedLines), "Prepare did not automatically install and retain every selected line.");
             Check(((DataGrid)window.FindName("Instances")).Items.Count == 3, "Prepared third instance did not appear in the launch list.");
             Guid savedA = Choices()[0].InstanceId!.Value;
-            Choices()[0].UseLocalNetwork = true;
-            ((Button)window.FindName("SaveNetworkButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await Until(() => backend.SavedNetworks is { Length: 1 } && ((Button)window.FindName("SaveNetworkButton")).IsEnabled);
+            Choices()[0].ProxyId = Guid.Empty; // network-only change: the one button saves it without re-preparing
+            ((Button)window.FindName("PrepareButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Until(() => backend.SavedNetworks is { Length: 1 } && ((Button)window.FindName("PrepareButton")).IsEnabled);
             Check(backend.SavedNetworks![0].Id == savedA && backend.SavedNetworks[0].UseLocalNetwork && backend.SavedNetworks[0].ProxyId == Guid.Empty, "Network-only save did not target just changed A.");
             var localRow = ((DataGrid)window.FindName("Instances")).Items.Cast<SandboxWindow.InstanceRow>().Single(r => r.Profile.Id == savedA);
-            Check(localRow.Line.Contains("本地網路") && localRow.Line.Contains("略過全局代理"), "Sandbox list does not distinguish local mode.");
+            Check(localRow.Line.Contains("跟隨全局代理"), "Sandbox list does not show the follow-global mode.");
             SaveImage(window, "sandbox-local-network.png");
             Console.WriteLine($"Sandbox UI checks passed; open {watch.ElapsedMilliseconds} ms; dispatcher {response.ElapsedMilliseconds} ms.");
         } finally { window.Close(); }

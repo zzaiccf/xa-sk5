@@ -61,6 +61,14 @@ public static class NativeEngine
     });
     public static bool SupportsProcessHandoffs => Present && handoffSupport.Value;
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_GlobalBypassForTest([In] byte[] packet, uint length);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_DirectDnsForTest([In] byte[] packet, uint length);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] private static extern int Core_SetDirectDnsDomains(string domains);
+    // Names the global proxy resolves directly (remote-control services). Older cores lack the export.
+    public static bool SetDirectDnsDomains(IEnumerable<string> domains)
+    {
+        if (!Present) return false;
+        try { return Core_SetDirectDnsDomains(string.Join('\0', domains) + "\0\0") != 0; } catch (EntryPointNotFoundException) { return false; }
+    }
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] public static extern int Core_SetOwner(string sid);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_RouteForTest(uint pid, ulong birth, int ipv6, out uint proxy);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_RoutePacketForTest(uint pid, ulong birth, int ipv6, ushort localPort, out uint proxy);

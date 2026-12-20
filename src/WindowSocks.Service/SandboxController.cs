@@ -214,7 +214,7 @@ public sealed partial class Controller
         sandboxTickets[id] = (token, DateTimeOffset.UtcNow.AddSeconds(60)); sandboxErrors.Remove(id);
         sandboxLaunchErrors.Remove(id); sandboxStages.Remove(id); sandboxBootstraps.Remove(id); sandboxNetworkChecks.Remove(id);
         sandboxLaunchSucceeded.Remove(id);
-        ApplyRules(); store.Save(config); Log($"沙盒「{profile.Name}」已設定{(profile.UseLocalNetwork ? "本地網路（略過全局代理）" : "固定代理線路")}，等待啟動核驗。");
+        ApplyRules(); store.Save(config); Log($"沙盒「{profile.Name}」已設定{(profile.UseLocalNetwork ? "跟隨全局代理（未指定節點）" : "固定代理線路")}，等待啟動核驗。");
         return new(profile, token);
     }
     private SandboxLaunchPermission RegisterSandbox(SandboxRegistration request, int? callerPid)
@@ -316,7 +316,7 @@ public sealed partial class Controller
                 sandboxQueryFailures.Remove(profile.Id);
                 if (binding is not null) { binding.Processes = members; binding.Enabled = sandboxFirewallReady && profile.Enabled && !sandboxLaunchErrors.ContainsKey(profile.Id); }
                 targets[profile.TargetKey] = new(profile.TargetKey, profile.Name, "Sandbox", profile.LauncherPath, -1, members.Length > 0, members,
-                    "沙盒：" + profile.BoxName + (profile.UseLocalNetwork ? " · 本地網路（略過全局代理）" : " · 固定線路"));
+                    "沙盒：" + profile.BoxName + (profile.UseLocalNetwork ? " · 跟隨全局代理" : " · 固定線路"));
                 sandboxErrors.Remove(profile.Id);
                 sandboxIdentityUnavailable.Remove(profile.Id);
                 if (!SandboxRuntime.IdentityAvailable) {
@@ -392,7 +392,7 @@ public sealed partial class Controller
             try {
                 if(revision!=sandboxMembershipRevision)throw new InvalidOperationException("沙盒世代已變更，未停止核心。");
                 if(errors.Count>0){config.SandboxInstances=config.SandboxInstances.Select(p=>p with{Enabled=false}).ToList();store.Save(config);throw new InvalidOperationException("沙盒仍在執行，拒絕停止代理服務："+string.Join("；",errors));}
-                if(stopService){sandboxFirewall?.WithdrawPermit();SuspendVmwareNetwork();supplementalLifetime.Cancel();if(NativeEngine.Present)NativeEngine.Core_Stop();started=false;stopping=true;}
+                if(stopService){ReleaseBindingFirewall();sandboxFirewall?.WithdrawPermit();SuspendVmwareNetwork();supplementalLifetime.Cancel();if(NativeEngine.Present)NativeEngine.Core_Stop();started=false;stopping=true;}
             } finally {sandboxStopping=false;try{PublishSnapshot();}finally{Gate.Release();}}
         } finally {
             if(sandboxStopping){await Gate.WaitAsync(CancellationToken.None);try{sandboxStopping=false;}finally{Gate.Release();}}
@@ -425,7 +425,7 @@ public sealed partial class Controller
     private SandboxInstanceStatus[] SandboxStatuses() => config.SandboxInstances.Select(p => {
         var binding = config.Bindings.FirstOrDefault(b => b.TargetKey == p.TargetKey); var members = binding?.Processes ?? [];
         return new SandboxInstanceStatus(p.Id, p.RemovalPending ? "清理未完成 · 請重試移除" : !sandboxFirewallReady ? "正在建立 WFP 防護 · 沙盒暫停" : sandboxIdentityUnavailable.Contains(p.Id) ? "身分查詢不可用 · 已封鎖 · 自動重試" : members.Length > 0 && (!started || !engineLifecycle.Healthy) ? "網路核心未執行 · 請停止沙盒" : sandboxLaunchErrors.ContainsKey(p.Id) ? "啟動失敗 · 已封鎖" : sandboxErrors.ContainsKey(p.Id) ? binding?.Enabled==true ? "身分查詢重試 · 保留既有線路" : "沙盒身分查詢失敗 · 已封鎖" : sandboxTickets.ContainsKey(p.Id) ? "正在啟動" :
-            members.Length == 0 ? "未啟動" : !p.Enabled ? "已暫停 · 已封鎖" : !SandboxNetworkReady(p) ? "線路異常 · 已封鎖" : p.UseLocalNetwork ? "本地網路執行中" : !sandboxNetworkChecks.ContainsKey(p.Id) ? "正在驗證出口" : "代理執行中",
+            members.Length == 0 ? "未啟動" : !p.Enabled ? "已暫停 · 已封鎖" : !SandboxNetworkReady(p) ? "線路異常 · 已封鎖" : p.UseLocalNetwork ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : !sandboxNetworkChecks.ContainsKey(p.Id) ? "正在驗證出口" : "代理執行中",
             sandboxLaunchErrors.GetValueOrDefault(p.Id, sandboxErrors.GetValueOrDefault(p.Id, sandboxStages.GetValueOrDefault(p.Id, p.BoxName))), members) { Network = sandboxNetworkChecks.GetValueOrDefault(p.Id), LauncherStarted = sandboxBootstraps.TryGetValue(p.Id, out var helper) && sandboxLaunchSucceeded.GetValueOrDefault(p.Id) == helper };
     }).ToArray();
 }

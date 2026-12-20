@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -25,16 +26,19 @@ public partial class SandboxWindow : Window
     private CancellationTokenSource? operation;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(3) };
     public sealed record LineOption(Guid Id, string Label);
-    public sealed class LineAssignment(string name, Guid proxyId, LineOption[] options, bool useLocalNetwork = false, Guid? instanceId = null) : INotifyPropertyChanged
+    // "跟隨全局代理" is the empty id: no node of its own, so the instance follows the global proxy.
+    public const string FollowGlobalLabel = "跟隨全局代理（不指定節點）";
+    public sealed class LineAssignment(string name, Guid proxyId, LineOption[] options, Guid? instanceId = null) : INotifyPropertyChanged
     {
         public string Name { get; } = name;
         public Guid? InstanceId { get; } = instanceId;
-        public Guid ProxyId { get; set; } = proxyId;
+        private Guid proxy = proxyId;
+        public Guid ProxyId { get => proxy; set { if (proxy == value) return; proxy = value; PropertyChanged?.Invoke(this, new(nameof(ProxyId))); } }
         public LineOption[] Options { get; } = options;
-        private bool local = useLocalNetwork;
-        public bool UseLocalNetwork { get => local; set { if (local == value) return; local = value; PropertyChanged?.Invoke(this, new(nameof(UseLocalNetwork))); PropertyChanged?.Invoke(this, new(nameof(CanSelectProxy))); } }
-        public bool CanSelectProxy => !UseLocalNetwork;
-        public SandboxNetworkChoice Choice => new(UseLocalNetwork ? Guid.Empty : ProxyId, UseLocalNetwork);
+        public bool UseLocalNetwork => ProxyId == Guid.Empty;
+        private string problem = "";
+        public string Problem { get => problem; set { if (problem == value) return; problem = value; PropertyChanged?.Invoke(this, new(nameof(Problem))); } }
+        public SandboxNetworkChoice Choice => new(ProxyId, UseLocalNetwork);
         public event PropertyChangedEventHandler? PropertyChanged;
     }
     private readonly ObservableCollection<LineAssignment> assignments = new();
@@ -42,6 +46,9 @@ public partial class SandboxWindow : Window
     public sealed record InstanceRow(SandboxInstanceProfile Profile, string Line, string State, int Members, string Detail)
     {
         public string? Color { get; init; }
+        public bool Running => Members > 0;
+        public bool CanStart { get; init; }
+        public bool CanStop { get; init; }
     }
     public SandboxWindow(Backend backend, Snapshot state, string initialPath = "")
     {
@@ -59,7 +66,38 @@ public partial class SandboxWindow : Window
         Closed += (_, _) => { lifetime.Cancel(); sourceInspection?.Cancel(); operation?.Cancel(); timer.Stop(); };
     }
     private SandboxInstanceProfile[] CurrentProfiles() => state.SandboxInstances.Where(p => p.SourceLauncherPath.Equals(ProgramRuleInput.Normalize(SourcePath.Text), StringComparison.OrdinalIgnoreCase)).OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Id).ToArray();
-    private LineOption[] Lines() => state.Proxies.Select(p => new LineOption(p.Id, p.Name + " · " + p.Endpoint)).ToArray();
+    private LineOption[] Lines()
+    {
+        var holders = Holders();
+        return [new(Guid.Empty, FollowGlobalLabel), .. state.Proxies.Select(p => new LineOption(p.Id, p.Name + " · " + p.Endpoint + (holders.TryGetValue(p.Id, out var who) ? " · 已被" + who + "使用" : "")))];
+    }
+    // Nodes held by anything outside this game's instances (they are edited here).
+    private Dictionary<Guid, string> Holders()
+    {
+        var mine = CurrentProfiles().Select(p => p.TargetKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var holders = new Dictionary<Guid, string>();
+        void Add(Guid id, string who) { if (id != Guid.Empty) holders.TryAdd(id, who); }
+        if (state.GlobalProxy.Enabled) Add(state.GlobalProxy.ProxyId, "全局代理");
+        foreach (var p in state.SandboxInstances.Where(p => !mine.Contains(p.TargetKey) && !p.UseLocalNetwork)) Add(p.ProxyId, $"沙盒「{p.Name}」");
+        foreach (var b in state.BrowserInstances) Add(b.ProxyId, $"瀏覽器「{b.Name}」");
+        foreach (var b in state.Bindings.Where(b => b.Kind is not ("Sandbox" or "Browser") && !mine.Contains(b.TargetKey))) Add(b.ProxyId, b.Name.Length > 0 ? $"「{b.Name}」" : "其他窗口");
+        return holders;
+    }
+    // Problems shown under each row and checked before saving; null when every row is usable.
+    private string? Validate()
+    {
+        var holders = Holders(); string? first = null;
+        foreach (var row in assignments) {
+            string problem = "";
+            if (row.ProxyId != Guid.Empty && !state.Proxies.Any(p => p.Id == row.ProxyId)) problem = "這個節點已被刪除，請重新選擇。";
+            else if (row.ProxyId != Guid.Empty && holders.TryGetValue(row.ProxyId, out var who)) problem = $"這個節點已被{who}使用；請改選其他節點，或選「跟隨全局代理」。";
+            else if (row.ProxyId != Guid.Empty && assignments.Any(other => other != row && other.ProxyId == row.ProxyId))
+                problem = "和" + string.Join("、", assignments.Where(other => other != row && other.ProxyId == row.ProxyId).Select(other => other.Name)) + "選了同一個節點；每個實例要用不同節點。";
+            row.Problem = problem;
+            if (problem.Length > 0) first ??= row.Name + "：" + problem;
+        }
+        return first;
+    }
     private int SlotCount() => state.Bindings.Select(b => b.TargetKey).Concat(state.SandboxInstances.Select(p => p.TargetKey)).Distinct(StringComparer.OrdinalIgnoreCase).Count() + Math.Max(0, assignments.Count - CurrentProfiles().Length);
     private void UpdateAssignmentButtons()
     {
@@ -70,20 +108,30 @@ public partial class SandboxWindow : Window
     private void AppendAssignment()
     {
         var lines = Lines();
-        var used = assignments.Select(p => p.ProxyId).Concat(state.SandboxInstances.Select(p => p.ProxyId)).Concat(state.Bindings.Select(p => p.ProxyId)).ToHashSet();
-        if (state.GlobalProxy.Enabled) used.Add(state.GlobalProxy.ProxyId);
-        Guid proxy = lines.FirstOrDefault(p => !used.Contains(p.Id))?.Id ?? Guid.Empty;
+        var used = assignments.Select(p => p.ProxyId).Concat(Holders().Keys).ToHashSet();
+        Guid proxy = lines.FirstOrDefault(p => p.Id != Guid.Empty && !used.Contains(p.Id))?.Id ?? Guid.Empty;
         string source = Path.IsPathFullyQualified(assignmentSource) ? assignmentSource : @"C:\遊戲\Launcher.exe";
-        assignments.Add(new(SandboxPreparation.NextName(source, assignments.Select(p => p.Name)), proxy, lines));
-        UpdateAssignmentButtons();
+        var row = new LineAssignment(SandboxPreparation.NextName(source, assignments.Select(p => p.Name)), proxy, lines);
+        row.PropertyChanged += AssignmentChanged; assignments.Add(row);
+        UpdateAssignmentButtons(); Validate();
     }
     private void LoadAssignments()
     {
         assignmentSource = ProgramRuleInput.Normalize(SourcePath.Text);
         assignments.Clear(); var lines = Lines();
-        foreach (var profile in CurrentProfiles()) assignments.Add(new(profile.Name, profile.ProxyId, lines, profile.UseLocalNetwork, profile.Id));
+        foreach (var profile in CurrentProfiles()) {
+            var row = new LineAssignment(profile.Name, profile.UseLocalNetwork ? Guid.Empty : profile.ProxyId, lines, profile.Id);
+            row.PropertyChanged += AssignmentChanged; assignments.Add(row);
+        }
         if (assignments.Count == 0) { AppendAssignment(); if (SlotCount() < SandboxPreparation.MaximumInstances) AppendAssignment(); }
-        UpdateAssignmentButtons();
+        UpdateAssignmentButtons(); Validate();
+    }
+    private void AssignmentChanged(object? sender, PropertyChangedEventArgs e) { if (e.PropertyName == nameof(LineAssignment.ProxyId)) Validate(); }
+    private void ShowStatus(string text, bool error = false)
+    {
+        ProgressText.Text = text; StatusBar.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        StatusBar.Background = error ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xF0, 0xEF)) : (System.Windows.Media.Brush)FindResource("SoftBlue");
+        ProgressText.Foreground = error ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC7, 0x53, 0x53)) : (System.Windows.Media.Brush)FindResource("Ink");
     }
     private void AddInstance(object sender, RoutedEventArgs e)
     {
@@ -96,7 +144,7 @@ public partial class SandboxWindow : Window
     private void ArrangeClick(object sender, RoutedEventArgs e)
     {
         var menu = ArrangeButton.ContextMenu;
-        InstanceWindows.FillArrangeMenu(menu, () => InstanceWindows.Groups(state, CurrentProfiles().Select(p => p.TargetKey)), text => ProgressText.Text = text);
+        InstanceWindows.FillArrangeMenu(menu, () => InstanceWindows.Groups(state, CurrentProfiles().Select(p => p.TargetKey)), text => ShowStatus(text));
         menu.PlacementTarget = ArrangeButton; menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; menu.IsOpen = true;
     }
     private void Render()
@@ -106,11 +154,17 @@ public partial class SandboxWindow : Window
         var rows = CurrentProfiles().Select(p => {
             var status = state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id); var line = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId);
             string exit = status?.Network?.TcpExit ?? "待沙盒內驗證";
-            return new InstanceRow(p, p.UseLocalNetwork ? "本地網路 · 共用本機出口 · 略過全局代理" : $"{line?.Name} · {line?.Port} · {exit}", status?.State ?? "未啟動", status?.Processes.Length ?? 0,
-                status?.Detail + (status?.Network is { } network ? $"\n沙盒 TCP：{network.TcpExit} · UDP：{network.UdpExit} · 直接 DNS：{(network.DirectDns ? "通過" : "未通過")}" : "")) { Color = InstanceColors.Hex(colors[p.Id]) };
+            int members = status?.Processes.Length ?? 0;
+            string mode = !p.UseLocalNetwork ? $"{line?.Name} · {line?.Port} · {exit}" : state.GlobalProxy.Enabled ? "跟隨全局代理 · 目前走全局節點" : "跟隨全局代理 · 全局未開，使用本機網路";
+            return new InstanceRow(p, mode, status?.State ?? "未啟動", members,
+                status?.Detail + (status?.Network is { } network ? $"\n沙盒 TCP：{network.TcpExit} · UDP：{network.UdpExit} · 直接 DNS：{(network.DirectDns ? "通過" : "未通過")}" : "")) {
+                Color = InstanceColors.Hex(colors[p.Id]), CanStart = !busy && members == 0, CanStop = !busy && members > 0 };
         }).ToArray();
         Instances.ItemsSource = rows; Instances.SelectedItem = rows.FirstOrDefault(r => r.Profile.Id == selected);
-        UpdateAssignmentButtons(); UpdateSelectionButtons();
+        EmptyInstances.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        Instances.Visibility = rows.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        StartAllButton.IsEnabled = !busy && rows.Length > 0;
+        UpdateAssignmentButtons();
     }
     private async Task RefreshState()
     {
@@ -121,28 +175,31 @@ public partial class SandboxWindow : Window
             state = fresh;
             var lines = Lines();
             if (assignments.Any(row => !row.Options.SequenceEqual(lines))) {
-                var choices = assignments.Select(row => new LineAssignment(row.Name, row.ProxyId, lines, row.UseLocalNetwork, row.InstanceId)).ToArray();
-                assignments.Clear(); foreach (var row in choices) assignments.Add(row);
+                var choices = assignments.Select(row => new LineAssignment(row.Name, row.ProxyId, lines, row.InstanceId)).ToArray();
+                assignments.Clear(); foreach (var row in choices) { row.PropertyChanged += AssignmentChanged; assignments.Add(row); }
+                Validate();
             }
             Render();
         }
-        catch (Exception ex) { if (!lifetime.IsCancellationRequested) ProgressText.Text = ex.Message; }
+        // A restarting service answers late; that is not a fault the user has to act on.
+        catch (Exception ex) when (ex is TimeoutException or IOException && !lifetime.IsCancellationRequested) { ShowStatus("背景服務暫時沒有回應（可能正在重新啟動），稍後會自動重新整理。"); }
+        catch (Exception ex) { if (!lifetime.IsCancellationRequested) ShowStatus(ex.Message, true); }
         finally { refreshing = false; }
     }
     private async Task Work(Func<CancellationToken, Task> action)
     {
         if (busy) return; busy = true; operation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         completionText = "操作完成。"; sourceInspection?.Cancel();
-        PrepareButton.IsEnabled = SaveNetworkButton.IsEnabled = StartSelectedButton.IsEnabled = StartAllButton.IsEnabled = StopButton.IsEnabled = false;
+        PrepareButton.IsEnabled = StartAllButton.IsEnabled = false; Render();
         InstallSandboxButton.IsEnabled = false;
         SourcePath.IsEnabled = LineAssignments.IsEnabled = SimulateAdmin.IsEnabled = YongCompatibility.IsEnabled = LaunchInterval.IsEnabled = false;
         UpdateAssignmentButtons();
         CancelWork.IsEnabled = true;
-        try { await Dispatcher.Yield(DispatcherPriority.Background); await action(operation.Token); if (!lifetime.IsCancellationRequested) ProgressText.Text = completionText; }
-        catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) ProgressText.Text = "已取消未完成的工作；已完成的副本與先前啟動的實例保留。"; }
-        catch (Exception ex) { if (!lifetime.IsCancellationRequested) ProgressText.Text = ex.Message; }
+        try { await Dispatcher.Yield(DispatcherPriority.Background); await action(operation.Token); if (!lifetime.IsCancellationRequested) ShowStatus(completionText); }
+        catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) ShowStatus("已取消未完成的工作；已完成的副本與先前啟動的實例保留。"); }
+        catch (Exception ex) { if (!lifetime.IsCancellationRequested) ShowStatus(ex.Message, true); }
         finally { operation.Dispose(); operation = null; busy = false; if (!lifetime.IsCancellationRequested) {
-            PrepareButton.IsEnabled = SaveNetworkButton.IsEnabled = StartAllButton.IsEnabled = true; CancelWork.IsEnabled = false; UpdateSelectionButtons();
+            PrepareButton.IsEnabled = true; CancelWork.IsEnabled = false;
             SourcePath.IsEnabled = LineAssignments.IsEnabled = SimulateAdmin.IsEnabled = YongCompatibility.IsEnabled = LaunchInterval.IsEnabled = true;
             await RefreshState();
             await CheckEnvironmentState();
@@ -153,55 +210,56 @@ public partial class SandboxWindow : Window
         string source = await Task.Run(() => SandboxCompatibility.PreferLauncher(ProgramFileImport.Resolve([input])), ct); SourcePath.Text = source;
         // A shortcut/client path can resolve to another game; never carry the previous game's rows across.
         if (!source.Equals(assignmentSource, StringComparison.OrdinalIgnoreCase)) LoadAssignments();
+        if (Validate() is { } problem) throw new InvalidOperationException(problem);
         var existing = CurrentProfiles();
+        bool compatibilityNow = YongCompatibility.IsChecked == true, adminNow = compatibilityNow || SimulateAdmin.IsChecked == true;
+        if (existing.Length > 0 && assignments.Count == existing.Length && assignments.All(row => row.InstanceId.HasValue) &&
+            existing.All(p => p.SimulateAdmin == adminNow && (p.IsolateDeviceIdentity == true) == compatibilityNow)) {
+            var changes = NetworkChanges();
+            if (changes.Length == 0) { completionText = "設定沒有變更；可以在下方「實例」按「啟動」。"; return; }
+            await backend.SaveSandboxNetworks(changes, new Progress<string>(text => ShowStatus(text)), ct);
+            await RefreshState(); LoadAssignments();
+            completionText = $"已保存 {changes.Length} 個實例的網路；執行中的實例重新啟動後使用新設定。"; return;
+        }
         var selectedLines = assignments.Select(row => row.Choice).ToArray();
         var pair = await backend.ResumeSandboxNetworkPreparation(source, selectedLines, existing, ct);
         if (!compatibilityChoiceMade && existing.All(p => p.IsolateDeviceIdentity is null) && await backend.DetectYongOrigin(source, ct)) {
             applyingSource = true; YongCompatibility.IsChecked = true; applyingSource = false;
         }
-        var progress = new Progress<string>(s => { if (!lifetime.IsCancellationRequested) ProgressText.Text = s; });
+        var progress = new Progress<string>(text => { if (!lifetime.IsCancellationRequested) ShowStatus(text); });
         bool compatibility = YongCompatibility.IsChecked == true, admin = compatibility || SimulateAdmin.IsChecked == true;
         await EnsureEnvironment(ct);
-        ProgressText.Text = "正在檢查節點與環境…";
+        ShowStatus("正在檢查節點與環境…");
         await backend.PrepareSandboxes(pair.Select(p => p with { SimulateAdmin = admin, IsolateDeviceIdentity = compatibility }).ToArray(), progress, ct);
         await RefreshState(); LoadAssignments();
-        completionText = $"{pair.Length} 個環境已準備好。可選取實例啟動、批量啟動此遊戲，或回到規則管理右鍵啟動。";
+        completionText = $"{pair.Length} 個實例已準備好。請在下方「實例」清單按「啟動」，或按「依序啟動全部」。";
     });
-    private async void SaveNetwork(object sender, RoutedEventArgs e) => await Work(async ct => {
+    private SandboxInstanceProfile[] NetworkChanges()
+    {
         var saved = CurrentProfiles();
-        var changes = assignments.Where(row => row.InstanceId.HasValue).Select(row => {
+        return assignments.Where(row => row.InstanceId.HasValue).Select(row => {
                 var p = saved.Single(old => old.Id == row.InstanceId);
                 return p with { UseLocalNetwork = row.UseLocalNetwork, ProxyId = row.Choice.ProxyId };
             })
             .Where(p => saved.Any(old => old.Id == p.Id && (old.UseLocalNetwork != p.UseLocalNetwork || old.ProxyId != p.ProxyId))).ToArray();
-        if (changes.Length == 0) { completionText = "既有實例的網路選擇沒有變更；新實例請使用準備環境。"; return; }
-        await backend.SaveSandboxNetworks(changes, new Progress<string>(s => ProgressText.Text = s), ct);
-        await RefreshState(); LoadAssignments();
-        completionText = $"已保存 {changes.Length} 個實例的網路選擇，重新啟動後使用新設定。";
-    });
+    }
     private async Task LaunchProfiles(SandboxInstanceProfile[] profiles, CancellationToken ct) {
         if (ReadInterval() is not { } seconds) throw new InvalidOperationException("批量啟動間隔請輸入 1–300 秒。");
-        var progress = new Progress<string>(s => { if (!lifetime.IsCancellationRequested) ProgressText.Text = s; });
+        var progress = new Progress<string>(text => { if (!lifetime.IsCancellationRequested) ShowStatus(text); });
         var outcomes = await backend.StartSandboxes(profiles.Select(p => p.Id).ToArray(), seconds, progress, ct);
         completionText = string.Join("\n", outcomes.Select(r => profiles.Single(p => p.Id == r.Id).Name + "：" + r.Detail)) + "\n遊戲帳密請在遊戲窗口操作。";
     }
-    private async void StartSelected(object sender, RoutedEventArgs e) {
-        if (Instances.SelectedItem is InstanceRow row) await Work(ct => LaunchProfiles([row.Profile], ct));
-        else ProgressText.Text = "請先準備環境，並從下方列表選取實例。";
+    private async void StartRow(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is InstanceRow row) { Instances.SelectedItem = row; await Work(ct => LaunchProfiles([row.Profile], ct)); }
     }
     private async void StartAll(object sender, RoutedEventArgs e) => await Work(ct => LaunchProfiles(CurrentProfiles(), ct));
-    private async void StopSelected(object sender, RoutedEventArgs e)
+    private async void StopRow(object sender, RoutedEventArgs e)
     {
-        if (Instances.SelectedItem is not InstanceRow row) return;
+        if ((sender as FrameworkElement)?.DataContext is not InstanceRow row) return;
         if (MessageBox.Show(this, $"將結束「{row.Profile.Name}」內所有遊戲程序，未存檔進度會遺失。確定停止？", "停止實例",
             MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         await Work(_ => backend.StopSandbox(row.Profile.Id));
-    }
-    private void InstanceSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => UpdateSelectionButtons();
-    private void UpdateSelectionButtons()
-    {
-        if (StopButton is null || StartSelectedButton is null) return;
-        StopButton.IsEnabled = StartSelectedButton.IsEnabled = !busy && Instances.SelectedItem is InstanceRow;
     }
     // The interval is shared by every batch launch (this window, the rules toolbar, right-click) and remembered.
     private int? ReadInterval()
@@ -230,7 +288,7 @@ public partial class SandboxWindow : Window
         if (busy) return; var dialog = new OpenFileDialog { Filter = "遊戲或捷徑|*.exe;*.bin;*.lnk", DereferenceLinks = false };
         if (dialog.ShowDialog(this) == true) await ImportFile([dialog.FileName]);
     }
-    private async Task ImportFile(string[] paths) { try { string path = await Task.Run(() => SandboxCompatibility.PreferLauncher(ProgramFileImport.Resolve(paths)), lifetime.Token); if (!lifetime.IsCancellationRequested) SourcePath.Text = path; } catch (Exception ex) { if (!lifetime.IsCancellationRequested) ProgressText.Text = ex.Message; } }
+    private async Task ImportFile(string[] paths) { try { string path = await Task.Run(() => SandboxCompatibility.PreferLauncher(ProgramFileImport.Resolve(paths)), lifetime.Token); if (!lifetime.IsCancellationRequested) SourcePath.Text = path; } catch (Exception ex) { if (!lifetime.IsCancellationRequested) ShowStatus(ex.Message, true); } }
     private async void SourceChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) { if (ready && !busy) { compatibilityChoiceMade = false; LoadAssignments(); Render(); await InspectSource(); } }
     private async Task InspectSource() {
         sourceInspection?.Cancel();
@@ -262,15 +320,15 @@ public partial class SandboxWindow : Window
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) EnvironmentText.Text = "環境檢查未完成：" + ex.Message; }
     }
     private Task EnsureEnvironment(CancellationToken ct) => backend.EnsureSandboxInstalled(new Progress<UpdateProgress>(p => {
-        if (!lifetime.IsCancellationRequested) { ProgressText.Text = p.Message; CancelWork.IsEnabled = p.CanCancel; }
+        if (!lifetime.IsCancellationRequested) { ShowStatus(p.Message); CancelWork.IsEnabled = p.CanCancel; }
     }), ct);
     private async void InstallEnvironment(object sender, RoutedEventArgs e) => await Work(async ct => {
-        await EnsureEnvironment(ct); completionText = "Sandboxie 已安裝並通過檔案版本檢查。選好遊戲與節點後，按「準備環境／保存」。";
+        await EnsureEnvironment(ct); completionText = "Sandboxie 已安裝。接著完成 ② 遊戲登入器與 ③ 網路，再按「準備環境並保存」。";
     });
     private async void CheckEnvironment(object sender, RoutedEventArgs e) => await CheckEnvironmentState();
     private void OpenSandboxDownload(object sender, RoutedEventArgs e) {
         try { Process.Start(new ProcessStartInfo(SandboxieInstaller.OfficialPage) { UseShellExecute = true }); }
-        catch (Exception ex) { ProgressText.Text = "無法開啟官方安裝頁：" + ex.Message; }
+        catch (Exception ex) { ShowStatus("無法開啟官方安裝頁：" + ex.Message, true); }
     }
     private void DragOverFile(object sender, DragEventArgs e) { if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return; e.Handled = true; e.Effects = !busy && ProgramFileImport.CanImport(e.Data.GetData(DataFormats.FileDrop) as string[]) ? DragDropEffects.Copy : DragDropEffects.None; }
     private async void DropFile(object sender, DragEventArgs e) { if (busy || e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return; e.Handled = true; await ImportFile(paths); }

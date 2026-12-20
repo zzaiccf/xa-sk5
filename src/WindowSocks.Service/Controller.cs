@@ -877,6 +877,13 @@ public sealed partial class Controller : IDisposable
                 global.BypassRemoteControl || global.RdHostDirect ? 1u : 0u, RemoteControlBypass.PolicyImages(global), rdp.Pid, rdp.Created, rdp.Port);
         } else applied = NativeEngine.Core_ReplacePolicyEx(rows.ToArray(), (uint)rows.Count, guards, globalId, globalState, global.BypassLan ? 1u : 0u);
         if (applied == 0) throw new InvalidOperationException("程序規則有衝突，核心拒絕更新。");
+        NativeEngine.SetDirectDnsDomains(global.Enabled && global.BypassRemoteControl ? RemoteControlBypass.DnsDomains : []);
+        // Executables of everything bound outside sandboxes and browser instances (live members,
+        // the bound program itself and game-group launcher/client), for the service-down block.
+        SyncBindingFirewall(ownership.SelectMany(o => o.Value.Where(b => b.Kind is not ("Sandbox" or "Browser")).Select(b => (b.TargetKey, (string?)ProcessCatalog.ImagePath(o.Key.Pid))))
+            .Concat(config.Bindings.Where(b => b.Kind == "Process").Select(b => (b.TargetKey, (string?)b.Path)))
+            .Concat(config.Bindings.Where(b => b.Kind == "MuMu").Select(b => (b.TargetKey, (string?)b.EmulatorProcessPath)))
+            .Concat(config.GameGroups.Where(g => config.Bindings.Any(b => b.TargetKey == g.Key)).SelectMany(g => new[] { (g.Key, (string?)g.LauncherPath), (g.Key, (string?)g.ClientPath) })));
         if(started&&engineLifecycle.Healthy)sandboxFirewall?.AllowWhileHealthy();
         ApplyVmwareRules(); UpdateSessions();
     }
@@ -1142,11 +1149,13 @@ public sealed partial class Controller : IDisposable
         var statuses = config.Bindings.Select(b => {
             var pids = b.Processes.Concat(b.IncludeChildren ? b.Descendants : []).Distinct().Where(p => LdPlayer.Identity(p.Pid) == p).ToArray();
             var members = b.Kind == "GameGroup" ? config.GameGroups.FirstOrDefault(g => g.Key == b.TargetKey)?.Members.Select(m => m.Identity).ToArray() ?? pids : pids;
-            long sent = 0, received = 0; uint tcp = 0, udp = 0;
-            foreach (var p in members) if (NativeEngine.Present) { NativeEngine.Core_GetProcessStats((uint)p.Pid, (ulong)p.CreatedFileTime, out var t, out uint pt, out uint pu); sent += (long)t.Sent; received += (long)t.Received; tcp += pt; udp += pu; }
-            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? "本地網路執行中" : DuplicateExit(b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
+            var live = new Dictionary<ProcessIdentity, (long Sent, long Received)>(); uint tcp = 0, udp = 0;
+            foreach (var p in members) if (NativeEngine.Present && !live.ContainsKey(p)) { NativeEngine.Core_GetProcessStats((uint)p.Pid, (ulong)p.CreatedFileTime, out var t, out uint pt, out uint pu); live[p] = ((long)t.Sent, (long)t.Received); tcp += pt; udp += pu; }
+            var (sent, received) = BindingTraffic(b.TargetKey, live);
+            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : DuplicateExit(b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
             return new RuntimeStatus(b.TargetKey, state, running ? "TCP／UDP 規則已下達；實際 IP 仍須從目標內驗證。連入時長為本次代理啟用時長；連線數為核心已建立的 TCP／UDP 關聯。" : engineError, sent, received) { TcpConnections = tcp, UdpAssociations = udp, ConnectedAt = sessions.ConnectedAt(b.TargetKey), UdpDegraded = state.StartsWith("代理執行中", StringComparison.Ordinal) && health.UdpDegraded(b.ProxyId) };
         }).ToArray();
+        ForgetTraffic();
         var visibleTargets = targets.Values.Concat(config.Bindings.Select(b => new TargetInstance(b.TargetKey, b.Name, b.Kind, b.Path, b.Index,
             b.Processes.Concat(b.IncludeChildren ? b.Descendants : []).Any(p => LdPlayer.Identity(p.Pid) == p), b.Processes))).DistinctBy(t => t.Key).ToArray();
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
@@ -1281,6 +1290,7 @@ public sealed partial class Controller : IDisposable
         bool sandboxesStopped=true;
         try { StopManagedSandboxes(); } catch (Exception ex) { sandboxesStopped=false;Log("停止沙盒未完成；保留核心封鎖：" + ex.Message); }
         gameObserver.Dispose(); sandboxRuntime?.Dispose();
+        ReleaseBindingFirewall();
         sandboxFirewall?.Dispose();
         try { SuspendVmwareNetwork(); } catch (Exception ex) { Log("暫停 VMware 轉送未完成：" + ex.Message); }
         if (NativeEngine.Present && started && sandboxesStopped) {

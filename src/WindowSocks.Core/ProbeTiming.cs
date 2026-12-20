@@ -29,5 +29,13 @@ public static class ProbeTiming
         var steps = recovering ? recoveryBackoff : failureBackoff;
         return steps[Math.Clamp(consecutiveFailures, 1, steps.Length) - 1];
     }
+    // A node that carries traffic (bindings, global, VMware) is re-checked at least this often while it fails:
+    // its traffic is blocked meanwhile, so a node that came back must not wait out the 5-minute backoff.
+    public static readonly TimeSpan InUseRetryCap = TimeSpan.FromSeconds(30);
+    public static TimeSpan ServiceRetryDelay(int consecutiveFailures, bool recovering, bool inUse)
+    {
+        var delay = ServiceRetryDelay(consecutiveFailures, recovering);
+        return inUse && delay > InUseRetryCap ? InUseRetryCap : delay;
+    }
     public static bool IsStale(DateTimeOffset at, DateTimeOffset now) => now - at >= RefreshInterval;
 }

@@ -27,7 +27,7 @@ public static class ProxyRules
         var browserColors = InstanceColors.ForBrowsers(state.BrowserInstances);
         rows.AddRange(state.SandboxInstances.Select(p => {
             var status = state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id);
-            return new ProxyRuleItem(p.TargetKey, p.Name, "桌面沙盒", p.UseLocalNetwork ? "本地網路（略過全局代理）" : "固定線路", p.UseLocalNetwork ? "共用本機出口" : ExitWithNode(state, p.ProxyId, status?.Network?.TcpExit), "1 個隔離實例", status?.State ?? "未啟動", p.LauncherPath) { Color = InstanceColors.Hex(sandboxColors[p.Id]) };
+            return new ProxyRuleItem(p.TargetKey, p.Name, "桌面沙盒", p.UseLocalNetwork ? "跟隨全局代理（未指定節點）" : "固定線路", p.UseLocalNetwork ? state.GlobalProxy.Enabled ? "全局節點出口" : "本機網路（全局未開）" : ExitWithNode(state, p.ProxyId, status?.Network?.TcpExit), "1 個隔離實例", status?.State ?? "未啟動", p.LauncherPath) { Color = InstanceColors.Hex(sandboxColors[p.Id]) };
         }));
         rows.AddRange(state.BrowserInstances.Select(p => {
             var status = state.BrowserStatuses.FirstOrDefault(s => s.Id == p.Id);

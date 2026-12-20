@@ -183,7 +183,9 @@ public sealed partial class Controller
     private void ApplyFirewallImages(string[] sandbox, IReadOnlyDictionary<Guid, string[]> browsers)
     {
         var browser = browsers.Values.SelectMany(x => x).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
-        sandboxFirewall?.ReplaceImages(sandbox, browser);
+        // Bound programs share the identity-independent set: permitted whenever capture is healthy.
+        var independent = browser.Concat(bindingFirewallImages ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        sandboxFirewall?.ReplaceImages(sandbox, independent);
         sandboxFirewallImages = sandbox; browserFirewallImages = browser;
         if (!ReferenceEquals(browsers, browserImages)) { browserImages.Clear(); foreach (var (key, value) in browsers) browserImages[key] = value; }
         if (started && engineLifecycle.Healthy) sandboxFirewall?.AllowWhileHealthy();

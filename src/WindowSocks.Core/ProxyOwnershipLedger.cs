@@ -9,7 +9,7 @@ public sealed class ProxyOwnershipLedger
     public static ProxyOwnershipLedger From(SavedConfig config,IEnumerable<VmwareRuntime>? runtime=null)
     {
         var entries=config.Bindings.Select(b=>b with{}).ToList();
-        entries.AddRange(config.SandboxInstances.Select(p=>new InstanceBinding{TargetKey=p.TargetKey,Kind="Sandbox",ProxyId=p.ProxyId}));
+        entries.AddRange(config.SandboxInstances.Select(p=>new InstanceBinding{TargetKey=p.TargetKey,Kind="Sandbox",ProxyId=p.ProxyId,Name=p.Name}));
         if(!config.Vmware.ByStartup) entries.AddRange(config.Vmware.Machines.Where(m=>!m.UseLocalNetwork).Select(m=>Vm(m.VmxPath,m.ProxyId)));
         entries.AddRange((runtime??config.VmwareSessions).Where(r=>!r.UseLocalNetwork&&r.ProxyId!=Guid.Empty).Select(r=>Vm(r.VmxPath,r.ProxyId)));
         if(config.GlobalProxy.Enabled)entries.Add(new(){TargetKey="global",Kind="Global",ProxyId=config.GlobalProxy.ProxyId});
@@ -19,9 +19,12 @@ public sealed class ProxyOwnershipLedger
     public InstanceBinding[] Outside(string kind)=>Entries.Where(e=>e.Kind!=kind).Select(e=>e with{SharedProxy=false}).ToArray();
     public void Require(Guid proxy,string owner,string kind,bool shared=false)
     {
-        if(Entries.Any(e=>e.ProxyId==proxy&&!e.TargetKey.Equals(owner,StringComparison.OrdinalIgnoreCase)&&(!shared||!e.SharedProxy||e.Kind!=kind)))
-            throw new InvalidOperationException("此線路已由其他目標保留，不能重複分配。");
+        var holder=Entries.FirstOrDefault(e=>e.ProxyId==proxy&&!e.TargetKey.Equals(owner,StringComparison.OrdinalIgnoreCase)&&(!shared||!e.SharedProxy||e.Kind!=kind));
+        if(holder is not null)throw new InvalidOperationException($"此線路已由{Holder(holder)}使用，不能重複分配；請改選其他節點，或先解除該目標的線路。");
     }
+    public static string Holder(InstanceBinding e)=>e.Kind switch{
+        "Global"=>"全局代理","Sandbox"=>$"沙盒「{e.Name}」","Browser"=>$"瀏覽器實例「{e.Name}」","VMware"=>"VMware 虛擬機",
+        _=>e.Name.Length>0?$"「{e.Name}」":"其他目標"};
     public bool Conflicted(Guid id)
     {
         var uses=Entries.Where(e=>e.ProxyId==id).ToArray();

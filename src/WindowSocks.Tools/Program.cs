@@ -165,6 +165,6 @@ switch (args[0])
         store.Save(config); Console.WriteLine($"已加密保存 {imported.Count} 組代理；未啟用系統攔截。"); break;
     case "identity": Console.WriteLine(JsonSerializer.Serialize(LdPlayer.Identity(int.Parse(args[1])), Json.Options)); break;
     case "pipe":
-        var command = args.Contains("--stdin") ? new Command(args[1], JsonSerializer.Deserialize<JsonElement>(await Console.In.ReadToEndAsync(), Json.Options)) : Command.Create(args[1], new { });
+        var command = args.Contains("--stdin") ? new Command(args[1], JsonSerializer.Deserialize<JsonElement>((await Console.In.ReadToEndAsync()).TrimStart('\uFEFF'), Json.Options)) : Command.Create(args[1], new { });
         var response = await PipeTransport.CallAsync<JsonElement>(command); Console.WriteLine(response.GetRawText()); break;
 }

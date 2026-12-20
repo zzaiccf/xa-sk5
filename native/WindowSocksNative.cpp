@@ -107,6 +107,9 @@ struct Flow {
     Key key{}; RouteRule rule{}; uint16_t alias{}; uint64_t socketCreated{}; WINDIVERT_ADDRESS address{};
     uint16_t relay=0; // listener port this TCP flow was redirected to; kept if the listener is replaced
     uint32_t gatewayHost=0,gatewayInterface=0;
+    // The process whose rule this flow follows: itself, or the bound parent a short-lived child inherits from.
+    // Traffic is counted there, so a launcher's children never vanish from the binding's totals when they exit.
+    uint32_t ownerPid=0;uint64_t ownerBirth=0;
     std::atomic<SOCKET> client{INVALID_SOCKET}, upstream{INVALID_SOCKET}, datagram{INVALID_SOCKET};
     std::atomic<bool> alive{true}, connected{false}; std::atomic<uint64_t> last{0},closedAt{0};
     std::atomic<uint64_t> sent{0},received{0};
@@ -363,10 +366,12 @@ static uint32_t parentOf(uint32_t pid,uint64_t birth) {
     bool ok=valid&&query&&query(process,0,&info,sizeof(info),&length)>=0&&length==sizeof(info)&&info.pid==pid&&info.parent<=UINT32_MAX;
     CloseHandle(process);if(!ok){++packetMetrics.parentErrors;return 0;}return (uint32_t)info.parent;
 }
+static thread_local std::pair<uint32_t,uint64_t> routeOwner{0,0};
 static int route(uint32_t pid,uint64_t birth,bool ipv6,RouteRule& found) {
+    routeOwner={pid,birth};
     if(pid==GetCurrentProcessId())return 0;
     MetricTimer timer{packetMetrics.routeUs};uint64_t waiting=qpcUs();std::unique_lock lk(stateMutex);packetMetrics.routeWaitUs+=qpcUs()-waiting;
-    auto action=[&](const RouteRule& r){found=r;found.pid=pid;found.created=birth;if((r.reserved&8)&&sandboxIdentityState<0)return 2;return r.blocked==3?4:r.blocked==2?3:r.blocked||ipv6||profiles.find(r.proxy)==profiles.end()?2:1;};
+    auto action=[&](const RouteRule& r){routeOwner={r.pid,r.created};found=r;found.pid=pid;found.created=birth;if((r.reserved&8)&&sandboxIdentityState<0)return 2;return r.blocked==3?4:r.blocked==2?3:r.blocked||ipv6||profiles.find(r.proxy)==profiles.end()?2:1;};
     for(const auto& r:rules) if(r.pid==pid && r.created==birth && birth) {
         return action(r);
     }
@@ -456,7 +461,9 @@ static int policyAction(uint32_t pid,uint64_t birth,bool ipv6,RouteRule& rule,ui
     if(pid==GetCurrentProcessId())return 0; // Relay, health checks and SOCKS bootstrap must never recurse.
     int action=route(pid,birth,ipv6,rule);
     if(action&&action!=4)return action;
-    if(pendingSandbox(pid,birth))return 2;
+    // 4: an explicit rule that follows the global proxy (a bound sandbox without its own node). Its members are
+    // already verified; only processes without a rule wait for sandbox identity.
+    if(action!=4&&pendingSandbox(pid,birth))return 2;
     if(action!=4&&guarded(pid))return 2; // Exemption skips only the startup guard, never the global fallback.
     if(remoteRdpListener(pid,birth,localPort)||remoteControlProcess(pid,birth)){rule={pid,0,birth,2,0};return 3;}
     std::shared_lock lk(stateMutex);
@@ -478,6 +485,43 @@ static bool globalLanBypass(const uint8_t* packet,size_t length) {
     // DNS always follows SOCKS, including DNS addressed to the LAN gateway. DHCP/discovery stays local.
     return (protocol==6||protocol==17)&&offset+8<=length&&be16(packet+offset+2)!=53;
 }
+// Remote-control domains (RDxaomao, ToDesk, AnyDesk, ...) resolve directly under the global proxy, so a
+// node outage never stops a remote tool from finding its servers and reconnecting. The tools' own traffic
+// already goes direct; every other name keeps following SOCKS.
+static std::vector<std::string> directDnsDomains;
+static bool directDnsQuery(const uint8_t* packet,size_t length) {
+    if(!packet||length<20||(packet[0]>>4)!=4||packet[9]!=17)return false;
+    const size_t offset=(packet[0]&15)*4;
+    if(offset<20||offset+8+12+1>length||be16(packet+offset+2)!=53)return false;
+    const uint8_t* dns=packet+offset+8;const size_t size=length-offset-8;
+    if((dns[2]&0x80)||be16(dns+4)!=1)return false; // a query with exactly one question
+    std::string name;size_t at=12;bool terminated=false;
+    while(at<size){
+        const uint8_t n=dns[at++];
+        if(n==0){terminated=true;break;}
+        if(n>63||at+n>size||name.size()+n+1>253)return false;
+        if(!name.empty())name+='.';
+        for(size_t i=0;i<n;i++){char c=(char)dns[at+i];name+=(c>='A'&&c<='Z')?(char)(c+32):c;}
+        at+=n;
+    }
+    if(!terminated||name.empty())return false;
+    std::shared_lock lk(stateMutex);
+    for(const auto& d:directDnsDomains)
+        if(name==d||(name.size()>d.size()&&name[name.size()-d.size()-1]=='.'&&name.compare(name.size()-d.size(),d.size(),d)==0))return true;
+    return false;
+}
+// Zero-separated list ending in an empty entry. Lowercase letters, digits, '-' and '.' only.
+API int Core_SetDirectDnsDomains(const wchar_t* domains) {
+    std::vector<std::string> next;
+    if(domains)for(auto d=domains;*d;d+=wcslen(d)+1){
+        std::string name;for(auto c=d;*c;c++){wchar_t w=*c;if(w>='A'&&w<='Z')w+=32;
+            if(!((w>='a'&&w<='z')||(w>='0'&&w<='9')||w=='-'||w=='.')||name.size()>=253)return 0;name+=(char)w;}
+        if(name.empty()||name.front()=='.'||name.back()=='.'||name.find('.')==std::string::npos||next.size()>=128)return 0;
+        next.push_back(name);
+    }
+    std::unique_lock lk(stateMutex);directDnsDomains=std::move(next);return 1;
+}
+API int Core_DirectDnsForTest(const uint8_t* packet,uint32_t length){return directDnsQuery(packet,length)?1:0;}
 static bool stillBound(const Flow& f) {
     if(f.gatewayInterface)return gatewayStillBound(f);
     uint64_t birth=created(f.rule.pid);if(!birth||birth!=f.rule.created)return false;
@@ -697,7 +741,7 @@ static void enqueueDatagram(Flow& f,const uint8_t* begin,const uint8_t* end,uint
 struct TrafficBatch {
     Flow& f;uint64_t sent=0,received=0,flushed=GetTickCount64();
     void add(uint64_t up,uint64_t down){sent+=up;received+=down;if(elapsedSince(GetTickCount64(),flushed)>=250)flush();}
-    void flush(){if(sent||received)count(f.rule.pid,sent,received,0,f.rule.created);sent=received=0;flushed=GetTickCount64();}
+    void flush(){if(sent||received)count(f.ownerPid?f.ownerPid:f.rule.pid,sent,received,0,f.ownerPid?f.ownerBirth:f.rule.created);sent=received=0;flushed=GetTickCount64();}
     ~TrafficBatch(){flush();}
 };
 static void udpWorker(std::shared_ptr<Flow> f) {
@@ -1082,6 +1126,7 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
     if(pid==GetCurrentProcessId()){pass();return true;}
     RouteRule rule{};int action=policyAction(pid,created(pid),false,rule,key.sp);
     if((rule.reserved&2)&&globalLanBypass(p.data(),p.size())){pass();return true;}
+    if((rule.reserved&2)&&directDnsQuery(p.data(),p.size())){pass();return true;}
     if(pid==UINT32_MAX){count(pid,0,0,length);return true;}
     // A new direct connection on a quarantined tuple ends that tuple's relay history.
     if(action==0||action==3){if(freshTcp)forgetTuple(key);pass();return true;}
@@ -1101,6 +1146,7 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
         capped=!f&&!unrelayable&&!refused&&(liveFlowCount.load()>=maxLiveFlows||workers>=maxWorkers);
         if(!f&&!unrelayable&&!capped&&!refused){
             f=std::make_shared<Flow>();f->key=key;f->rule=rule;f->address=addr;f->socketCreated=socketBirth;
+            if(routeOwner.first&&routeOwner.second){f->ownerPid=routeOwner.first;f->ownerBirth=routeOwner.second;}
             if(protocol==6){f->relay=listenPort;for(unsigned n=0;n<40000;n++){if(++nextAlias>60000)nextAlias=20000;if(!aliases.count(nextAlias)&&!aliasRetired(nextAlias)){f->alias=nextAlias;break;}}if(!f->alias)return true;aliases[f->alias]=f;}
             else f->wake=CreateEventW(nullptr,TRUE,FALSE,nullptr); // UDP doorbell; without it the worker polls every 20 ms
             flows[key]=f;trace(*f,Captured);fresh=true;
@@ -1267,7 +1313,7 @@ API void Core_SetGuards(const wchar_t* paths){std::vector<std::wstring> next;if(
 API void Core_GetTraffic(uint32_t pid,Traffic* output){if(!output)return;*output={};std::shared_lock lk(stateMutex);for(const auto& [key,t]:traffic)if(key.first==pid){output->sent+=t.sent;output->received+=t.received;output->dropped+=t.dropped;}}
 API void Core_GetProcessStats(uint32_t pid,uint64_t birth,Traffic* output,uint32_t* tcp,uint32_t* udp){
     if(output){std::shared_lock lk(stateMutex);auto it=traffic.find({pid,birth});*output=it==traffic.end()?Traffic{}:it->second;}
-    uint32_t t=0,u=0;{std::lock_guard lk(flowMutex);for(const auto& [key,f]:flows)if(f->alive&&f->connected&&f->rule.pid==pid&&f->rule.created==birth){if(key.protocol==6)++t;else if(key.protocol==17)++u;}}
+    uint32_t t=0,u=0;{std::lock_guard lk(flowMutex);for(const auto& [key,f]:flows)if(f->alive&&f->connected&&(f->ownerPid?f->ownerPid:f->rule.pid)==pid&&(f->ownerPid?f->ownerBirth:f->rule.created)==birth){if(key.protocol==6)++t;else if(key.protocol==17)++u;}}
     if(tcp)*tcp=t;if(udp)*udp=u;
 }
 API uint32_t Core_GetFlowEvents(FlowEvent* output,uint32_t capacity){

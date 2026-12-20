@@ -32,13 +32,29 @@ public sealed class SandboxLocalNetworkTests : IDisposable
         var restored = SandboxPreparation.ResumeNetwork(a.SourceLauncherPath, [new SandboxNetworkChoice(a.ProxyId), new(b.ProxyId)], profiles, root);
         Assert.False(restored[0].UseLocalNetwork); Assert.Equal(a.Id, restored[0].Id); Assert.Equal(a.ProxyId, restored[0].ProxyId);
     }
-    [Fact] public void LocalRuleIsExplicitDirectButRetainsBirthAndSandboxGuardFlags()
+    // Without its own node a sandbox follows the global proxy (3); with the global proxy off that is the local network.
+    [Fact] public void NoNodeRuleFollowsTheGlobalProxyAndRetainsBirthAndSandboxGuardFlags()
     {
         var rule = SandboxNetworkRules.Build(Local(), new(123, 456), 0, true, false, false);
-        Assert.Equal(2u, rule.Blocked); Assert.Equal(0u, rule.Proxy); Assert.Equal(13u, rule.Reserved);
+        Assert.Equal(3u, rule.Blocked); Assert.Equal(0u, rule.Proxy); Assert.Equal(13u, rule.Reserved);
         Assert.Equal(123u, rule.Pid); Assert.Equal(456ul, rule.Created);
         Assert.Equal(1u, SandboxNetworkRules.Build(Local(), new(123, 456), 0, false, false, false).Blocked);
         Assert.Equal(1u, SandboxNetworkRules.Build(Local(), new(123, 456), 0, true, true, false).Blocked);
+    }
+    [Fact] public void NoNodeSandboxUsesTheGlobalProxyOnlyWhileItIsOn()
+    {
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe")) { Arguments = "-n 30 127.0.0.1", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+        try {
+            var id = LdPlayer.Identity(child.Id)!.Value;
+            var rule = SandboxNetworkRules.Build(Local(), id, 0, true, false, false);
+            Assert.Equal(1, NativeEngine.Core_SetProxy(311, "127.0.0.1", 1080, "", ""));
+            Assert.Equal(1, NativeEngine.Core_ReplacePolicyEx([rule], 1, "\0\0", 0, 0, 1));
+            Assert.Equal(0, NativeEngine.Core_RouteForTest((uint)id.Pid, (ulong)id.CreatedFileTime, 0, out _)); // global off: local network
+            Assert.Equal(1, NativeEngine.Core_ReplacePolicyEx([rule], 1, "\0\0", 311, 1, 1));
+            Assert.Equal(1, NativeEngine.Core_RouteForTest((uint)id.Pid, (ulong)id.CreatedFileTime, 0, out uint proxy)); Assert.Equal(311u, proxy); // global on: its node
+            Assert.Equal(1, NativeEngine.Core_ReplacePolicyEx([rule], 1, "\0\0", 311, 2, 1));
+            Assert.Equal(2, NativeEngine.Core_RouteForTest((uint)id.Pid, (ulong)id.CreatedFileTime, 0, out _)); // global node unhealthy: blocked, never direct
+        } finally { NativeEngine.Core_ReplacePolicyEx([], 0, "\0\0", 0, 0, 1); if (!child.HasExited) child.Kill(); child.WaitForExit(); }
     }
     [Fact] public void ProxyFailureNeverFallsBackToLocal()
     {
@@ -52,7 +68,9 @@ public sealed class SandboxLocalNetworkTests : IDisposable
         Assert.True(SandboxLauncherState.IsStarted(status, profile, _ => "", _ => null));
         Assert.False(SandboxLauncherState.IsStarted(status with { State = "已暫停 · 已封鎖" }, profile, _ => "", _ => null));
         var snapshot = new Snapshot([], [], [], [], [], new(false, false, false, false, "fixture", "", [])) { SandboxInstances = [profile] };
-        var row = Assert.Single(ProxyRules.List(snapshot)); Assert.Contains("本地網路", row.Allocation); Assert.DoesNotContain("專用 IP", row.Capacity);
+        var row = Assert.Single(ProxyRules.List(snapshot)); Assert.Contains("跟隨全局代理", row.Allocation); Assert.DoesNotContain("專用 IP", row.Capacity);
+        Assert.True(SandboxLauncherState.IsStarted(status with { State = SandboxLauncherState.FollowGlobalRunning }, profile, _ => "", _ => null));
+        Assert.False(SandboxLauncherState.IsStarted(status with { State = "代理執行中" }, profile, _ => "", _ => null));
     }
     public void Dispose() { if (Directory.Exists(root)) Directory.Delete(root, true); }
 }

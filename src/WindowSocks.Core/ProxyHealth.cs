@@ -85,7 +85,7 @@ public sealed class ProxyHealthTracker
             }
         }
         if (outcome == ProbeOutcome.Ready) { entry.Consecutive = 0; entry.Recovering = false; entry.NextDue = now + ProbeTiming.RefreshInterval; }
-        else if (source == ProbeSource.Scheduled) { entry.Consecutive++; entry.NextDue = now + ProbeTiming.ServiceRetryDelay(entry.Consecutive, entry.Recovering); }
+        else if (source == ProbeSource.Scheduled) { entry.Consecutive++; entry.NextDue = now + ProbeTiming.ServiceRetryDelay(entry.Consecutive, entry.Recovering, entry.InUseSince is not null); }
         else ScheduleSoon(entry, now);
         return counted;
     }
@@ -101,7 +101,7 @@ public sealed class ProxyHealthTracker
     public void NoteIncomplete(Guid id, DateTimeOffset now)
     {
         var entry = Get(id); entry.Consecutive++;
-        var next = now + ProbeTiming.ServiceRetryDelay(entry.Consecutive, entry.Recovering);
+        var next = now + ProbeTiming.ServiceRetryDelay(entry.Consecutive, entry.Recovering, entry.InUseSince is not null);
         // Keep an earlier pending request; only an already-due entry is pushed back (no retry storm on a failing check).
         if (entry.NextDue <= now || entry.NextDue > next) entry.NextDue = next;
     }

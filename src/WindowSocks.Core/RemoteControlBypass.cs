@@ -15,6 +15,13 @@ public static class RemoteControlBypass
         "winvnc.exe", "vncserver.exe", "vncviewer.exe", "tvnserver.exe", "tvnviewer.exe",
         "ScreenConnect.ClientService.exe", "ScreenConnect.WindowsClient.exe", "UltraViewer_Desktop.exe", "UltraViewer_Service.exe"
     });
+    // Service domains of those tools. Under the global proxy their DNS goes direct like their traffic, so a node
+    // outage never stops a remote tool from resolving its servers and reconnecting.
+    public static IReadOnlyList<string> DnsDomains { get; } = Array.AsReadOnly(new[] {
+        "xaomao.tw", "deskin.io", "todesk.com", "todesk.cn", "anydesk.com", "teamviewer.com", "teamviewer.cn",
+        "oray.com", "oray.net", "rustdesk.com", "hoptodesk.com", "parsec.app", "parsecgaming.com", "splashtop.com",
+        "ultraviewer.net", "screenconnect.com"
+    });
     public static string[] NormalizeCustom(IEnumerable<string> paths)
     {
         var input = paths.ToArray();

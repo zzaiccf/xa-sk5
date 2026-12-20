@@ -107,6 +107,18 @@ public sealed class ConnectionStabilityTests
         health.Record(id, Ready(id, T0.AddSeconds(3)), ProbeSource.OnDemand, T0.AddSeconds(3));
         Assert.True(health.CanRoute(id, T0.AddSeconds(3)));
     }
+    [Fact] public void NodeCarryingTrafficIsRecheckedEveryThirtySecondsWhileItFails()
+    {
+        // Its traffic is blocked meanwhile; a node that came back must not wait out the 5-minute backoff.
+        Assert.Equal(new[] { 20, 30, 30, 30, 30 }, Enumerable.Range(1, 5).Select(n => (int)ProbeTiming.ServiceRetryDelay(n, false, inUse: true).TotalSeconds));
+        var health = new ProxyHealthTracker(); var used = Guid.NewGuid(); var idle = Guid.NewGuid(); var at = T0;
+        health.TrackUse([used], at);
+        for (int i = 0; i < 6; i++) { health.Record(used, Hard(used, at), ProbeSource.Scheduled, at); health.Record(idle, Hard(idle, at), ProbeSource.Scheduled, at); at = at.AddSeconds(30); }
+        var last = at.AddSeconds(-30);
+        Assert.True(health.IsDue(used, last.AddSeconds(30))); Assert.False(health.IsDue(idle, last.AddSeconds(30)));
+        health.TrackUse([], at); health.Record(used, Hard(used, at), ProbeSource.Scheduled, at);
+        Assert.False(health.IsDue(used, at.AddSeconds(30))); // no longer carrying traffic: the normal backoff again
+    }
     [Fact] public void FailuresBackOffQuicklyAndSuccessKeepsTheThirtyMinuteInterval()
     {
         // The first retry is never shorter than the 20 s counting spacing, so the second counted failure is the second retry.
