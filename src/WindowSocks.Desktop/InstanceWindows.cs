@@ -36,6 +36,23 @@ public static partial class InstanceWindows
             .OrderBy(g => g.Name, NaturalComparer.Instance).ThenBy(g => g.Key, StringComparer.Ordinal).ToArray();
     }
 
+    public static bool HasWindow(ProcessIdentity[] members)
+    {
+        var pids = members.Select(p => (uint)p.Pid).ToHashSet(); bool found = false;
+        EnumWindows((window, _) => { if (!IsWindowVisible(window)) return true; GetWindowThreadProcessId(window, out uint pid); return !(found = pids.Contains(pid)); }, 0);
+        return found;
+    }
+    // Launchers that are alone and show no window; the service uses this to release a place after a game was closed.
+    public static string[] Windowless(InstanceBinding[] bindings)
+    {
+        var alone = bindings.Where(IdleLaunchers.Candidate).ToArray();
+        if (alone.Length == 0) return [];
+        var visible = new HashSet<uint>();
+        // A minimised window still counts; only a program with nothing to restore is windowless.
+        bool complete = EnumWindows((window, _) => { if (IsWindowVisible(window)) { GetWindowThreadProcessId(window, out uint pid); visible.Add(pid); } return true; }, 0);
+        return !complete ? [] : alone.Where(b => !b.Processes.Any(p => visible.Contains((uint)p.Pid))).Select(b => b.TargetKey).ToArray();
+    }
+
     // ---- colouring ----
     private static readonly object PaintGate = new();
     private static readonly Dictionary<nint, string> Painted = [];

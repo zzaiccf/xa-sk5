@@ -33,6 +33,10 @@ public sealed record InstanceBinding
     public bool SharedProxy { get; set; }
     public bool AutoManaged { get; set; }
     public bool AutoPaused { get; set; }
+    // A launcher left behind by a closed game: still proxied, but it takes no place on the node.
+    public bool Idle { get; set; }
+    // Every remaining child only shows the launcher's page; set by the service with Descendants.
+    public bool OnlyWebHelpers { get; set; }
     public string Name { get; set; } = "";
     public string Kind { get; set; } = "";
     public string Path { get; set; } = "";
@@ -92,6 +96,7 @@ public sealed record Snapshot(ProxyProfile[] Proxies, InstanceBinding[] Bindings
     public bool SupportsProcessHandoffs { get; init; }
     public bool SupportsBulkActions { get; init; }
     public bool SupportsProxyCapacities { get; init; }
+    public bool SupportsIdleLaunchers { get; init; }
     public bool SupportsSandboxInstances { get; init; }
     public bool SupportsSandboxExperience { get; init; }
     public bool SupportsSandboxSafety { get; init; }
@@ -184,6 +189,8 @@ public sealed record AutoProxyRule
     public bool IncludeChildren { get; init; }
     public int PerProxy { get; init; } = 1;
     public Dictionary<Guid, int> ProxyCapacities { get; init; } = [];
+    // Games beyond the available places stay blocked unless the user chose the computer's own network for them.
+    public bool OverflowToLocal { get; init; }
     public string ConsolePath { get; init; } = @"C:\LDPlayer\LDPlayer9\ldconsole.exe";
     public string EmulatorKind { get; init; } = "LDPlayer";
     public EmulatorAssignment[] EmulatorAssignments { get; init; } = [];

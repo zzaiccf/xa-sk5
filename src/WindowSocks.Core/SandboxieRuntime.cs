@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 
 namespace WindowSocks.Core;
 
@@ -10,6 +11,14 @@ public sealed class SandboxieRuntime : IDisposable
 {
     public static string InstallDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Sandboxie-Plus");
     public static bool Installed => File.Exists(Path.Combine(InstallDirectory, "SbieDll.dll")) && File.Exists(Path.Combine(InstallDirectory, "Start.exe"));
+    // Certain only when the driver, the service and the files are all gone; a half removed or stopped one may still hold programs.
+    public static bool Removed => !File.Exists(Path.Combine(InstallDirectory, "SbieDll.dll")) && !Registered("SbieDrv") && !Registered("SbieSvc");
+    private static bool Registered(string service)
+    {
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = machine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + service);
+        return key is not null;
+    }
     private readonly nint library;
     private readonly EnumProcesses enumerate;
     private readonly QueryProcess query;

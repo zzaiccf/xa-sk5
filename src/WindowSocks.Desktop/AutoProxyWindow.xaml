@@ -38,6 +38,7 @@
      <DataGridTextColumn Header="已分配" Binding="{Binding Used}" Width="75" IsReadOnly="True" ElementStyle="{StaticResource CellText}"/>
      <DataGridTemplateColumn Header="可分配數量" Width="110"><DataGridTemplateColumn.CellTemplate><DataTemplate><TextBox Text="{Binding CountText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="66" HorizontalAlignment="Left" VerticalAlignment="Center" Padding="6,4" TextAlignment="Center" ToolTip="0–10；降低數量會保留既有窗口 IP"/></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
     </DataGrid.Columns></DataGrid>
+    <CheckBox x:Name="OverflowToLocal" Content="名額用完時，讓多開的遊戲使用本機網路（會露出真實 IP）" Margin="0,12,0,0" ToolTip="未勾選：沒有名額的遊戲暫停連網並提醒，有空位後自動接上。勾選：直接用這台電腦的網路連線。"/>
     <TextBlock x:Name="CapacityHint" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,8,0,0"/>
    </StackPanel>
    <Grid x:Name="FixedLimitPanel" Margin="0,0,0,18"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions><StackPanel VerticalAlignment="Center"><TextBlock x:Name="LimitLabel" Text="依編號配置時，每個節點的實例數"/><TextBlock x:Name="LimitHint" Text="僅供快速配置；表格可逐列調整" Style="{StaticResource FieldLabel}" Margin="0,5,0,0"/></StackPanel><TextBox Grid.Column="1" x:Name="Limit" Text="1" TextAlignment="Center"/></Grid>

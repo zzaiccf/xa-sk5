@@ -14,7 +14,7 @@ public sealed partial class Controller
             if (request.Key == "vmware") vmwareRuntime = [];
             if (request.Key == "automatic") gameObserver.ResetRule(config.AutoProxy, config.GameGroups);
             ApplyRules(); store.Save(config);
-            automaticUnassigned.Clear();
+            automaticUnassigned.Clear(); overflow.Clear();
             if (request.Key == "vmware") vmwareError = "VMware 規則已刪除，代理已停止；原網路備份保留，可在進階設定回復。";
             if (request.Key == "automatic") autoStatus = "自動代理規則已刪除";
             Log("已刪除代理規則，其他規則及節點保留。");

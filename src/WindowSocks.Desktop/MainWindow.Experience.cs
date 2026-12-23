@@ -67,9 +67,9 @@ public partial class MainWindow
         for (int i = 0; i < directions.Length && i < ProxyGrid.Columns.Count; i++) ProxyGrid.Columns[i].SortDirection = directions[i];
     }
     private static string TargetSignature(TargetRow r) => string.Join("\u001f", r.Name, r.Proxy, r.Exit, r.State, r.Traffic, r.Protocols, r.ConnectedAt?.UtcTicks, r.Connections,
-        r.Members, r.AccountPort, r.EntryIp, r.InstanceDetail, r.Target.Running, r.Node?.Account, r.Node?.Profile.Port, r.Color);
+        r.Members, r.AccountPort, r.EntryIp, r.InstanceDetail, r.Target.Running, r.Node?.Account, r.Node?.Profile.Port, r.Color, r.Idle);
     private static string ProxySignature(ProxyRow r) => string.Join("\u001f", r.Profile.Name, r.Profile.Host, r.Profile.Port, r.Profile.Username, r.Expiration, r.Probe?.At.UtcTicks,
-        r.Probe?.CheckId, r.Probe?.UdpPending, r.Probe?.TcpExit, r.Probe?.UdpExit, r.Probe?.Location?.Label, r.Count, r.Owners, r.Probing, r.Queued, r.StaleAtBuild, r.Latency);
+        r.Probe?.CheckId, r.Probe?.UdpPending, r.Probe?.TcpExit, r.Probe?.UdpExit, r.Probe?.Location?.Label, r.Count, r.Owners, r.Probing, r.Queued, r.StaleAtBuild, r.Latency, r.Allocation.Label, r.Allocation.Detail);
 
     private static void SetLogText(TextBox box, string text)
     {
@@ -191,10 +191,12 @@ public partial class MainWindow
     // Only real failures alert: a window the user paused, or one assigned but not yet enabled,
     // is also reported as 已封鎖 by the service and must not turn the tray red.
     internal static bool IsFailureState(string state) =>
-        !state.Contains("暫停", StringComparison.Ordinal) && !state.Contains("UDP 異常", StringComparison.Ordinal) &&
+        WaitsForPlace(state) || !state.Contains("暫停", StringComparison.Ordinal) && !state.Contains("UDP 異常", StringComparison.Ordinal) &&
         (state.Contains("異常", StringComparison.Ordinal) || state.Contains("重複", StringComparison.Ordinal) || state.Contains("失敗", StringComparison.Ordinal) ||
          state.Contains("容量不足", StringComparison.Ordinal) || state.Contains("未就緒", StringComparison.Ordinal) || state.Contains("未通過", StringComparison.Ordinal) ||
          state.Contains("身分變更", StringComparison.Ordinal) || state.Contains("不可用", StringComparison.Ordinal));
+
+    internal static bool WaitsForPlace(string state) => state is "名額已滿 · 已封鎖" or "沒有節點 · 已封鎖";
 
     // Called after every render: tray icon/tooltip reflect health, and problems that start while
     // the window is in the background raise one Windows notification.
@@ -235,6 +237,10 @@ public partial class MainWindow
         else if (online && newlyBlocked.Length > 0) {
             title = "窗口代理受阻";
             message = string.Join("、", newlyBlocked.Take(3).Select(r => r.Name)) + (newlyBlocked.Length > 3 ? $" 等 {newlyBlocked.Length} 個窗口" : "") + " 已暫停連網，請檢查節點。";
+            if (newlyBlocked.FirstOrDefault(r => WaitsForPlace(r.State)) is { } waiting) {
+                title = waiting.State.StartsWith("名額", StringComparison.Ordinal) ? "節點名額已滿" : "沒有可用節點";
+                message = waiting.Name + " 沒有分配到節點，已暫停連網以免露出真實 IP。請增加可分配數量，或關閉不用的窗口。";
+            }
         }
         if (title is null || message is null) return;
         var now = DateTimeOffset.UtcNow;

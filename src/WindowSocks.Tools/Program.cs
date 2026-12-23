@@ -23,7 +23,10 @@ switch (args[0])
         catch (Exception ex) { Console.Error.WriteLine(ex.Message); Environment.ExitCode = 1; }
         break;
     case "sandbox-broker":
-        using (var runtime = new SandboxieRuntime()) {
+        SandboxieRuntime opened;
+        try { opened = new SandboxieRuntime(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Console.Error.WriteLine(ex.Message); Environment.ExitCode = 1; break; }
+        using (var runtime = opened) {
             while (await Console.In.ReadLineAsync() is { } requestLine) {
                 if (requestLine.Length > PipeTransport.Limit) break;
                 Reply reply;Guid requestId=Guid.Empty;

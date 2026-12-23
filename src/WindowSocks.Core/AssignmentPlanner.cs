@@ -44,8 +44,9 @@ public static class AssignmentPlanner
                 Name = t.Name, Kind = t.Kind, Path = t.Path, Index = t.Index, Processes = t.Processes.ToArray(), Enabled = false,
                 EmulatorProcessPath = t.EmulatorProcessPath, EmulatorCommandHash = t.EmulatorCommandHash });
         }
-        if (result.Count > 10) throw new InvalidOperationException("目前最多同時管理 10 個目標；請先解除不使用的綁定。");
-        foreach (var group in result.GroupBy(b => b.ProxyId))
+        if (result.Count(b => !b.Idle) > 10) throw new InvalidOperationException("目前最多同時管理 10 個目標；請先解除不使用的綁定。");
+        // Sandboxes that follow the global proxy hold no node; they never compete for one.
+        foreach (var group in result.Where(b => b.ProxyId != Guid.Empty).GroupBy(b => b.ProxyId))
             if (group.Count() > 1 && group.Any(b => !b.SharedProxy)) throw new InvalidOperationException("此代理仍有獨占綁定，請將相關目標一起選入共用分配，或先解除該綁定。");
         if (result.SelectMany(b => b.Processes.Select(p => (p, b.TargetKey))).GroupBy(x => x.p).Any(g => g.Select(x => x.TargetKey).Distinct().Count() > 1))
             throw new InvalidOperationException("同一程序的多個窗口只需分配一次；重複程序不能建立不同綁定。");

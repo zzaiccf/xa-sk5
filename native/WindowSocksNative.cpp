@@ -110,6 +110,7 @@ struct Flow {
     // The process whose rule this flow follows: itself, or the bound parent a short-lived child inherits from.
     // Traffic is counted there, so a launcher's children never vanish from the binding's totals when they exit.
     uint32_t ownerPid=0;uint64_t ownerBirth=0;
+    bool relayed=false; // opened by a launcher for a game: follows the owner's rule, not the launcher's
     std::atomic<SOCKET> client{INVALID_SOCKET}, upstream{INVALID_SOCKET}, datagram{INVALID_SOCKET};
     std::atomic<bool> alive{true}, connected{false}; std::atomic<uint64_t> last{0},closedAt{0};
     std::atomic<uint64_t> sent{0},received{0};
@@ -267,26 +268,40 @@ static void rareEvent(std::atomic<uint64_t>& previous,const char* phase){
 static uint16_t be16(const uint8_t* p) { return (uint16_t)((p[0]<<8)|p[1]); }
 static void put16(uint8_t* p,uint16_t x) { p[0]=(uint8_t)(x>>8);p[1]=(uint8_t)x; }
 static uint32_t word(const uint8_t* p) { uint32_t x;memcpy(&x,p,4);return x; }
+struct ProcessHandles { // Keeps the actual process object of programs that send traffic, not a timed PID result.
+    struct Item { HANDLE process;uint64_t used; };
+    std::mutex mutex;std::map<uint32_t,Item> items;uint64_t swept=0;
+    ~ProcessHandles(){for(auto& [id,item]:items)CloseHandle(item.process);}
+};
+static ProcessHandles processHandles;
+static uint64_t runningSince(HANDLE process) { // 0 once the process has ended.
+    FILETIME c,e,k,u;if(!GetProcessTimes(process,&c,&e,&k,&u)||e.dwHighDateTime||e.dwLowDateTime)return 0;
+    return ((uint64_t)c.dwHighDateTime<<32)|c.dwLowDateTime;
+}
+// Checking the exit time on every use prevents PID reuse while avoiding OpenProcess/CloseHandle per packet.
 static uint64_t created(uint32_t pid) {
     if(!pid||pid==UINT32_MAX)return 0;
-    // Keep the actual process object, not a timed PID result. Checking its exit time
-    // on every use prevents PID reuse while avoiding OpenProcess/CloseHandle per packet.
-    struct Handles {
-        std::mutex mutex;std::map<uint32_t,HANDLE> items;
-        ~Handles(){for(auto& [id,p]:items)CloseHandle(p);}
-    };
-    static Handles cache;std::lock_guard lk(cache.mutex);
-    auto it=cache.items.find(pid);FILETIME c,e,k,u;
-    if(it!=cache.items.end()) {
-        if(GetProcessTimes(it->second,&c,&e,&k,&u)&&!e.dwHighDateTime&&!e.dwLowDateTime)
-            return ((uint64_t)c.dwHighDateTime<<32)|c.dwLowDateTime;
-        CloseHandle(it->second);cache.items.erase(it);
+    std::lock_guard lk(processHandles.mutex);auto& items=processHandles.items;uint64_t now=GetTickCount64();
+    if(auto it=items.find(pid);it!=items.end()) {
+        if(uint64_t birth=runningSince(it->second.process)){it->second.used=now;return birth;}
+        CloseHandle(it->second.process);items.erase(it);
     }
     HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!p)return 0;
-    if(!GetProcessTimes(p,&c,&e,&k,&u)||e.dwHighDateTime||e.dwLowDateTime){CloseHandle(p);return 0;}
-    if(cache.items.size()>=4096){auto first=cache.items.begin();CloseHandle(first->second);cache.items.erase(first);}
-    cache.items[pid]=p;
-    return ((uint64_t)c.dwHighDateTime<<32)|c.dwLowDateTime;
+    uint64_t birth=runningSince(p);if(!birth){CloseHandle(p);return 0;}
+    if(items.size()>=4096){auto first=items.begin();CloseHandle(first->second.process);items.erase(first);}
+    items[pid]={p,now};
+    return birth;
+}
+// For lists and regular checks: looks without holding on. A handle that is kept keeps an ended program in Windows' list,
+// and keeps the copy Windows makes of a crashed game (it has no thread, so it never ends by itself) for good.
+static uint64_t birthOf(uint32_t pid) {
+    HANDLE p=pid&&pid!=UINT32_MAX?OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid):nullptr;if(!p)return 0;
+    uint64_t birth=runningSince(p);CloseHandle(p);return birth;
+}
+static void releaseUnusedProcesses() {
+    std::lock_guard lk(processHandles.mutex);uint64_t now=GetTickCount64();if(now-processHandles.swept<5000)return;processHandles.swept=now;
+    for(auto it=processHandles.items.begin();it!=processHandles.items.end();)
+        if(now-it->second.used>30000||!runningSince(it->second.process)){CloseHandle(it->second.process);it=processHandles.items.erase(it);}else ++it;
 }
 static void updateProcessJobs() { // stateMutex is held exclusively.
     for(const auto& r:rules)if(r.reserved&4){auto it=processJobs.find({r.pid,r.created});if(it!=processJobs.end()){CloseHandle(it->second);processJobs.erase(it);}}
@@ -318,7 +333,7 @@ static std::vector<std::pair<uint32_t,uint64_t>> jobMembers(uint32_t pid,uint64_
     std::vector<uint8_t> data(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST)+sizeof(ULONG_PTR)*1024);
     if(!QueryInformationJobObject(it->second,JobObjectBasicProcessIdList,data.data(),(DWORD)data.size(),nullptr))return result;
     auto* list=reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(data.data());
-    for(DWORD i=0;i<list->NumberOfProcessIdsInList;i++){uint32_t child=(uint32_t)list->ProcessIdList[i];uint64_t childBirth=created(child);if(child!=pid&&childBirth)result.emplace_back(child,childBirth);}
+    for(DWORD i=0;i<list->NumberOfProcessIdsInList;i++){uint32_t child=(uint32_t)list->ProcessIdList[i];uint64_t childBirth=birthOf(child);if(child!=pid&&childBirth)result.emplace_back(child,childBirth);}
     return result;
 }
 static bool guarded(uint32_t pid) {
@@ -522,9 +537,15 @@ API int Core_SetDirectDnsDomains(const wchar_t* domains) {
     std::unique_lock lk(stateMutex);directDnsDomains=std::move(next);return 1;
 }
 API int Core_DirectDnsForTest(const uint8_t* packet,uint32_t length){return directDnsQuery(packet,length)?1:0;}
+static bool gameStillUses(const Flow& f) {
+    if(created(f.ownerPid)==f.ownerBirth){RouteRule r{};return policyAction(f.ownerPid,f.ownerBirth,false,r)==1&&!(r.reserved&2)&&r.proxy==f.rule.proxy;}
+    // The game was closed: the launcher finishes what it still has to send, on the same node.
+    std::shared_lock lk(stateMutex);return profiles.find(f.rule.proxy)!=profiles.end();
+}
 static bool stillBound(const Flow& f) {
     if(f.gatewayInterface)return gatewayStillBound(f);
     uint64_t birth=created(f.rule.pid);if(!birth||birth!=f.rule.created)return false;
+    if(f.relayed)return gameStillUses(f);
     RouteRule r{};if(policyAction(f.rule.pid,birth,false,r,f.key.sp)!=1||r.proxy!=f.rule.proxy)return false;
     std::shared_lock lk(stateMutex);return !(r.reserved&2)||!globalBypassLan||f.key.dp==53||!lan4(f.key.dst);
 }
@@ -611,6 +632,72 @@ static uint32_t owner6(const uint8_t* packet,int offset,uint8_t protocol,OwnerBa
     if(udp){auto*t=(const MIB_UDP6TABLE_OWNER_PID*)b;for(DWORD i=0;i<t->dwNumEntries;i++){auto&r=t->table[i];if(ntohs((u_short)r.dwLocalPort)==port&&(!memcmp(r.ucLocalAddr,packet+8,16)||!memcmp(r.ucLocalAddr,zero,16))){if(pid&&pid!=r.dwOwningPid)return UINT32_MAX;pid=r.dwOwningPid;}}}
     else {auto*t=(const MIB_TCP6TABLE_OWNER_PID*)b;for(DWORD i=0;i<t->dwNumEntries;i++){auto&r=t->table[i];if(ntohs((u_short)r.dwLocalPort)==port&&ntohs((u_short)r.dwRemotePort)==be16(packet+offset+2)&&!memcmp(r.ucLocalAddr,packet+8,16)&&!memcmp(r.ucRemoteAddr,packet+24,16)){if(pid&&pid!=r.dwOwningPid)return UINT32_MAX;pid=r.dwOwningPid;}}}
     return pid;
+}
+// Some launchers carry the connections of every game started later: the game connects to 127.x:P and the launcher
+// that was opened first dials the server's port P for it. Such a connection belongs to the game, so it follows the
+// game's rule. Following the launcher's would put all games on one node and let a blocked game online.
+struct RelayClient { Key key;uint32_t pid=0;uint64_t since=0; };
+static std::mutex relayClaimMutex;
+struct RelayClaim { uint32_t relay;RelayClient client; };
+static std::map<Key,RelayClaim> relayClaims; // the launcher's connection to the server -> the game's connection to the launcher
+static bool sameKey(const Key& a,const Key& b){return !(a<b)&&!(b<a);}
+constexpr uint64_t relayBurst=250*10000ull,relayRecent=30*10000000ull; // FILETIME units
+static bool loopback4(uint32_t address){return (ntohl(address)>>24)==127;}
+static bool relayClient(const Key& key,uint32_t relay,bool managed,OwnerBatch& owners,RelayClient& found) {
+    // Nearly every connection ends here: the process accepted nothing from this computer on that port number.
+    auto* known=(const MIB_TCPTABLE_OWNER_PID*)owners.get(false,false);if(!known)return false;
+    bool accepted=false;for(DWORD i=0;i<known->dwNumEntries&&!accepted;i++){auto& r=known->table[i];
+        accepted=r.dwOwningPid==relay&&ntohs((u_short)r.dwLocalPort)==key.dp&&loopback4(r.dwRemoteAddr)&&r.dwState==MIB_TCP_STATE_ESTAB;}
+    if(!accepted)return false;
+    // Only this table says when each connection was opened.
+    DWORD size=0;std::vector<uint8_t> data;DWORD rc=GetExtendedTcpTable(nullptr,&size,FALSE,AF_INET,TCP_TABLE_OWNER_MODULE_ALL,0);
+    for(int i=0;i<3&&rc==ERROR_INSUFFICIENT_BUFFER;i++){data.resize((size_t)size+4096);size=(DWORD)data.size();rc=GetExtendedTcpTable(data.data(),&size,FALSE,AF_INET,TCP_TABLE_OWNER_MODULE_ALL,0);}
+    if(rc!=NO_ERROR||data.empty())return false;
+    auto* table=(const MIB_TCPTABLE_OWNER_MODULE*)data.data();std::map<Key,const MIB_TCPROW_OWNER_MODULE*> rows;std::vector<RelayClient> clients,upstreams;
+    for(DWORD i=0;i<table->dwNumEntries;i++){auto& r=table->table[i];if(r.dwState!=MIB_TCP_STATE_LISTEN)rows[{r.dwLocalAddr,r.dwRemoteAddr,ntohs((u_short)r.dwLocalPort),ntohs((u_short)r.dwRemotePort),6}]=&r;}
+    for(const auto& [k,r]:rows) {
+        if(r->dwOwningPid!=relay)continue;
+        if(k.sp==key.dp&&loopback4(k.dst)&&r->dwState==MIB_TCP_STATE_ESTAB) {
+            auto peer=rows.find({k.dst,k.src,k.dp,k.sp,6});
+            if(peer!=rows.end()&&peer->second->dwOwningPid&&peer->second->dwOwningPid!=relay)
+                clients.push_back({peer->first,peer->second->dwOwningPid,(uint64_t)peer->second->liCreateTimestamp.QuadPart});
+        } else if(k.dp==key.dp&&!loopback4(k.dst)&&(r->dwState==MIB_TCP_STATE_SYN_SENT||r->dwState==MIB_TCP_STATE_ESTAB))
+            upstreams.push_back({k,relay,(uint64_t)r->liCreateTimestamp.QuadPart});
+    }
+    auto older=[](const RelayClient& a,const RelayClient& b){return std::tie(a.since,a.key)<std::tie(b.since,b.key);};
+    std::sort(clients.begin(),clients.end(),older);std::sort(upstreams.begin(),upstreams.end(),older);
+    std::lock_guard lk(relayClaimMutex);
+    // A game that lost its server connection may get a new one: only a claim with both ends open counts.
+    auto open=[](const std::vector<RelayClient>& list,const Key& k,uint32_t pid){return std::any_of(list.begin(),list.end(),[&](const auto& c){return c.pid==pid&&sameKey(c.key,k);});};
+    std::erase_if(relayClaims,[&](const auto& c){return c.second.relay==relay&&c.first.dp==key.dp&&!(open(upstreams,c.first,relay)&&open(clients,c.second.client.key,c.second.client.pid));});
+    std::erase_if(clients,[&](const auto& c){return std::any_of(relayClaims.begin(),relayClaims.end(),[&](const auto& claim){return sameKey(claim.second.client.key,c.key);});});
+    // In the order they were opened, so that two games starting together are not mixed up. Right after a game connects
+    // the launcher dials; otherwise the connection is for the game that connected last.
+    for(const auto& up:upstreams) {
+        if(clients.empty())break;
+        if(relayClaims.count(up.key))continue;
+        const bool wanted=sameKey(up.key,key);
+        auto end=std::find_if(clients.begin(),clients.end(),[&](const auto& c){return c.since>up.since;});if(end==clients.begin())continue;
+        auto pick=std::find_if(clients.begin(),end,[&](const auto& c){return up.since-c.since<=relayBurst;});
+        if(pick==end){if(!wanted)continue;pick=end-1;if(!managed&&up.since-pick->since>relayRecent)continue;}
+        relayClaims[up.key]={relay,*pick};clients.erase(pick);
+    }
+    auto claim=relayClaims.find(key);if(claim==relayClaims.end())return false;
+    found=claim->second.client;return true;
+}
+// Replaces the decision for a connection that `pid` opens for a program with a rule of its own.
+static bool followRelayedClient(const Key& key,uint32_t pid,int& action,RouteRule& rule,OwnerBatch& owners) {
+    if(action==3||loopback4(key.dst))return false; // Programs that must stay direct are never moved.
+    {std::shared_lock lk(stateMutex);if(rules.empty())return false;}
+    RelayClient client;if(!relayClient(key,pid,action&&!(rule.reserved&2),owners,client))return false;
+    const auto own=routeOwner;RouteRule theirs{};const uint64_t birth=created(client.pid);
+    const int decided=birth?policyAction(client.pid,birth,false,theirs):0;
+    if((decided!=1&&decided!=2)||(theirs.reserved&2)){routeOwner=own;return false;} // No rule of its own: the launcher's applies.
+    // Counted for the game itself: the launcher that started it may be gone in a moment, and with it its row's figures.
+    routeOwner={client.pid,birth};action=decided;rule=theirs;rule.pid=pid;rule.created=created(pid);return true;
+}
+static void forgetClosedRelays(const std::set<Key>& open) {
+    std::lock_guard lk(relayClaimMutex);std::erase_if(relayClaims,[&](const auto& claim){return !open.count(claim.first);});
 }
 static void checksums(std::span<uint8_t> p,WINDIVERT_ADDRESS& address,bool modified) {
     if(modified||((p[0]>>4)==4&&!address.IPChecksum)||(!address.TCPChecksum&&!address.UDPChecksum))
@@ -985,6 +1072,7 @@ static void prune(uint64_t now=GetTickCount64()) {
             }
         }
     }
+    if(tableValid)forgetClosedRelays(tcpSockets);
     std::vector<std::shared_ptr<Flow>> snapshot;
     {std::lock_guard lk(flowMutex);for(auto& [key,f]:flows)snapshot.push_back(f);}
     for(auto& f:snapshot) {
@@ -1125,6 +1213,7 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
     if(!pid)return false;
     if(pid==GetCurrentProcessId()){pass();return true;}
     RouteRule rule{};int action=policyAction(pid,created(pid),false,rule,key.sp);
+    const bool relayed=freshTcp&&pid!=UINT32_MAX&&followRelayedClient(key,pid,action,rule,owners);
     if((rule.reserved&2)&&globalLanBypass(p.data(),p.size())){pass();return true;}
     if((rule.reserved&2)&&directDnsQuery(p.data(),p.size())){pass();return true;}
     if(pid==UINT32_MAX){count(pid,0,0,length);return true;}
@@ -1145,7 +1234,7 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
         refused=!f&&!unrelayable&&stopping.load(); // Core_Stop is draining relays
         capped=!f&&!unrelayable&&!refused&&(liveFlowCount.load()>=maxLiveFlows||workers>=maxWorkers);
         if(!f&&!unrelayable&&!capped&&!refused){
-            f=std::make_shared<Flow>();f->key=key;f->rule=rule;f->address=addr;f->socketCreated=socketBirth;
+            f=std::make_shared<Flow>();f->key=key;f->rule=rule;f->address=addr;f->socketCreated=socketBirth;f->relayed=relayed;
             if(routeOwner.first&&routeOwner.second){f->ownerPid=routeOwner.first;f->ownerBirth=routeOwner.second;}
             if(protocol==6){f->relay=listenPort;for(unsigned n=0;n<40000;n++){if(++nextAlias>60000)nextAlias=20000;if(!aliases.count(nextAlias)&&!aliasRetired(nextAlias)){f->alias=nextAlias;break;}}if(!f->alias)return true;aliases[f->alias]=f;}
             else f->wake=CreateEventW(nullptr,TRUE,FALSE,nullptr); // UDP doorbell; without it the worker polls every 20 ms
@@ -1281,7 +1370,7 @@ static int replacePolicy(const RouteRule* entries,uint32_t countRules,const wcha
         remoteImages=std::move(nextImages);globalBypassRemote=bypassRemote!=0;rdpPid=nextRdpPid;rdpCreated=nextRdpCreated;rdpPort=nextRdpPort;
         for(auto it=descendants.begin();it!=descendants.end();) {
             bool keep=std::any_of(rules.begin(),rules.end(),[&](const auto&r){return r.pid==it->second.first&&r.created==it->second.second&&(r.reserved&1);});
-            if(!keep||created(it->first.first)!=it->first.second)it=descendants.erase(it);else ++it;
+            if(!keep||birthOf(it->first.first)!=it->first.second)it=descendants.erase(it);else ++it;
         }
         bumpPolicy();
     }
@@ -1293,10 +1382,10 @@ API int Core_ReplacePolicy(const RouteRule* entries,uint32_t countRules,const wc
 API int Core_ReplacePolicyEx(const RouteRule* entries,uint32_t countRules,const wchar_t* paths,uint32_t proxy,uint32_t state,uint32_t bypassLan){return replacePolicy(entries,countRules,paths,true,proxy,state,bypassLan);}
 API int Core_ReplacePolicyEx2(const RouteRule* entries,uint32_t countRules,const wchar_t* paths,uint32_t proxy,uint32_t state,uint32_t bypassLan,uint32_t bypassRemote,const wchar_t* images,uint32_t remotePid,uint64_t remoteCreated,uint32_t remotePort){return replacePolicy(entries,countRules,paths,true,proxy,state,bypassLan,bypassRemote,images,remotePid,remoteCreated,remotePort);}
 API uint32_t Core_GetDescendants(uint32_t pid,uint64_t birth,RouteRule* output,uint32_t capacity){
-    if(!output||!capacity)return 0;capacity=(std::min)(capacity,1024u);std::unique_lock lk(stateMutex);uint32_t n=0;
+    if(!output||!capacity)return 0;releaseUnusedProcesses();capacity=(std::min)(capacity,1024u);std::unique_lock lk(stateMutex);uint32_t n=0;
     bool followed=std::any_of(rules.begin(),rules.end(),[&](const auto&r){return r.pid==pid&&r.created==birth&&(r.reserved&1);});
     if(followed)for(const auto& child:jobMembers(pid,birth))if(descendants.size()<4096)descendants.try_emplace(child,std::make_pair(pid,birth));
-    for(const auto& [child,parent]:descendants)if(parent==std::make_pair(pid,birth)&&created(child.first)==child.second&&n<capacity)output[n++]={child.first,0,child.second,0,0};return n;
+    for(const auto& [child,parent]:descendants)if(parent==std::make_pair(pid,birth)&&birthOf(child.first)==child.second&&n<capacity)output[n++]={child.first,0,child.second,0,0};return n;
 }
 API int Core_ProcessHandoffMode(uint32_t pid,uint64_t birth){std::shared_lock lk(stateMutex);return processJobs.find({pid,birth})!=processJobs.end()?2:processLifetimes.find({pid,birth})!=processLifetimes.end()?1:0;}
 API int Core_SetOwner(const wchar_t* sid){PSID parsed=nullptr;if(!ConvertStringSidToSidW(sid,&parsed))return 0;DWORD size=GetLengthSid(parsed);std::unique_lock lk(stateMutex);ownerSid.assign((uint8_t*)parsed,(uint8_t*)parsed+size);unrelatedProcesses.clear();guardResults.clear();bumpPolicy();LocalFree(parsed);return 1;}
@@ -1396,6 +1485,10 @@ API int Core_Start(const wchar_t* libraryPath) {
     auto safe=[](auto task,bool capture=false){return std::thread([task,capture](){try{task();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;if(capture)markCaptureFailed();}});};
     startTelemetry();active=true;captureThread=safe(captureLoop,true);startAcceptThread();pruneThread=safe(pruneLoop);retryThread=safe(retryLoop);lifecycleEvent("started");return 1;
 }
+// The service may have to end while the core still blocks, when a sandbox cannot be closed. Windows has ended these
+// threads by then; destroying them as still running would turn that exit into a crash. Declared after all of them.
+struct ThreadsAtExit { ~ThreadsAtExit(){for(auto* t:{&captureThread,&acceptThread,&pruneThread,&retryThread,&gatewayForwardThread,&gatewayInboundThread})if(t->joinable())t->detach();} };
+static ThreadsAtExit threadsAtExit;
 API void Core_Stop() {
     if(DWORD error=sandboxFirewall::withdraw()){lastError=error;return;}
     lifecycleEvent("stop-requested");

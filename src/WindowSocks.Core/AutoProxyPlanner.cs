@@ -58,7 +58,7 @@ public static class AutoProxyPlanner
         ProxyCapacity.Validate(perProxy, capacities ?? new Dictionary<Guid, int>());
         var bindings = current.ToArray(); var skip = excluded.Concat(bindings.Select(b => b.TargetKey)).ToHashSet(StringComparer.Ordinal);
         var usedProcesses = bindings.SelectMany(b => b.Processes.Concat(b.IncludeChildren ? b.Descendants : [])).ToHashSet();
-        var occupied=new ProxyOwnershipLedger(bindings.Concat((reservations??[]).Select(e=>e with{SharedProxy=false}))).Entries;
+        var occupied=new ProxyOwnershipLedger(bindings.Where(b=>!b.Idle).Concat((reservations??[]).Select(e=>e with{SharedProxy=false}))).Entries;
         var counts = occupied.GroupBy(b => b.ProxyId).ToDictionary(g => g.Key, g => g.Count());
         var exclusive = occupied.Where(b => !b.SharedProxy).Select(b => b.ProxyId).ToHashSet();
         var pool = profiles.Select(p => p.Id).Distinct().Where(id => !exclusive.Contains(id)).ToArray();
@@ -67,7 +67,7 @@ public static class AutoProxyPlanner
             ? candidates.Where(t => t.Running && t.Processes.Length > 0).OrderBy(t => t.Processes.Min(p => p.CreatedFileTime)).ThenBy(t => t.Key, StringComparer.Ordinal)
             : candidates.OrderBy(t => t.Kind).ThenBy(t => t.Index).ThenBy(t => t.Processes.FirstOrDefault().CreatedFileTime).ThenBy(t => t.Key, StringComparer.Ordinal);
         foreach (var target in ordered) {
-            if (bindings.Length + items.Count >= 10) break;
+            if (bindings.Count(b => !b.Idle) + items.Count >= 10) break;
             if (skip.Contains(target.Key) || target.Processes.Any(usedProcesses.Contains)) continue;
             var proxy = pool.FirstOrDefault(id => counts.GetValueOrDefault(id) < ProxyCapacity.For(id, perProxy, capacities));
             if (proxy == Guid.Empty) break;

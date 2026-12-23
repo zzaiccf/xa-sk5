@@ -51,10 +51,10 @@ public partial class AutoProxyWindow : Window
         InitializeComponent(); MappingGrid.ItemsSource = mappings;
         WindowFit.Attach(this);
         HighContrastFallback.Note(ModeNoteBorder, ModeNote); HighContrastFallback.Note(ScopeWarning, ScopeWarningText); HighContrastFallback.Text(Error);
-        CapacityGrid.ItemsSource = capacities;
+        CapacityGrid.ItemsSource = capacities; OverflowToLocal.IsChecked = rule.OverflowToLocal;
         foreach (var profile in this.profiles)
             capacities.Add(new(profile.Id, ProxyNodeDisplay.PickerLabelFor(profile, probes),
-                ProxyCapacity.For(profile.Id, rule.PerProxy, rule.ProxyCapacities), bindings?.Count(b => b.ProxyId == profile.Id) ?? 0));
+                ProxyCapacity.For(profile.Id, rule.PerProxy, rule.ProxyCapacities), bindings?.Count(b => b.ProxyId == profile.Id && !b.Idle) ?? 0));
         CapacityHint.Text = $"未個別設定的節點預設 {rule.PerProxy} 個；0＝不再分配新窗口。降低數量會保留既有窗口 IP，待名額釋放後再分配。目前最多同時管理 10 個窗口。";
         PoolSummary.Text = $"{proxyCount} 個節點 · 儲存後依規則分配 IP。只能有一條自動規則，儲存會取代目前規則。";
         foreach (var item in rule.EmulatorAssignments) {
@@ -140,6 +140,8 @@ public partial class AutoProxyWindow : Window
         if (FixedActions is not null) FixedActions.Visibility = fixedMode ? Visibility.Visible : Visibility.Collapsed;
         if (FixedMappingPanel is not null) FixedMappingPanel.Visibility = fixedMode ? Visibility.Visible : Visibility.Collapsed;
         if (FixedLimitPanel is not null) FixedLimitPanel.Visibility = Mode.SelectedIndex == 0 && fixedMode ? Visibility.Visible : Visibility.Collapsed;
+        // Emulators and paired games always wait for a place; only the plain program rule offers the choice.
+        if (OverflowToLocal is not null) OverflowToLocal.Visibility = Mode.SelectedIndex == 1 && !paired ? Visibility.Visible : Visibility.Collapsed;
         if (LineCapacityPanel is not null) LineCapacityPanel.Visibility = Mode.SelectedIndex == 0 && fixedMode ? Visibility.Collapsed : Visibility.Visible;
         PatternLabel.Text = paired ? "登入器完整路徑" : "登入器或程式";
         string target = ProgramRuleInput.Normalize(Pattern.Text);
@@ -277,7 +279,7 @@ public partial class AutoProxyWindow : Window
                         throw new InvalidOperationException($"節點「{row.Label}」的可分配數量請填 0–10。");
                     if (capacity != count) counts.Add(row.ProxyId, capacity);
                 }
-                rule = rule with { ProxyCapacities = counts };
+                rule = rule with { ProxyCapacities = counts, OverflowToLocal = rule.Kind == "Process" && OverflowToLocal.IsChecked == true };
             }
             AutoProxyPlanner.Validate(rule);
             int paused = PausedBySaving(rule);

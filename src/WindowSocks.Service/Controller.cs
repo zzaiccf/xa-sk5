@@ -54,6 +54,15 @@ public sealed partial class Controller : IDisposable
     private string autoStatus = "尚未啟用自動分配";
     private readonly GameGroupObserver gameObserver;
     private readonly ProcessHandoffGrace processHandoffGrace = new();
+    private readonly ProcessLineage lineage;
+    private readonly ProcessStartTrace? startTrace;
+    private readonly System.Threading.Channels.Channel<bool> launcherStarted = System.Threading.Channels.Channel.CreateBounded<bool>(new System.Threading.Channels.BoundedChannelOptions(1) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropWrite });
+    // Completes when a program of the automatic rule starts, so it is assigned at once instead of on the next check.
+    public Task LauncherStarted(CancellationToken ct) => launcherStarted.Reader.ReadAsync(ct).AsTask();
+    // Games of the automatic rule without a free place, followed like assigned ones: the launcher may exit and leave the game.
+    private readonly Dictionary<string, InstanceBinding> overflow = new(StringComparer.Ordinal);
+    private readonly Dictionary<ProcessIdentity, bool> webHelpers = [];
+    private readonly Dictionary<string, DateTimeOffset> gamesEnded = new(StringComparer.Ordinal), windowless = new(StringComparer.Ordinal);
     private readonly Func<DateTimeOffset> handoffClock;
     private readonly SingleFlightQuery<VmwareDiscovered[]> vmwareInventory;
     private string gameWarning = "";
@@ -76,14 +85,20 @@ public sealed partial class Controller : IDisposable
     private readonly Func<ProxyProfile, bool, CancellationToken, Task<ProbeResult>> measureTcp;
     private readonly Func<ProxyProfile, ProbeResult, bool, CancellationToken, Task<ProbeResult>> supplementProxy;
 
-    public Controller() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "WindowSocks"),sandboxFirewall:new NativeSandboxFirewall()) { }
+    public Controller() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "WindowSocks"),sandboxFirewall:new NativeSandboxFirewall(),recordProcessStarts:true) { }
     public Controller(string configurationDirectory, Func<ProxyProfile, bool, CancellationToken, Task<ProbeResult>>? measureProxy = null,
         Func<ProxyProfile, bool, CancellationToken, Task<ProbeResult>>? measureTcp = null,
         Func<ProxyProfile, ProbeResult, bool, CancellationToken, Task<ProbeResult>>? supplementProxy = null,
         Func<DateTimeOffset>? handoffClock = null, Func<VmwareDiscovered[]>? discoverVmware = null, ISandboxRuntime? sandboxRuntime = null, IEngineLifecycle? engineLifecycle = null, ISandboxFirewall? sandboxFirewall = null,
         Func<IEnumerable<SandboxInstanceProfile>,string[]>? discoverSandboxImages = null,
-        Func<DateTimeOffset>? healthClock = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolveHost = null)
+        Func<DateTimeOffset>? healthClock = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolveHost = null,
+        ProcessLineage? processLineage = null, bool recordProcessStarts = false)
     {
+        lineage = processLineage ?? new();
+        lineage.Started = name => {
+            if (config is { AutoProxy: { Enabled: true, Kind: "Process" } rule } && name.Equals(Path.GetFileName(rule.Pattern), StringComparison.OrdinalIgnoreCase)) launcherStarted.Writer.TryWrite(true);
+        };
+        if (recordProcessStarts) startTrace = new(lineage);
         this.handoffClock = handoffClock ?? (() => DateTimeOffset.UtcNow);
         // Health intervals use a monotonic clock that still advances during sleep (GetTickCount64), so NTP or RTC
         // jumps can never push timestamps into the future and leave failures uncounted.
@@ -115,6 +130,7 @@ public sealed partial class Controller : IDisposable
         // Restart is deliberately blocked until targets and upstreams are revalidated.
         config.AutoProxy = ProcessHandoffPolicy.Automatic(config.AutoProxy);
         foreach (var binding in config.Bindings.Where(b => b.AutoManaged && b.Kind == "Process")) binding.IncludeChildren = true;
+        foreach (var binding in config.Bindings) binding.Idle = binding.OnlyWebHelpers = false;
         ConfigureProxies();
         ReconcileGlobalExpiry();
         InitializeBrowserRoot();
@@ -124,6 +140,7 @@ public sealed partial class Controller : IDisposable
             try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; }
         } else if (!EngineNeeded) engineError = EngineIdleText;
         Log("背景服務啟動；等待程序身分及代理檢測。");
+        if (startTrace is { Running: false }) Log(startTrace.Error + "登入器重新啟動自己時，可能無法自動合併成同一組。");
         PublishSnapshot();
         if(!sandboxFirewallReady)sandboxInitialization=Task.Run(()=>InitializeSandboxFirewallAsync(supplementalLifetime.Token));
     }
@@ -261,6 +278,7 @@ public sealed partial class Controller : IDisposable
                     var binding = Json.Read<BindRequest>(cmd.Data); Bind(binding.TargetKey, binding.ProxyId); return Reply.Success(true);
                 case "bindBatch":
                     BindBatch(Json.Read<BatchBindRequest>(cmd.Data)); return Reply.Success(true);
+                case "reportWindowless": ReportWindowless(Json.Read<string[]>(cmd.Data)); return Reply.Success(true);
                 case "setAutoProxy":
                     SetAutoProxy(Json.Read<AutoProxyRule>(cmd.Data)); return Reply.Success(true);
                 case "setGlobalProxy":
@@ -491,7 +509,7 @@ public sealed partial class Controller : IDisposable
             if (changedScope) { binding.AutoManaged = false; binding.Enabled = false; binding.AutoPaused = true; }
             else binding.Enabled = rule.Enabled && !binding.AutoPaused;
         }
-        if (changedScope) { config.AutoExcludedTargets.Clear(); config.AutoExcludedDescendants.Clear(); }
+        if (changedScope) { config.AutoExcludedTargets.Clear(); config.AutoExcludedDescendants.Clear(); overflow.Clear(); }
         automaticUnassigned.Clear();
         config.AutoProxy = rule; ApplyRules(); store.Save(config);
         gameObserver.SetRule(rule);
@@ -554,10 +572,14 @@ public sealed partial class Controller : IDisposable
     {
         // Remember observed descendants for their entire lifetime, even after the root exits or the service restarts.
         int removed = config.AutoExcludedDescendants.RemoveAll(p => LdPlayer.Identity(p.Pid) != p);
-        var roots = AutoProxyPlanner.Roots(candidates, ProcessCatalog.Parents(), LdPlayer.Identity);
+        // A program whose starter is not known yet stays quarantined by the startup guard for this pass.
+        var now = handoffClock();
+        candidates = candidates.Where(t => config.Bindings.Any(b => b.TargetKey == t.Key) || !t.Processes.Any(p => lineage.Pending(p, now))).ToArray();
+        var matched = candidates.SelectMany(t => t.Processes).ToHashSet();
+        var roots = AutoProxyPlanner.Roots(candidates, ProcessCatalog.Parents(), LdPlayer.Identity).Where(t => !t.Processes.Any(p => lineage.StartedBy(p, matched))).ToArray();
         var rootKeys = roots.Select(t => t.Key).ToHashSet(StringComparer.Ordinal);
         var known = config.AutoExcludedDescendants.ToHashSet();
-        foreach (var child in config.Bindings.Where(b => b.Kind == "Process" && b.IncludeChildren).SelectMany(b => b.Descendants)) known.Add(child);
+        foreach (var child in config.Bindings.Concat(overflow.Values).Where(b => b.Kind == "Process" && b.IncludeChildren).SelectMany(b => b.Descendants)) known.Add(child);
         foreach (var child in candidates.Where(t => !rootKeys.Contains(t.Key)).SelectMany(t => t.Processes)) known.Add(child);
         bool changed = removed > 0 || known.Count != config.AutoExcludedDescendants.Count;
         config.AutoExcludedDescendants = known.ToList();
@@ -570,6 +592,7 @@ public sealed partial class Controller : IDisposable
     private void ReconcileAutomaticBindings()
     {
         var rule = config.AutoProxy;
+        if (rule is not { Enabled: true, Kind: "Process" }) overflow.Clear();
         if (!rule.Enabled) return;
         if (rule.Kind == "Emulator") {
             autoStatus = $"固定窗口 {rule.EmulatorAssignments.Length} 個 · 使用 {rule.EmulatorAssignments.Select(a => a.ProxyId).Distinct().Count()} 個節點 · 不隨啟動順序變更";
@@ -588,17 +611,39 @@ public sealed partial class Controller : IDisposable
         else if (rule.Kind == "EmulatorSequence") candidates = SequentialEmulatorPlanner.Candidates(candidates, rule)
             .Where(t => t.Processes.All(p => LdPlayer.Identity(p.Pid) == p && IsOwned(p.Pid)) && (t.Kind != "LDPlayer" || LdPlayer.IsNat(t.Path, t.Index))).ToArray();
         else if (rule.Kind == "LDPlayer") candidates = candidates.Where(t => LdPlayer.IsNat(t.Path, t.Index)).ToArray();
-        else candidates = candidates.Where(t => t.Processes.Length > 0 && config.GameGroups.Any(g => g.Key == t.Key && g.ClientPath.Equals(rule.ClientPath, StringComparison.OrdinalIgnoreCase))).ToArray();
+        if (rule.Kind == "Process") {
+            foreach (string key in overflow.Keys.Where(k => config.Bindings.Any(b => b.TargetKey == k) || config.AutoExcludedTargets.Contains(k) || ProcessBindingEnded(overflow[k])).ToArray()) overflow.Remove(key);
+            // The launcher is gone but its game still waits for a place.
+            candidates = [.. candidates, .. overflow.Values.Where(o => candidates.All(t => t.Key != o.TargetKey)).Select(o => new TargetInstance(o.TargetKey, o.Name, o.Kind, o.Path, -1, true, o.Processes))];
+        }
+        else if (rule.Kind is not ("EmulatorSequence" or "LDPlayer")) candidates = candidates.Where(t => t.Processes.Length > 0 && config.GameGroups.Any(g => g.Key == t.Key && g.ClientPath.Equals(rule.ClientPath, StringComparison.OrdinalIgnoreCase))).ToArray();
         var additions = AutoProxyPlanner.Additions(candidates, config.Bindings, config.Proxies, rule.PerProxy, config.AutoExcludedTargets, launchOrder: rule.Kind == "EmulatorSequence", capacities: rule.ProxyCapacities,
             reservations: ProxyOwnershipLedger.From(config,vmwareRuntime).Entries.Where(e=>!config.Bindings.Any(b=>b.TargetKey==e.TargetKey)).Select(e=>e with{SharedProxy=false}))
             .Select(item => item with { IncludeChildren = item.Target.Kind == "Process" && rule.IncludeChildren }).ToArray();
         if (additions.Length > 0) {
-            BindBatch(new(additions));
+            var continuing = additions.Where(i => overflow.ContainsKey(i.Target.Key) && i.Target.Processes.All(p => LdPlayer.Identity(p.Pid) != p)).ToArray();
+            if (continuing.Length > 0) {
+                EnsureEngine();
+                foreach (var item in continuing) {
+                    config.Bindings.Add(overflow[item.Target.Key] with { ProxyId = item.ProxyId, SharedProxy = item.SharedProxy, Enabled = false }); targets[item.Target.Key] = item.Target;
+                }
+                ApplyRules(); Log($"有空位了，已接上 {continuing.Length} 個等待名額的遊戲。");
+            }
+            if (continuing.Length < additions.Length) BindBatch(new(additions.Except(continuing).ToArray()));
             foreach (var item in additions) {
                 var binding = config.Bindings.Single(b => b.TargetKey == item.Target.Key);
+                if (config.Bindings.FirstOrDefault(b => b != binding && b.AutoManaged && b.Kind == "Process" && !b.Idle && b.Descendants.Length == 0 && b.Path.Equals(binding.Path, StringComparison.OrdinalIgnoreCase)) is { } twin) {
+                    int parent = ProcessCatalog.Parents().GetValueOrDefault(item.Target.Processes[0].Pid);
+                    string starter = Path.GetFileName(ProcessCatalog.ImagePath(parent));
+                    Log($"{Path.GetFileName(binding.Path)} 有兩個各自獨立的程序：PID {twin.Processes.FirstOrDefault().Pid} 與 PID {item.Target.Processes[0].Pid}（由 {(starter.Length > 0 ? starter : "已結束的程序")} · PID {parent} 啟動），分別分配。");
+                }
                 binding.AutoManaged = true; binding.IncludeChildren = rule.IncludeChildren; binding.Enabled = true; // ApplyRules blocks until fresh TCP and UDP checks pass.
             }
             changed = true;
+        }
+        if (rule.Kind == "Process") foreach (var t in candidates.Where(t => config.Bindings.All(b => b.TargetKey != t.Key) && !config.AutoExcludedTargets.Contains(t.Key) && !overflow.ContainsKey(t.Key))) {
+            overflow[t.Key] = new() { TargetKey = t.Key, Name = t.Name, Kind = t.Kind, Path = t.Path, Processes = t.Processes, AutoManaged = true, IncludeChildren = true };
+            Log($"{Path.GetFileName(t.Path)}（PID {t.Processes[0].Pid}）{OverflowStatus(t).State}。");
         }
         if (changed) store.Save(config);
         int waiting = candidates.Count(t => config.Bindings.All(b => b.TargetKey != t.Key) && !config.AutoExcludedTargets.Contains(t.Key));
@@ -782,6 +827,7 @@ public sealed partial class Controller : IDisposable
         bindingHealth[targetKey] = ready;
         if (known ? previous == ready : ready) return;
         Log(ready ? "代理檢測恢復通過；目標恢復轉送。"
+            : !probes.ContainsKey(proxyId) ? "正在檢測節點；通過前目標先維持封鎖。"
             : $"代理檢測未通過（{(probes.TryGetValue(proxyId, out var p) ? p.Message : "尚無結果")}）；目標暫停轉送並維持封鎖，未改走直連。");
     }
     private void ApplyRules()
@@ -845,7 +891,8 @@ public sealed partial class Controller : IDisposable
             var b = bindings[0]; bool shared = bindings.Select(x => x.TargetKey).Distinct().Count() > 1;
             if (shared) foreach (var binding in bindings) conflicts.Add(binding.TargetKey);
             bool ready = b.Enabled && !shared && BindingNetworkReady(b);
-            if (b.ProxyId != Guid.Empty) ReportHealth(b.TargetKey, ready, b.ProxyId);
+            // A binding that is not enabled yet says nothing about the node.
+            if (b.ProxyId != Guid.Empty && b.Enabled) ReportHealth(b.TargetKey, ready, b.ProxyId);
             var sandbox = b.Kind == "Sandbox" ? config.SandboxInstances.FirstOrDefault(p => p.TargetKey == b.TargetKey) : null;
             rows.Add(sandbox is not null ? SandboxNetworkRules.Build(sandbox, process, nativeIds.GetValueOrDefault(b.ProxyId), b.Enabled, shared, BindingNetworkReady(b)) :
                 new() { Pid = (uint)process.Pid, Created = (ulong)process.CreatedFileTime, Proxy = nativeIds[b.ProxyId], Blocked = ready ? 0u : 1u, Reserved = b.Kind == "Sandbox" ? 13u : b.IncludeChildren ? 1u : 0u });
@@ -856,8 +903,13 @@ public sealed partial class Controller : IDisposable
                 if (!rows.Any(r => r.Pid == p.Pid)) rows.Add(new() { Pid = (uint)p.Pid, Created = (ulong)p.CreatedFileTime,
                     Blocked = config.AutoProxy.Enabled && config.AutoProxy.Kind == "EmulatorSequence" && SequentialEmulatorPlanner.Matches(target, config.AutoProxy) && !config.AutoExcludedTargets.Contains(target.Key) ? 1u : 3u });
         if (processStartupGuard) {
-            // Known overflow/unbound roots skip the startup guard, then follow the global fallback.
-            var bypass = targets.Values.Where(t => t.Kind == "Process" && automaticUnassigned.Contains(t.Key) && AutoProxyPlanner.Matches(t, config.AutoProxy) && config.Bindings.All(b => b.TargetKey != t.Key)).SelectMany(t => t.Processes)
+            // No free place: hold the launcher and whatever it starts, instead of letting the game connect from the real address.
+            // The launcher's own entry stays after it exits, so a game it just started is held from its first packet.
+            if (HoldsOverflow) foreach (var o in overflow.Values.Where(o => !config.AutoExcludedTargets.Contains(o.TargetKey) && config.Bindings.All(b => b.TargetKey != o.TargetKey)))
+                foreach (var p in o.Processes.Concat(o.Descendants.Where(p => LdPlayer.Identity(p.Pid) == p && IsOwned(p.Pid))).Distinct())
+                    if (!rows.Any(r => r.Pid == p.Pid)) rows.Add(new() { Pid = (uint)p.Pid, Created = (ulong)p.CreatedFileTime, Blocked = 1, Reserved = 1 });
+            // Explicitly unbound roots (and overflow the user allowed) skip the startup guard, then follow the global fallback.
+            var bypass = targets.Values.Where(t => t.Kind == "Process" && automaticUnassigned.Contains(t.Key) && (!HoldsOverflow || config.AutoExcludedTargets.Contains(t.Key)) && AutoProxyPlanner.Matches(t, config.AutoProxy) && config.Bindings.All(b => b.TargetKey != t.Key)).SelectMany(t => t.Processes)
                 .Concat(config.AutoExcludedDescendants).Distinct();
             foreach (var p in bypass.Where(p => LdPlayer.Identity(p.Pid) == p && IsOwned(p.Pid)))
                 if (!rows.Any(r => r.Pid == p.Pid)) rows.Add(new() { Pid = (uint)p.Pid, Created = (ulong)p.CreatedFileTime, Blocked = 3 });
@@ -889,7 +941,8 @@ public sealed partial class Controller : IDisposable
     }
     private void RefreshBindingChildren()
     {
-        foreach (var b in config.Bindings.Where(b => b.IncludeChildren && b.Kind == "Process")) {
+        var groups = config.Bindings.Concat(overflow.Values.Where(o => config.Bindings.All(b => b.TargetKey != o.TargetKey))).Where(b => b.IncludeChildren && b.Kind == "Process").ToArray();
+        foreach (var b in groups) {
             var known = b.Processes.Concat(b.Descendants).ToHashSet();
             // The native engine may see the first child packet even when the parent exits between monitor ticks.
             if (NativeEngine.Present) foreach (var p in known.ToArray()) {
@@ -897,10 +950,19 @@ public sealed partial class Controller : IDisposable
                 uint count = NativeEngine.Core_GetDescendants((uint)p.Pid, (ulong)p.CreatedFileTime, children, (uint)children.Length);
                 foreach (var child in children.Take(checked((int)count))) known.Add(new((int)child.Pid, (long)child.Created));
             }
+            // Also what it started through a program that has already exited, or under another parent's name.
+            var elsewhere = config.Bindings.Concat(groups).Where(o => o != b).SelectMany(o => o.Processes.Concat(o.Descendants)).ToHashSet();
+            foreach (var p in lineage.StartedFrom(known)) if (!elsewhere.Contains(p) && !verifiedSandboxMembers.Contains(p)) known.Add(p);
             var live = ProcessCatalog.WithChildren(known).Where(p => IsOwned(p.Pid) && !b.Processes.Contains(p)).OrderBy(p => p.Pid).ToArray();
             if (live.Length > 512) throw new InvalidOperationException("單一程序樹超過 512 個成員，請改用全局代理。");
+            foreach (var p in live) if (!webHelpers.ContainsKey(p) && ProcessCatalog.ImagePath(p.Pid) is { Length: > 0 } image) webHelpers[p] = IdleLaunchers.WebHelper(image);
+            bool playing = live.Any(p => !webHelpers.GetValueOrDefault(p));
+            if (playing) gamesEnded.Remove(b.TargetKey);
+            else if (IdleLaunchers.WasGame(b.Descendants.Where(p => !webHelpers.GetValueOrDefault(p)), handoffClock())) gamesEnded[b.TargetKey] = handoffClock();
+            b.OnlyWebHelpers = live.Length > 0 && !playing;
             if (!b.Descendants.SequenceEqual(live)) { b.Descendants = live; childrenDirty = true; }
         }
+        if (webHelpers.Count > 0) { var members = groups.SelectMany(b => b.Descendants).ToHashSet(); foreach (var p in webHelpers.Keys.Where(p => !members.Contains(p)).ToArray()) webHelpers.Remove(p); }
     }
     public async Task Tick(CancellationToken ct)
     {
@@ -933,6 +995,7 @@ public sealed partial class Controller : IDisposable
                 DiscoverGameGroups();
                 RefreshBindingChildren();
                 PruneExitedProcesses();
+                RefreshIdleLaunchers();
                 DiscoverAutomaticTargets();
                 DiscoverRestarts();
                 DiscoverMuMuRestarts(); DiscoverVmware();
@@ -1095,8 +1158,38 @@ public sealed partial class Controller : IDisposable
         foreach (var binding in expired) { config.Bindings.Remove(binding); targets.Remove(binding.TargetKey); }
         foreach (var key in targets.Where(t => t.Value.Kind == "Process" && !t.Value.Processes.Any(p => LdPlayer.Identity(p.Pid) == p) &&
             !config.Bindings.Any(b => b.TargetKey == t.Key && b.IncludeChildren && !ProcessBindingEnded(b))).Select(t => t.Key).ToArray()) targets.Remove(key);
-        processHandoffGrace.Retain(config.Bindings.Select(b => b.TargetKey));
+        processHandoffGrace.Retain(config.Bindings.Select(b => b.TargetKey).Concat(overflow.Keys));
         if (expired.Length > 0) { store.Save(config); Log($"已釋放 {expired.Length} 個已結束程序的分配名額。"); }
+    }
+    // The desktop reports launchers without a window; the service cannot see the user's desktop.
+    private void ReportWindowless(string[] keys)
+    {
+        var now = handoffClock(); windowless.Clear();
+        foreach (string key in keys.Take(64)) if (config.Bindings.Any(b => b.TargetKey == key && IdleLaunchers.Candidate(b))) windowless[key] = now;
+        RefreshIdleLaunchers();
+    }
+    private void RefreshIdleLaunchers()
+    {
+        var now = handoffClock();
+        foreach (string key in gamesEnded.Keys.Where(k => config.Bindings.All(b => b.TargetKey != k)).ToArray()) gamesEnded.Remove(key);
+        foreach (var b in config.Bindings) {
+            // Without a recent report the launcher counts as a window again: a place is never given away on old information.
+            bool idle = IdleLaunchers.IsIdle(b, windowless.TryGetValue(b.TargetKey, out var seen) && now - seen < TimeSpan.FromSeconds(30),
+                gamesEnded.TryGetValue(b.TargetKey, out var ended) ? ended : null, now);
+            if (idle && !b.Idle) Log($"{Path.GetFileName(b.Path)}（PID {b.Processes.FirstOrDefault().Pid}）的遊戲已關閉，登入器仍在背景；釋出名額，連線維持代理。");
+            b.Idle = idle;
+        }
+    }
+    // Games of the rule that found no free place, with their live members; an explicit unbind is the user's own choice and not one of them.
+    private TargetInstance[] WithoutPlace() => config.AutoProxy is not { Enabled: true, Kind: "Process" } ? [] :
+        overflow.Values.Where(o => !config.AutoExcludedTargets.Contains(o.TargetKey) && config.Bindings.All(b => b.TargetKey != o.TargetKey))
+            .Select(o => new TargetInstance(o.TargetKey, o.Name, o.Kind, o.Path, -1, true, o.Processes.Concat(o.Descendants).Where(p => LdPlayer.Identity(p.Pid) == p).ToArray())).ToArray();
+    private bool HoldsOverflow => !config.AutoProxy.OverflowToLocal && !config.GlobalProxy.Enabled;
+    private RuntimeStatus OverflowStatus(TargetInstance target)
+    {
+        string reason = config.Proxies.Count == 0 ? "沒有節點" : "名額已滿";
+        return HoldsOverflow ? new(target.Key, reason + " · 已封鎖", $"{reason}，為避免用真實 IP 連線，這個遊戲暫停連網。到「自動代理規則」增加可分配數量、匯入節點，或關閉不用的窗口後會自動接上。", 0, 0) :
+            new(target.Key, reason + (config.GlobalProxy.Enabled ? " · 依全局代理" : " · 使用本機網路"), config.GlobalProxy.Enabled ? "依全局代理規則連線。" : "依規則設定使用本機網路，遊戲看到的是這台電腦的真實 IP。", 0, 0);
     }
     private bool ProcessBindingEnded(InstanceBinding binding)
     {
@@ -1148,20 +1241,22 @@ public sealed partial class Controller : IDisposable
         UpdateSessions();
         var statuses = config.Bindings.Select(b => {
             var pids = b.Processes.Concat(b.IncludeChildren ? b.Descendants : []).Distinct().Where(p => LdPlayer.Identity(p.Pid) == p).ToArray();
-            var members = b.Kind == "GameGroup" ? config.GameGroups.FirstOrDefault(g => g.Key == b.TargetKey)?.Members.Select(m => m.Identity).ToArray() ?? pids : pids;
+            // A game's first connection is counted for the launcher that started it, also after that launcher has exited.
+            var members = b.Kind == "GameGroup" ? config.GameGroups.FirstOrDefault(g => g.Key == b.TargetKey)?.Members.Select(m => m.Identity).ToArray() ?? pids :
+                b.Kind == "Process" && b.IncludeChildren ? pids.Union(b.Processes).ToArray() : pids;
             var live = new Dictionary<ProcessIdentity, (long Sent, long Received)>(); uint tcp = 0, udp = 0;
             foreach (var p in members) if (NativeEngine.Present && !live.ContainsKey(p)) { NativeEngine.Core_GetProcessStats((uint)p.Pid, (ulong)p.CreatedFileTime, out var t, out uint pt, out uint pu); live[p] = ((long)t.Sent, (long)t.Received); tcp += pt; udp += pu; }
             var (sent, received) = BindingTraffic(b.TargetKey, live);
             string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : DuplicateExit(b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
             return new RuntimeStatus(b.TargetKey, state, running ? "TCP／UDP 規則已下達；實際 IP 仍須從目標內驗證。連入時長為本次代理啟用時長；連線數為核心已建立的 TCP／UDP 關聯。" : engineError, sent, received) { TcpConnections = tcp, UdpAssociations = udp, ConnectedAt = sessions.ConnectedAt(b.TargetKey), UdpDegraded = state.StartsWith("代理執行中", StringComparison.Ordinal) && health.UdpDegraded(b.ProxyId) };
-        }).ToArray();
+        }).Concat(WithoutPlace().Select(OverflowStatus)).ToArray();
         ForgetTraffic();
-        var visibleTargets = targets.Values.Concat(config.Bindings.Select(b => new TargetInstance(b.TargetKey, b.Name, b.Kind, b.Path, b.Index,
+        var visibleTargets = WithoutPlace().Concat(targets.Values).Concat(config.Bindings.Select(b => new TargetInstance(b.TargetKey, b.Name, b.Kind, b.Path, b.Index,
             b.Processes.Concat(b.IncludeChildren ? b.Descendants : []).Any(p => LdPlayer.Identity(p.Pid) == p), b.Processes))).DistinctBy(t => t.Key).ToArray();
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), visibleTargets, visibleProbes, statuses,
             new(true, NativeEngine.DriverPresent, NativeEngine.Present, running, AppReleasePackage.CurrentVersion + " 預覽版", NativeEngine.DriverPresent ? engineError : "缺少 WinDivert 驅動，未啟用攔截。", logs.ToArray()))
-            { SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(),
+            { SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(),
               ProxyHealthStatuses = HealthStatuses(), NetworkRecoveryUntil = health.RecoveryUntil(healthClock()) + HealthToWall() };
     }
     // Health timestamps live on the monotonic clock; the window shows wall-clock times.
@@ -1289,7 +1384,7 @@ public sealed partial class Controller : IDisposable
         try { Task.WhenAll([.. scheduled, globalResolve]).GetAwaiter().GetResult(); } catch (Exception ex) when (ex is not OutOfMemoryException) { Log("背景檢測收尾未完成：" + ex.Message); }
         bool sandboxesStopped=true;
         try { StopManagedSandboxes(); } catch (Exception ex) { sandboxesStopped=false;Log("停止沙盒未完成；保留核心封鎖：" + ex.Message); }
-        gameObserver.Dispose(); sandboxRuntime?.Dispose();
+        gameObserver.Dispose(); sandboxRuntime?.Dispose(); startTrace?.Dispose();
         ReleaseBindingFirewall();
         sandboxFirewall?.Dispose();
         try { SuspendVmwareNetwork(); } catch (Exception ex) { Log("暫停 VMware 轉送未完成：" + ex.Message); }

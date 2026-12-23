@@ -72,7 +72,11 @@ public sealed class MonitorWorker(Controller controller, ILogger<MonitorWorker> 
     {
         try {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
-            while (await timer.WaitForNextTickAsync(stoppingToken)) {
+            var next = timer.WaitForNextTickAsync(stoppingToken).AsTask(); var launcher = controller.LauncherStarted(stoppingToken);
+            while (true) {
+                // A launcher that just started is handled now; its first connection waits blocked until it has a node.
+                if (await Task.WhenAny(next, launcher) == next) { if (!await next) break; next = timer.WaitForNextTickAsync(stoppingToken).AsTask(); }
+                else { await launcher; launcher = controller.LauncherStarted(stoppingToken); }
                 // One failed tick (probe timeout, WMI hiccup) must never stop rule enforcement for good:
                 // a dead monitor leaves stale bindings and unassigned groups behind.
                 if (stoppingToken.IsCancellationRequested) break;

@@ -21,7 +21,7 @@ public sealed class P0GlobalExemptionTests
             var p=LdPlayer.Identity(child.Id)!.Value;ProxyProfile proxy=new(){Host="127.0.0.1",Port=1080};
             var config=new SavedConfig{Proxies=[proxy],GlobalProxy=new(){Enabled=global!=0,ProxyId=proxy.Id,ResolvedHost="127.0.0.1",BypassLan=false}};
             var target=new TargetInstance("fixture",type,type=="Emulator"?"LDPlayer":"Process",exe,0,true,[p]);
-            if(type=="Overflow")config.AutoProxy=new(){Enabled=true,Configured=true,Kind="Process",Pattern="ping.exe"};
+            if(type=="Overflow")config.AutoProxy=new(){Enabled=true,Configured=true,Kind="Process",Pattern="ping.exe",OverflowToLocal=true};
             if(type=="GameGroup"){
                 var group=new GameLaunchGroup{Root=p,LauncherPath=exe,ClientPath=exe,Members=[new(p,exe)]};config.GameGroups=[group];config.AutoExcludedTargets=[group.Key];
             }

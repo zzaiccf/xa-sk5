@@ -166,6 +166,7 @@ internal static partial class Program
             using (var user = Registry.Users.OpenSubKey(ownerSid, true)) { if (user is not null) { new StartupRegistry(user).RemoveForDirectory(InstallDirectory); WindowsShortcuts.RemoveDesktopForDirectory(user, InstallDirectory); } }
             report("正在停止背景代理服務…");
             WindowSocks.Recovery.ForceStopDialog.Stop(); WaitForServiceStop();
+            ProcessStartTrace.StopSession();   // Only left behind when the service was killed.
             // The service normally unloads WinDivert when it stops; a stop after a crash or a forced
             // stop leaves the driver loaded and its .sys file in the folder locked until reboot.
             report("正在卸載 WinDivert 驅動…");

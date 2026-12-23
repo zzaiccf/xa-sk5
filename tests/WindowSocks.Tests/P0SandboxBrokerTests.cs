@@ -40,6 +40,27 @@ public sealed class P0SandboxBrokerTests
         using var runtime=new SandboxieServiceRuntime(_=>JsonSerializer.Serialize(new SandboxBrokerReply(Guid.NewGuid(),Reply.Success(Array.Empty<SandboxProcess>())),Json.Options),()=>closed++);
         Assert.Throws<IOException>(()=>runtime.Processes("fixture"));Assert.Equal(1,closed);
     }
+    [Fact] public async Task UninstalledSandboxieDoesNotBlockStoppingOrRemovingButStillRefusesToStart()
+    {
+        string root=Path.Combine(Path.GetTempPath(),"xa-sandbox-removed-"+Guid.NewGuid());Directory.CreateDirectory(root);
+        try {
+            File.WriteAllText(Path.Combine(root,"owner.sid"),System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value);
+            var a=SandboxInstances.Create("fixture A",@"C:\FakeGames\Launcher.exe",Guid.NewGuid()) with { Enabled=true };var b=SandboxInstances.Create("fixture B",@"C:\FakeGames\Launcher.exe",Guid.NewGuid());
+            new ConfigStore(root).Save(new() { SandboxInstances=[a,b], Proxies=[new(){Id=a.ProxyId,Host="127.0.0.1",Port=1080},new(){Id=b.ProxyId,Host="127.0.0.1",Port=1081}],
+                Bindings=[new(){TargetKey=a.TargetKey,Kind="Sandbox",ProxyId=a.ProxyId,Enabled=true},new(){TargetKey=b.TargetKey,Kind="Sandbox",ProxyId=b.ProxyId}] });
+            int asked=0;bool removed=false;
+            using var controller=new Controller(root,sandboxRuntime:new SandboxieServiceRuntime(_=>{asked++;throw new IOException("fixture helper failed");},removed:()=>removed));
+            var refused=await controller.Dispatch(Command.Create("stopService",new{}),default);
+            Assert.False(refused.Ok,"an installed Sandboxie that does not answer may still hold programs");
+            removed=true;asked=0;
+            var deleted=await controller.Dispatch(Command.Create("removeSandbox",new SandboxRequest(b.Id)),default);Assert.True(deleted.Ok,deleted.Error);
+            Assert.DoesNotContain(new ConfigStore(root).Load().SandboxInstances,p=>p.Id==b.Id);
+            var armed=await controller.Dispatch(Command.Create("armSandbox",new SandboxRequest(a.Id)),default);Assert.False(armed.Ok);Assert.Contains("沒有 Sandboxie",armed.Error);
+            await controller.TickSandboxes(default);
+            var stopped=await controller.Dispatch(Command.Create("stopService",new{}),default);Assert.True(stopped.Ok,stopped.Error);
+            Assert.Equal(0,asked);
+        } finally { Directory.Delete(root,true); }
+    }
     [Fact] public void P02_MissingBrokerBacksOffAcrossAllBoxes()
     {
         int attempts=0;var now=DateTimeOffset.UtcNow;

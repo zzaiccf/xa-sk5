@@ -29,7 +29,7 @@ public static class LdPlayer
     }
     public static ProcessIdentity? Identity(int pid)
     {
-        try { using var p = Process.GetProcessById(pid); return p.HasExited ? null : new(pid, p.StartTime.ToUniversalTime().ToFileTimeUtc()); }
+        try { using var p = Process.GetProcessById(pid); if (p.HasExited) return null; var started = p.StartTime.ToUniversalTime(); return ProcessCatalog.IsHollow(pid, started) ? null : new(pid, started.ToFileTimeUtc()); }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
     }
     public static async Task<string> RunAsync(string console, IEnumerable<string> args, CancellationToken ct)
@@ -71,13 +71,30 @@ public static class ProcessCatalog
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool Process32FirstW(nint snapshot, ref Entry entry);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool Process32NextW(nint snapshot, ref Entry entry);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(nint handle);
+    [DllImport("kernel32.dll")] private static extern bool GetProcessHandleCount(nint process, out uint count);
+    // Some games leave a copy of themselves behind that has no thread at all. It can never run, connect or signal its
+    // end, so Windows keeps listing it as running and it would hold a proxy place for good.
+    public static bool IsHollow(int pid, DateTime startedUtc)
+    {
+        if (DateTime.UtcNow - startedUtc < HollowAfter) return false; // a process being created has no thread yet
+        nint handle = OpenProcess(0x1000, false, pid); if (handle == 0) return false;
+        // Every running program holds handles, so the full process list is read only for the rare one that holds none.
+        try { if (!GetProcessHandleCount(handle, out uint count) || count > 0) return false; } finally { CloseHandle(handle); }
+        bool hollow = false; Each(e => { if (e.Pid == pid) hollow = e.Threads == 0; });
+        return hollow;
+    }
+    public static readonly TimeSpan HollowAfter = TimeSpan.FromSeconds(3);
     public static Dictionary<int, int> Parents()
     {
-        var result = new Dictionary<int, int>(); var handle = CreateToolhelp32Snapshot(2, 0);
-        if (handle == -1) return result;
-        try { var e = new Entry { Size = (uint)Marshal.SizeOf<Entry>(), Exe = "" }; if (Process32FirstW(handle, ref e)) do { result[(int)e.Pid] = (int)e.Parent; } while (Process32NextW(handle, ref e)); }
-        finally { CloseHandle(handle); }
+        var result = new Dictionary<int, int>(); Each(e => result[(int)e.Pid] = (int)e.Parent);
         return result;
+    }
+    private static void Each(Action<Entry> visit)
+    {
+        var handle = CreateToolhelp32Snapshot(2, 0);
+        if (handle == -1) return;
+        try { var e = new Entry { Size = (uint)Marshal.SizeOf<Entry>(), Exe = "" }; if (Process32FirstW(handle, ref e)) do { visit(e); } while (Process32NextW(handle, ref e)); }
+        finally { CloseHandle(handle); }
     }
     public static ProcessIdentity[] WithChildren(IEnumerable<ProcessIdentity> roots)
     {

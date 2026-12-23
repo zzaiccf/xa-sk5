@@ -17,8 +17,10 @@ public static class WindowInventory
             if (binding is null && target.Kind == "Process" && target.Processes.Any(p => snapshot.Bindings.Any(b => b.IncludeChildren && b.Descendants.Contains(p)))) continue;
             var status = snapshot.Statuses.FirstOrDefault(s => s.TargetKey == target.Key);
             var visible = target;
-            if (target.Kind == "Process" && binding?.IncludeChildren == true) {
-                var live = binding.Processes.Concat(binding.Descendants).Distinct().Where(p => LdPlayer.Identity(p.Pid) == p).ToArray();
+            // A game waiting for a place has no binding; the service lists its members on the target.
+            bool waiting = binding is null && status?.State is { } held && (held.StartsWith("名額已滿", StringComparison.Ordinal) || held.StartsWith("沒有節點", StringComparison.Ordinal));
+            if (target.Kind == "Process" && (binding?.IncludeChildren == true || waiting)) {
+                var live = (waiting ? target.Processes : binding!.Processes.Concat(binding.Descendants).Distinct()).Where(p => LdPlayer.Identity(p.Pid) == p).ToArray();
                 string name = target.Name;
                 foreach (var identity in live.OrderByDescending(p => p.CreatedFileTime)) {
                     try {
@@ -32,8 +34,8 @@ public static class WindowInventory
             var sandbox = snapshot.SandboxInstances.FirstOrDefault(p => p.TargetKey == target.Key);
             var sandboxStatus = sandbox is null ? null : snapshot.SandboxStatuses.FirstOrDefault(s => s.Id == sandbox.Id);
             bool localSandbox = sandbox?.UseLocalNetwork == true;
-            result.Add(new(visible, sandbox?.ProxyId ?? binding?.ProxyId ?? Guid.Empty, localSandbox, sandbox is not null ? localSandbox ? "沙盒本地網路" : "沙盒固定線路" : binding is null ? "未設定個別規則" : binding.AutoManaged ? "自動代理" : "手動分配",
-                sandboxStatus?.State ?? status?.State ?? (target.Kind is "GameGroup" or "GameOrphan" ? "未分配 · 已封鎖" : snapshot.GlobalProxy.Enabled ? "依全局代理規則" : target.Running ? "執行中 · 未代理" : "未啟動"), sandboxStatus?.Detail ?? visible.Detail,
+            result.Add(new(visible, sandbox?.ProxyId ?? binding?.ProxyId ?? Guid.Empty, localSandbox, sandbox is not null ? localSandbox ? "沙盒本地網路" : "沙盒固定線路" : waiting ? "自動代理 · 等待名額" : binding is null ? "未設定個別規則" : binding.AutoManaged ? "自動代理" : "手動分配",
+                sandboxStatus?.State ?? (binding?.Idle == true ? "登入器待命 · 不佔名額" : status?.State) ?? (target.Kind is "GameGroup" or "GameOrphan" ? "未分配 · 已封鎖" : snapshot.GlobalProxy.Enabled ? "依全局代理規則" : target.Running ? "執行中 · 未代理" : "未啟動"), sandboxStatus?.Detail ?? visible.Detail,
                 status?.ConnectedAt, localSandbox ? null : status?.Sent, localSandbox ? null : status?.Received, localSandbox ? null : status?.TcpConnections, localSandbox ? null : status?.UdpAssociations));
         }
         var observed = (discovered ?? []).GroupBy(v => v.Machine.Path, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);

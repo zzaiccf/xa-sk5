@@ -15,8 +15,9 @@ internal sealed class SandboxieServiceRuntime : ISandboxRuntime
     private readonly Func<SandboxBrokerRequest,string>? exchange;
     private readonly Action? closed;
     private readonly Func<DateTimeOffset> clock;
-    internal SandboxieServiceRuntime(Func<SandboxBrokerRequest,string>? exchange=null,Action? closed=null,Func<DateTimeOffset>? clock=null)
-    {this.exchange=exchange;this.closed=closed;this.clock=clock??(()=>DateTimeOffset.UtcNow);}
+    private readonly Func<bool> removed;
+    internal SandboxieServiceRuntime(Func<SandboxBrokerRequest,string>? exchange=null,Action? closed=null,Func<DateTimeOffset>? clock=null,Func<bool>? removed=null)
+    {this.exchange=exchange;this.closed=closed;this.clock=clock??(()=>DateTimeOffset.UtcNow);this.removed=removed??(exchange is null?()=>SandboxieRuntime.Removed:()=>false);}
     private sealed class BrokerRejected(string message) : InvalidOperationException(message);
     private System.Collections.Concurrent.BlockingCollection<string>? responses;
     private T Call<T>(SandboxBrokerRequest request)
@@ -25,6 +26,8 @@ internal sealed class SandboxieServiceRuntime : ISandboxRuntime
     }
     private T CallLocked<T>(SandboxBrokerRequest request)
     {
+        // Without Sandboxie the helper can only fail. Starting it again every few seconds filled the event log with crashes.
+        if(removed())throw new IOException("這台電腦已沒有 Sandboxie，沙盒實例無法使用；重新安裝後會自動恢復。");
         if(clock()<retryAfter)throw new IOException($"沙盒查詢暫停重試至 {retryAfter:O}（request {request.RequestId}）。");
         try {
             string line;
@@ -56,9 +59,11 @@ internal sealed class SandboxieServiceRuntime : ISandboxRuntime
         } catch(BrokerRejected){throw;}
         catch { transportFailures=Math.Min(transportFailures+1,7);retryAfter=clock().AddMilliseconds(Math.Min(30000,500*Math.Pow(2,transportFailures-1)));DisposeLocked();throw; }
     }
-    public SandboxProcess[] Processes(string box) => Call<SandboxProcess[]>(new("list", box));
-    public SandboxProcess? Query(int pid) => Call<SandboxProcess?>(new("query", Pid: pid));
-    public void TerminateOwned(SandboxInstanceProfile profile, string ownerSid) => Call<bool>(new("terminate", Profile: profile, OwnerSid: ownerSid));
+    // Saved sandbox profiles outlive an uninstalled Sandboxie. Nothing can be running in a sandbox then; reporting that as a
+    // failed query would refuse every service stop, update and removal of a profile. Starting one is still refused below.
+    public SandboxProcess[] Processes(string box) => removed() ? [] : Call<SandboxProcess[]>(new("list", box));
+    public SandboxProcess? Query(int pid) => removed() ? null : Call<SandboxProcess?>(new("query", Pid: pid));
+    public void TerminateOwned(SandboxInstanceProfile profile, string ownerSid) { if (!removed()) Call<bool>(new("terminate", Profile: profile, OwnerSid: ownerSid)); }
     internal static TimeSpan ResponseTimeout(string action, bool coldStart) => TimeSpan.FromSeconds(
         action == "terminate" ? 65 : coldStart ? 20 : action == "validate" ? 10 : 5);
     public void ValidateSettings(SandboxInstanceProfile profile)

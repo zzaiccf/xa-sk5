@@ -817,7 +817,135 @@ static void captureFilterChecks(HMODULE dll){
     require(captured(udp4("192.168.56.1","255.255.255.255",67,68)),"DHCP server replies (VMware gateway) are still captured");
     require(!captured(udp4("192.168.202.112","8.8.8.8",50000,53),false),"inbound packets are never captured");
 }
+// Windows copies a crashed game for its report. The copy has no thread, so it never ends by itself and lives only
+// as long as somebody holds it: the engine must not be that somebody.
+static void leftoverCopyChecks(){
+    reset();
+    using CreateCopy=LONG(NTAPI*)(HANDLE*,ACCESS_MASK,void*,HANDLE,ULONG,HANDLE,HANDLE,HANDLE,ULONG);
+    auto createCopy=(CreateCopy)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtCreateProcessEx");require(createCopy!=nullptr,"process copy helper must exist");
+    wchar_t system[MAX_PATH];GetSystemDirectoryW(system,MAX_PATH);std::wstring executable=std::wstring(system)+L"\\ping.exe";
+    std::wstring command=L"\""+executable+L"\" -n 60 127.0.0.1";STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+    require(CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=0,"game fixture must launch");
+    uint64_t birth=created(pi.dwProcessId);rules={{pi.dwProcessId,910,birth,1,1}};updateProcessJobs();
+    HANDLE copy=nullptr;LONG status=createCopy(&copy,PROCESS_ALL_ACCESS,nullptr,pi.hProcess,0,nullptr,nullptr,nullptr,0);
+    uint32_t copyPid=copy?GetProcessId(copy):0;RouteRule members[16]{};bool listed=false;
+    for(int poll=0;poll<3;poll++){uint32_t n=Core_GetDescendants(pi.dwProcessId,birth,members,16);for(uint32_t i=0;i<n;i++)listed|=members[i].pid==copyPid;}
+    if(copy)CloseHandle(copy);
+    bool gone=false;for(int i=0;i<20&&!gone;i++){HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,copyPid);gone=!p;if(p){CloseHandle(p);Sleep(50);}}
+    uint32_t after=Core_GetDescendants(pi.dwProcessId,birth,members,16);bool stillListed=false;for(uint32_t i=0;i<after;i++)stillListed|=members[i].pid==copyPid;
+    TerminateProcess(pi.hProcess,0);WaitForSingleObject(pi.hProcess,5000);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+    require(status>=0&&copyPid&&listed,"the copy must be seen as part of the game, as on the user's machine");
+    require(gone,"the engine must not keep a finished game's copy alive");
+    require(!stillListed,"a copy that is gone is no longer part of the game");
+    reset();
+}
+// A launcher that accepts games on 127.x:P and dials the server's port P for each, and a game. Both are processes of
+// their own with real connections, because who opened what, and when, is read from Windows.
+static SOCKET connectTo(uint32_t address,uint16_t port){
+    SOCKET s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in to{};to.sin_family=AF_INET;to.sin_addr.s_addr=address;to.sin_port=htons(port);
+    for(int i=0;i<100;i++){if(!connect(s,(sockaddr*)&to,sizeof(to)))return s;Sleep(20);}return INVALID_SOCKET;
+}
+static int relayFixture(int argc,char** argv){
+    WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);uint16_t port=(uint16_t)atoi(argv[2]);char id=0;
+    if(!strcmp(argv[1],"--relay-game")){id=argv[3][0];SOCKET s=connectTo(inet_addr("127.0.0.168"),port);if(s==INVALID_SOCKET)return 1;send(s,&id,1,0);recv(s,&id,1,0);return 0;}
+    if(argc<5)return 1;uint32_t server=inet_addr(argv[3]);int hold=atoi(argv[4]);const DWORD wait=argc>5?atoi(argv[5]):0;std::vector<SOCKET> games;
+    SOCKET l=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);int only=1;setsockopt(l,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,(char*)&only,sizeof(only));
+    sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=inet_addr("127.0.0.168");local.sin_port=htons(port);
+    if(bind(l,(sockaddr*)&local,sizeof(local))||listen(l,8))return 1;
+    for(;;){ // `hold` games connect before the first one is served, like games opened at the same moment.
+        SOCKET game=accept(l,nullptr,nullptr);if(game==INVALID_SOCKET)return 0;games.push_back(game);if((int)games.size()<hold)continue;hold=0;
+        for(SOCKET g:games){if(recv(g,&id,1,0)!=1)return 1;Sleep(wait);SOCKET up=connectTo(server,port);if(up==INVALID_SOCKET)return 1;send(up,&id,1,0);}games.clear();
+    }
+}
+struct RelayGames {
+    HANDLE job=CreateJobObjectW(nullptr,nullptr);SOCKET server=INVALID_SOCKET;uint32_t address=0;uint16_t port=0;std::vector<HANDLE> processes;std::vector<SOCKET> accepted;
+    struct Program{uint32_t pid;uint64_t birth;HANDLE handle;};
+    explicit RelayGames(int hold,int wait=0){
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limit,sizeof(limit));
+        char name[256];gethostname(name,sizeof(name));addrinfo hints{},*list=nullptr;hints.ai_family=AF_INET;getaddrinfo(name,nullptr,&hints,&list);
+        for(auto* a=list;a&&!address;a=a->ai_next){uint32_t ip=((sockaddr_in*)a->ai_addr)->sin_addr.s_addr;if(!loopback4(ip))address=ip;}if(list)freeaddrinfo(list);
+        require(address!=0,"the relay check needs one network address of this computer");
+        server=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=address;int size=sizeof(local);
+        require(!bind(server,(sockaddr*)&local,sizeof(local))&&!listen(server,8)&&!getsockname(server,(sockaddr*)&local,&size),"relay server fixture");port=ntohs(local.sin_port);
+        char ip[32];InetNtopA(AF_INET,&address,ip,sizeof(ip));launcher=start("--relay "+std::to_string(port)+" "+ip+" "+std::to_string(hold)+" "+std::to_string(wait));
+    }
+    Program launcher{};
+    Program start(const std::string& arguments){
+        char self[MAX_PATH];GetModuleFileNameA(nullptr,self,MAX_PATH);std::string command="\""+std::string(self)+"\" "+arguments;STARTUPINFOA si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+        require(CreateProcessA(self,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=0,"relay fixture must launch");
+        AssignProcessToJobObject(job,pi.hProcess);CloseHandle(pi.hThread);processes.push_back(pi.hProcess);return {pi.dwProcessId,created(pi.dwProcessId),pi.hProcess};
+    }
+    Program game(char id){return start("--relay-game "+std::to_string(port)+" "+id);}
+    // The launcher's next connection to the server, and the game it really belongs to.
+    std::pair<std::vector<uint8_t>,char> next(){
+        fd_set ready;FD_ZERO(&ready);FD_SET(server,&ready);timeval limit{10,0};require(select(0,&ready,nullptr,nullptr,&limit)==1,"the launcher must dial the server");
+        sockaddr_in from{};int size=sizeof(from);SOCKET s=accept(server,(sockaddr*)&from,&size);char id=0;require(recv(s,&id,1,0)==1,"the launcher must pass the game's data on");accepted.push_back(s);
+        auto p=packet();memcpy(p.data()+12,&from.sin_addr.s_addr,4);memcpy(p.data()+16,&address,4);put16(p.data()+20,ntohs(from.sin_port));put16(p.data()+22,port);return {p,id};
+    }
+    ~RelayGames(){for(SOCKET s:accepted)closesocket(s);closesocket(server);CloseHandle(job);for(HANDLE p:processes){WaitForSingleObject(p,5000);CloseHandle(p);}}
+};
+static std::shared_ptr<Flow> relayedFlow(const std::vector<uint8_t>& p){std::lock_guard lk(flowMutex);auto it=flows.find({word(p.data()+12),word(p.data()+16),be16(p.data()+20),be16(p.data()+22),6});return it==flows.end()?nullptr:it->second;}
+// 0: passed directly, otherwise the node of the relay it was sent to; -1: held back.
+static int openRelayed(const std::vector<uint8_t>& syn){
+    auto p=syn;WINDIVERT_ADDRESS addr{};addr.IPChecksum=addr.TCPChecksum=1;OwnerBatch fresh;PassThroughBatch out;unsigned before=sendCalls;
+    require(processPacket(p,addr,fresh,&out),"the launcher's connection must be classified");
+    if(!out.addresses.empty())return 0;auto f=relayedFlow(syn);return sendCalls>before&&f&&f->alive?(int)f->rule.proxy:-1;
+}
+static void launcherRelayChecks(){
+    auto clear=[]{reset();std::scoped_lock lk(flowMutex,relayClaimMutex);flows.clear();aliases.clear();relayClaims.clear();};
+    auto rule=[](const RelayGames::Program& p,uint32_t proxy,uint32_t blocked=0){return RouteRule{p.pid,proxy,p.birth,blocked,1};};
+    clear();for(uint32_t id:{911u,912u,913u})Core_SetProxy(id,"127.0.0.1",1080,"","");
+    {RelayGames t(0);auto a=t.game('a');auto [first,firstId]=t.next();auto b=t.game('b');auto [second,secondId]=t.next();
+        std::vector<RouteRule> r{rule(t.launcher,911),rule(a,911),rule(b,912)};Core_ReplacePolicy(r.data(),3,L"\0");
+        require(firstId=='a'&&secondId=='b',"games must be served in order");
+        require(openRelayed(first)==911,"the first game uses its own node");
+        require(openRelayed(second)==912,"a later game must use its own node, not the node of the launcher that carries it");
+        require(openRelayed(second)==912&&flows.size()==2,"a repeated request stays with the same game");
+        auto f=relayedFlow(second);require(f->ownerPid==b.pid&&f->ownerBirth==b.birth&&f->rule.pid==t.launcher.pid,"traffic counts for the game that causes it");
+        r[0].proxy=913;Core_ReplacePolicy(r.data(),3,L"\0");require(f->alive&&relayedFlow(first)->alive,"moving the launcher to another node must not disconnect the games it carries");
+        r[2].blocked=1;Core_ReplacePolicy(r.data(),3,L"\0");require(!f->alive&&relayedFlow(first)->alive,"blocking one game must close its connection only");
+        // A game without a place must not get online through the launcher of another game.
+        auto c=t.game('c');auto [third,thirdId]=t.next();r.push_back(rule(c,0,1));Core_ReplacePolicy(r.data(),4,L"\0");
+        require(thirdId=='c'&&openRelayed(third)==-1&&!relayedFlow(third),"a blocked game must stay blocked behind the launcher");
+        r[3]=rule(c,912);Core_ReplacePolicy(r.data(),4,L"\0");require(openRelayed(third)==912,"the same request goes through once the game has a place");
+        // Its own connections, and those for a program without a rule, keep following the launcher.
+        auto d=t.game('d');auto [fourth,fourthId]=t.next();require(fourthId=='d'&&d.pid&&openRelayed(fourth)==913,"a program without a rule follows the launcher");
+        auto other=first;put16(other.data()+22,443);OwnerBatch table=tcpOwner(t.launcher.pid,other);PassThroughBatch out;WINDIVERT_ADDRESS addr{};
+        require(processPacket(other,addr,table,&out)&&relayedFlow(first)&&flows.rbegin()->second,"the launcher's own connections are classified");
+        auto own=std::find_if(flows.begin(),flows.end(),[](const auto& item){return item.first.dp==443;});require(own!=flows.end()&&own->second->rule.proxy==913&&!own->second->relayed,"the launcher's own connections use the launcher's node");}
+    clear();for(uint32_t id:{911u,912u,913u})Core_SetProxy(id,"127.0.0.1",1080,"","");
+    {RelayGames t(0);auto a=t.game('a');auto [first,id]=t.next();RouteRule r=rule(a,912);Core_ReplacePolicy(&r,1,L"\0");
+        require(id=='a'&&openRelayed(first)==912,"a proxied game must not leave from the real address through a launcher without a rule");
+        Core_ReplacePolicy(nullptr,0,L"\0");auto b=t.game('b');auto [second,otherId]=t.next();r=rule(a,912);Core_ReplacePolicy(&r,1,L"\0");
+        require(otherId=='b'&&b.pid&&openRelayed(second)==0,"a program without any rule stays direct");}
+    clear();for(uint32_t id:{911u,912u,913u})Core_SetProxy(id,"127.0.0.1",1080,"","");
+    for(bool ruled:{true,false}){RelayGames t(0,600);auto a=t.game('a');auto [first,id]=t.next();std::vector<RouteRule> r{rule(a,912)};if(ruled)r.push_back(rule(t.launcher,911));Core_ReplacePolicy(r.data(),(uint32_t)r.size(),L"\0");
+        require(id=='a'&&openRelayed(first)==912,"a launcher that takes its time still carries the game's connection");}
+    clear();for(uint32_t id:{911u,912u,913u})Core_SetProxy(id,"127.0.0.1",1080,"","");
+    // A game that connects before it has an entry of its own is known by the launcher that started it, here this program.
+    {RelayGames t(0);auto b=t.game('b');auto [first,id]=t.next();const uint32_t self=GetCurrentProcessId();std::vector<RouteRule> r{rule(t.launcher,911),{self,912,created(self),0,1}};Core_ReplacePolicy(r.data(),2,L"\0");
+        require(id=='b'&&openRelayed(first)==912,"a game just started follows its own launcher");auto f=relayedFlow(first);
+        require(f->ownerPid==b.pid&&f->ownerBirth==b.birth,"traffic must count for the game, not for a launcher that is about to exit");
+        r[1]=rule(b,912);Core_ReplacePolicy(r.data(),2,L"\0");require(f->alive,"the launcher's exit must not disconnect the game it started");
+        TerminateProcess(b.handle,0);WaitForSingleObject(b.handle,5000);require(stillBound(*f),"the launcher may finish sending for a closed game");
+        r.pop_back();Core_ReplacePolicy(r.data(),1,L"\0");require(f->alive,"a closed game's last data is not cut off");}
+    clear();for(uint32_t id:{911u,912u,913u})Core_SetProxy(id,"127.0.0.1",1080,"","");
+    // Three games connect before the launcher serves the first; packets may also be looked at in another order.
+    {RelayGames t(3);std::map<char,RelayGames::Program> games;for(char id:{'a','b','c'}){games[id]=t.game(id);for(int i=0;i<200;i++){OwnerBatch b;auto* rows=(const MIB_TCPTABLE_OWNER_PID*)b.get(false,false);bool up=false;for(DWORD n=0;n<rows->dwNumEntries;n++)up|=rows->table[n].dwOwningPid==games[id].pid&&rows->table[n].dwState==MIB_TCP_STATE_ESTAB;if(up)break;Sleep(10);}}
+        std::vector<std::pair<std::vector<uint8_t>,char>> dials;for(int i=0;i<3;i++)dials.push_back(t.next());
+        std::vector<RouteRule> r{rule(t.launcher,911),rule(games['a'],911),rule(games['b'],912),rule(games['c'],913)};Core_ReplacePolicy(r.data(),4,L"\0");
+        for(int i:{1,2,0})require(openRelayed(dials[i].first)==911+dials[i].second-'a',"games that connect together must not swap nodes");}
+    clear();
+}
+static void exitWhileBlockingChecks(){
+    char self[MAX_PATH];GetModuleFileNameA(nullptr,self,MAX_PATH);std::string command="\""+std::string(self)+"\" --exit-while-blocking";STARTUPINFOA si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+    require(CreateProcessA(self,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=0,"exit fixture must launch");
+    DWORD waited=WaitForSingleObject(pi.hProcess,30000),code=1;GetExitCodeProcess(pi.hProcess,&code);if(waited)TerminateProcess(pi.hProcess,1);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+    require(!waited&&code==0,"ending the service while the core still blocks must not be a crash");
+}
 int main(int argc,char** argv){
+    if(argc>1&&!strcmp(argv[1],"--exit-while-blocking")){SetErrorMode(SEM_NOGPFAULTERRORBOX);_set_abort_behavior(0,_CALL_REPORTFAULT|_WRITE_ABORT_MSG);captureThread=std::thread([]{Sleep(INFINITE);});retryThread=std::thread([]{Sleep(INFINITE);});return 0;}
+    if(argc>2&&!strncmp(argv[1],"--relay",7))return relayFixture(argc,argv);
     try{
         if(argc<2)throw std::runtime_error("Pass the official WinDivert.dll path.");
         HMODULE dll=LoadLibraryA(argv[1]);require(dll!=nullptr,"official parser DLL must load");
@@ -827,8 +955,8 @@ int main(int argc,char** argv){
         WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);listenPort=18000;
         uint32_t pid=parentPid();uint64_t birth=created(pid);require(pid&&birth,"live parent identity required");
         auto relayChecks=[&]{appIdChecks();acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
-        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else if(!strcmp(argv[2],"FILTER"))captureFilterChecks(dll);else throw std::runtime_error("Unknown check");}
-        else {captureFilterChecks(dll);localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
+        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else if(!strcmp(argv[2],"FILTER"))captureFilterChecks(dll);else if(!strcmp(argv[2],"LEFTOVER"))leftoverCopyChecks();else if(!strcmp(argv[2],"LAUNCHER"))launcherRelayChecks();else if(!strcmp(argv[2],"EXIT"))exitWhileBlockingChecks();else throw std::runtime_error("Unknown check");}
+        else {captureFilterChecks(dll);exitWhileBlockingChecks();launcherRelayChecks();localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);leftoverCopyChecks();retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
         printf("PASS: %u packet-path assertions; no capture handle opened.\n",checks);WSACleanup();return 0;
     }catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

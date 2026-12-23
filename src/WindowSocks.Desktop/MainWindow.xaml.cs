@@ -282,7 +282,18 @@ public partial class MainWindow : Window
         probeSchedule.ObserveResults(snapshot.Probes);
         if (probeSchedule.Synchronize(backend.Online ? "service" : "local", snapshot.Proxies.Select(p => p.Id), DateTimeOffset.UtcNow))
             foreach (var request in probeRequests.Where(pair => !probeSchedule.IsCurrent(pair.Key)).ToArray()) request.Value.Cancel();
-        RenderSnapshot(); StartProbeWorker(); PaintInstanceWindows();
+        RenderSnapshot(); StartProbeWorker(); PaintInstanceWindows(); ReportIdleLaunchers();
+    }
+    private Task? idleReport;
+    private void ReportIdleLaunchers()
+    {
+        if (idleReport is { IsCompleted: false } || snapshot is not { SupportsIdleLaunchers: true } state || !backend.Online || !state.Bindings.Any(IdleLaunchers.Candidate)) return;
+        idleReport = Report();
+        async Task Report()
+        {
+            try { await backend.Act("reportWindowless", await Task.Run(() => InstanceWindows.Windowless(state.Bindings))); }
+            catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or OperationCanceledException) { }
+        }
     }
     private Task? instancePainting;
     // Frame colours of running sandbox/browser instance windows (back to normal when the option is off),
@@ -390,7 +401,7 @@ public partial class MainWindow : Window
         if (snapshot is null) return;
         var selectedProxy = ProxyGrid.SelectedItems.Cast<ProxyRow>().Select(x => x.Profile.Id).ToHashSet();
         var query = ProxySearch.Text.Trim();
-        var rows = snapshot.Proxies.Select(p => new ProxyRow(p, snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id), snapshot.Bindings.Count(b => b.ProxyId == p.Id) + windowRows.Count(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id), string.Join("、", snapshot.Bindings.Where(b => b.ProxyId == p.Id).Select(b => b.Name).Concat(windowRows.Where(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id).Select(r => r.Name))), probeSchedule.IsActive(p.Id), probeSchedule.IsQueued(p.Id)) { StaleAtBuild = snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id) is { } built && ProbeTiming.IsStale(built.At, DateTimeOffset.UtcNow) }).ToArray();
+        var rows = snapshot.Proxies.Select(p => new ProxyRow(p, snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id), snapshot.Bindings.Count(b => b.ProxyId == p.Id && !b.Idle) + windowRows.Count(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id), string.Join("、", snapshot.Bindings.Where(b => b.ProxyId == p.Id).Select(b => b.Name).Concat(windowRows.Where(r => r.Target.Kind == "VMware" && r.Target.Running && r.Node?.Id == p.Id).Select(r => r.Name))), probeSchedule.IsActive(p.Id), probeSchedule.IsQueued(p.Id)) { StaleAtBuild = snapshot.Probes.FirstOrDefault(x => x.ProxyId == p.Id) is { } built && ProbeTiming.IsStale(built.At, DateTimeOffset.UtcNow), Allocation = ProxyAllocation.For(snapshot, p.Id) }).ToArray();
         var visible = rows.Where(r => query.Length == 0 || new[] { r.Name, r.EntryIp, r.Profile.Username, r.Probe?.TcpExit, r.Probe?.UdpExit }.Any(value => value?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).ToArray();
         SyncProxyRows(visible);
         foreach (ProxyRow row in proxyItems) if (selectedProxy.Contains(row.Profile.Id) && !ProxyGrid.SelectedItems.Contains(row)) ProxyGrid.SelectedItems.Add(row);
@@ -399,8 +410,11 @@ public partial class MainWindow : Window
         ProxyEmptyTitle.Text = query.Length > 0 ? "找不到符合的節點" : "匯入你的第一個節點";
         ProxyEmptyHint.Text = query.Length > 0 ? "試試其他 IP、帳號或名稱。" : "貼上代理資料，實際 IP 會自動檢測。";
         ProxyListSummary.Text = query.Length > 0 ? $"{ProxyGrid.Items.Count} / {rows.Length} 個節點" : $"{rows.Length} 個節點";
+        remainingSummary = ProxyAllocation.TotalRemaining(snapshot, rows.Select(r => r.Allocation)) is { } free ? $" · 還可分配 {free} 個窗口" : "";
+        ProxyListSummary.Text += remainingSummary;
         if (ProxyGrid.SelectedItems.Count > 0) ProxyListSummary.Text += $" · 已選 {ProxyGrid.SelectedItems.Count}";
     }
+    private string remainingSummary = "";
     private void RenderBulkActions()
     {
         if (snapshot is null) return;
@@ -516,7 +530,7 @@ public partial class MainWindow : Window
     private void RenderWindowList()
     {
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().Select(r => r.Target.Key).ToHashSet();
-        SyncRows(targetItems, windowRows.Where(r => WindowFilter.SelectedIndex == 1 || r.Target.Running).ToArray(), r => r.Target.Key, TargetSignature);
+        SyncRows(targetItems, windowRows.Where(r => WindowFilter.SelectedIndex == 1 || r.Target.Running && !r.Idle).ToArray(), r => r.Target.Key, TargetSignature);
         foreach (TargetRow row in targetItems) if (selected.Contains(row.Target.Key) && !TargetGrid.SelectedItems.Contains(row)) TargetGrid.SelectedItems.Add(row);
         TargetEmpty.Visibility = TargetGrid.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         TargetSelectionChanged(this, null!);
@@ -528,7 +542,8 @@ public partial class MainWindow : Window
         TargetCountLabel.Text = rules ? "已儲存規則" : WindowFilter.SelectedIndex == 0 ? "執行中窗口" : "全部窗口";
         TargetCount.Text = (rules ? RuleGrid.Items.Count : TargetGrid.Items.Count).ToString();
         RuleListSummary.Text = $"共 {RuleGrid.Items.Count} 條規則 · 右鍵可啟動沙盒、編輯或刪除規則";
-        AutoStatus.Text = $"{TargetGrid.Items.Count} 個窗口 · 每 5 秒更新 · 虛擬機顯示目前分配的節點，客體內實際 IP 仍需核對 · 右鍵或按兩下可分配節點";
+        int idle = windowRows.Count(r => r.Idle);
+        AutoStatus.Text = $"{TargetGrid.Items.Count} 個窗口 ·{(idle > 0 && WindowFilter.SelectedIndex == 0 ? $" 另有 {idle} 個遊戲已關閉、仍在背景的登入器（不佔名額）·" : "")} 每 5 秒更新 · 虛擬機顯示目前分配的節點，客體內實際 IP 仍需核對 · 右鍵或按兩下可分配節點";
     }
     private void TargetSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -546,12 +561,12 @@ public partial class MainWindow : Window
         var profile = state.Proxies.FirstOrDefault(p => p.Id == item.ProxyId); var probe = state.Probes.FirstOrDefault(p => p.ProxyId == item.ProxyId);
         string line = item.UseLocalNetwork ? "本地網路" : profile is null ? item.Rule == "未設定規則" ? "未納管" : "尚未分配" : profile.Name.Length > 0 ? profile.Name : profile.Endpoint;
         if (target.Kind == "VMware" && item.State.Contains("未代理") && (profile is not null || item.UseLocalNetwork)) line = "預定 · " + line;
-        return new TargetRow(target, target.Name + (EmulatorCatalog.IsEmulator(target.Kind) ? $"  #{target.Index}" : target.Kind == "GameGroup" ? $"（{target.Processes.Length} 個成員）" : binding?.IncludeChildren == true ? $"（含 {binding.Descendants.Length} 個子程序）" : ""), line,
+        return new TargetRow(target, target.Name + (EmulatorCatalog.IsEmulator(target.Kind) ? $"  #{target.Index}" : target.Kind == "GameGroup" ? $"（{target.Processes.Length} 個成員）" : binding is { IncludeChildren: true, Descendants.Length: > 0 } ? $"（含 {binding.Descendants.Length} 個子程序）" : ""), line,
             item.UseLocalNetwork ? "本地出口待核對" : probe?.ExitLabel ?? "未驗證", item.State, item.Sent is { } sent && item.Received is { } received ? $"{Size(sent)} / {Size(received)}" : "—", probe is null ? "未檢測" : $"{(probe.Tcp ? "通過" : "失敗")} / {(probe.Udp ? "通過" : "失敗")}") {
             ConnectedAt = item.State.Contains("未代理") || item.State.Contains("封鎖") ? null : item.ConnectedAt,
             Connections = item.TcpConnections.HasValue ? $"{item.TcpConnections} / {item.UdpAssociations}" : "—", Members = item.Detail + "\n規則：" + item.Rule,
             Node = profile is null ? null : new ProxyNodeDisplay(profile, probe), AccountPort = profile is null ? "—" : new ProxyNodeDisplay(profile, probe).AccountPort, EntryIp = profile?.Host ?? "—", InstanceDetail = item.InstanceDetail,
-            Color = colors.GetValueOrDefault(target.Key)
+            Color = colors.GetValueOrDefault(target.Key), Idle = binding?.Idle == true
         };
     }).ToArray();
     }
@@ -788,6 +803,7 @@ public partial class MainWindow : Window
         UpdateProxyDetails();
         if (ProxyListSummary is not null && snapshot is not null) {
             ProxyListSummary.Text = ProxySearch.Text.Trim().Length > 0 ? $"{ProxyGrid.Items.Count} / {snapshot.Proxies.Length} 個節點" : $"{snapshot.Proxies.Length} 個節點";
+            ProxyListSummary.Text += remainingSummary;
             if (ProxyGrid.SelectedItems.Count > 0) ProxyListSummary.Text += $" · 已選 {ProxyGrid.SelectedItems.Count}";
         }
     }
@@ -849,7 +865,7 @@ public partial class MainWindow : Window
             new DetailFact("連入 IP", row.EntryIp), new DetailFact("到期時間", row.Expiration), new DetailFact("檢測時間", row.CheckedAt.Length == 0 ? "—" : row.CheckedAt),
             new DetailFact("連線／驗證", $"{row.Reachable} / {row.Auth}"), new DetailFact("TCP / UDP", $"{row.Tcp} / {row.Udp}"),
             new DetailFact("入口 TCP 連線", Ms(p?.ConnectLatencyMs)), new DetailFact("TCP 檢測耗時", Ms(p?.LatencyMs)), new DetailFact("UDP 往返", Ms(p?.UdpLatencyMs)),
-            new DetailFact("名稱", row.Name), new DetailFact("所在地／業者", p?.Location is { } location ? $"{location.Label} · {location.Isp}" : "—"), new DetailFact("已分配窗口", row.Count == 0 ? "—" : row.Owners)
+            new DetailFact("名稱", row.Name), new DetailFact("所在地／業者", p?.Location is { } location ? $"{location.Label} · {location.Isp}" : "—"), new DetailFact("已分配窗口", row.Count == 0 ? "—" : row.Owners), new DetailFact("剩餘分配", row.Allocation.Detail)
         };
         ProxyDetails.Text = p?.Message ?? "尚未檢測；此節點已加入自動檢測佇列。";
         ProxyDetails.ToolTip = p?.LocationMessage;
@@ -880,6 +896,13 @@ public partial class MainWindow : Window
         if (snapshot is null) return;
         await backend.Act("setGlobalProxy", snapshot.GlobalProxy with { Enabled = false }); await Refresh(false);
     });
+    // Programs of the rule with a window that were running before it applied; a rule that already covered them changes nothing.
+    private static int OpenBeforeRule(AutoProxyRule rule, Snapshot state)
+    {
+        var managed = state.Bindings.SelectMany(b => b.Processes.Concat(b.Descendants)).ToHashSet();
+        var open = ProcessCatalog.List(Path.GetFileName(rule.Pattern)).Where(t => AutoProxyPlanner.Matches(t, rule) && !t.Processes.Any(managed.Contains)).ToArray();
+        return open.Count(t => InstanceWindows.HasWindow(ProcessCatalog.WithChildren(t.Processes)));
+    }
     private async void AutoProxyClick(object sender, RoutedEventArgs e)
     {
         if (ruleDialogOpen || closingService || quitting) return;
@@ -912,7 +935,9 @@ public partial class MainWindow : Window
             string serviceVersionText = snapshot?.Diagnostics.Version.Split(' ')[0] ?? "";
             if (dialog.Rule.Kind == "GameGroup") RequireServiceVersion(new(0, 1, 6), "遊戲組");
             RequireServiceVersion(new(0, 1, 3), "自動代理規則");
+            var alreadyOpen = dialog.Rule.Kind == "Process" ? await Task.Run(() => OpenBeforeRule(dialog.Rule, state)) : 0;
             await backend.ConfigureAutomatic(dialog.Rule); await Refresh(false, skipDiscovery: true); SelectWorkspace(1);
+            if (alreadyOpen > 0) MessageBox.Show(this, $"規則已啟用。\n\n「{Path.GetFileName(dialog.Rule.Pattern)}」在儲存規則前就已經開著（{alreadyOpen} 個），原本的連線會中斷。\n請關閉遊戲與登入器，再重新開啟，就會從登入開始使用節點 IP。", "請重新開啟遊戲", MessageBoxButton.OK, MessageBoxImage.Information);
             });
         }
         catch (Exception ex) { StatusText.Text = ex.Message; MessageBox.Show(this, ex.Message, "自動代理規則", MessageBoxButton.OK, MessageBoxImage.Warning); }
@@ -1103,8 +1128,8 @@ public partial class MainWindow : Window
         public void UpdateDuration() => PropertyChanged?.Invoke(this, new(nameof(ConnectionDuration)));
         public string Uploaded => "↑ " + Traffic.Split('/')[0].Trim();
         public string Downloaded => Traffic.Contains('/') ? "↓ " + Traffic.Split('/')[1].Trim() : "—";
-        public string StateLabel => State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
-        public string Tone => State.Contains("UDP 異常") || State.Contains("網路恢復中") ? "warning" : State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
+        public string StateLabel => State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("名額已滿") ? "名額已滿" : State.Contains("沒有節點") ? "沒有節點" : State.StartsWith("接續遊戲中", StringComparison.Ordinal) ? "接續中" : State.Contains("待命") ? "待命" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
+        public string Tone => State.Contains("UDP 異常") || State.Contains("網路恢復中") || State.Contains("使用本機網路") ? "warning" : State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
         public string Connections { get; init; } = "—";
         public string Members { get; init; } = "";
         public ProxyNodeDisplay? Node { get; init; }
@@ -1112,11 +1137,14 @@ public partial class MainWindow : Window
         public string EntryIp { get; init; } = "—";
         public string InstanceDetail { get; init; } = "";
         public string? Color { get; init; }
+        // Launcher left in the background after its game was closed.
+        public bool Idle { get; init; }
     }
     public sealed record ProxyRow(ProxyProfile Profile, ProbeResult? Probe, int Count, string Owners, bool Probing, bool Queued = false)
     {
         // Captured when the row is built so a result that merely ages into "待複測" still changes the row.
         public bool StaleAtBuild { get; init; }
+        public ProxyAllocation Allocation { get; init; } = new(0, null);
         public override string ToString() => Name;
         public string Name => Profile.Name;
         public string Endpoint => Profile.Endpoint;
@@ -1138,6 +1166,5 @@ public partial class MainWindow : Window
         public string Exit => Probe?.TcpExit ?? "—";
         public string Location => Probe?.Location?.Label ?? "";
         public string Latency => Probing || Queued ? "—" : Probe?.LatencyLabel ?? "—";
-        public string Usage => Count == 0 ? "—" : Count.ToString();
     }
 }

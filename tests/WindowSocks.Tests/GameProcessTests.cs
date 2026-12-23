@@ -41,7 +41,7 @@ public sealed class GameProcessTests
         string directory = Path.Combine(Path.GetTempPath(), "WindowSocksTests", Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
         File.WriteAllText(Path.Combine(directory, "owner.sid"), WindowsIdentity.GetCurrent().User!.Value);
         string ping = Path.Combine(Environment.SystemDirectory, "ping.exe");
-        new ConfigStore(directory).Save(new() { AutoProxy = new() { Enabled = true, Kind = "Process", Match = TargetMatch.ExecutablePath, Pattern = ping } });
+        new ConfigStore(directory).Save(new() { AutoProxy = new() { Enabled = true, Kind = "Process", Match = TargetMatch.ExecutablePath, Pattern = ping, OverflowToLocal = true } });
         using var child = Process.Start(new ProcessStartInfo(ping) { Arguments = "-n 30 127.0.0.1", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
         try {
             using var service = new Controller(directory);
@@ -50,7 +50,7 @@ public sealed class GameProcessTests
             var target = new TargetInstance($"pid:{child.Id}:{identity.CreatedFileTime}", "ping", "Process", ping, -1, true, [identity]);
             Assert.True((await service.Dispatch(Command.Create("syncTargets", new[] { target }), default)).Ok);
             Assert.Equal(2, NativeEngine.Core_RouteForTest((uint)child.Id, (ulong)identity.CreatedFileTime, 0, out _));
-            await service.Tick(default); // No proxies: classify the known target as unassigned, preserving the overflow contract.
+            await service.Tick(default); // No proxies, and the rule allows the computer's own network for games without a place.
             Assert.Equal(0, NativeEngine.Core_RouteForTest((uint)child.Id, (ulong)identity.CreatedFileTime, 0, out _)); // Guard exemption now evaluates global fallback (off here).
         } finally { NativeEngine.Core_ReplacePolicy([], 0, "\0\0"); if (!child.HasExited) child.Kill(); child.WaitForExit(); Directory.Delete(directory, true); }
     }
