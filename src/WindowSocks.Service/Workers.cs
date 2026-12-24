@@ -106,6 +106,21 @@ public sealed class SandboxMonitorWorker(Controller controller,ILogger<SandboxMo
         }
     }
 }
+// Watches the lines in use for the outage log, apart from the monitoring tick: waiting for a dead line must not delay rules.
+public sealed class OutageWorker(Controller controller, ILogger<OutageWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        try {
+            while (await timer.WaitForNextTickAsync(stoppingToken)) {
+                try { await controller.WatchConnections(stoppingToken); }
+                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException)) { logger.LogWarning(ex, "Outage watch failed; continuing."); }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+}
 // Resume and network changes reach the controller through one coalescing queue.
 public sealed class NetworkInterruptionSignal
 {

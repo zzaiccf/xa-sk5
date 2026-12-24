@@ -89,6 +89,11 @@ public sealed record GlobalProxyDisplay
             Title = "全局外網已封鎖", Hint = "節點檢測未通過，其餘外網保持封鎖。",
             Foreground = "#B5473C", Background = "#FFF3F1", Border = "#F3CCC6"
         };
+        if (current.ComputerOffline || current.ProxyHealthStatuses.Any(h => h.ProxyId == profile.Id && h.LineDown)) return result with {
+            Title = current.ComputerOffline ? "電腦網路中斷" : "全局線路中斷",
+            Hint = current.ComputerOffline ? "這台電腦目前無法連上網路，不是單一線路的問題。網路恢復後會自動接續。" : "節點沒有回應，正在自動重試；恢復後自動接續，期間不會改走直連。",
+            Foreground = "#B5473C", Background = "#FFF3F1", Border = "#F3CCC6"
+        };
         return result with {
             Title = "全局代理中", Hint = "其餘 IPv4 TCP／UDP 使用此節點；指定窗口規則優先。",
             Foreground = "#218552", Background = "#EDF8F1", Border = "#BFE3CD"

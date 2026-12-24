@@ -647,6 +647,7 @@ static void pumpChecks(){
         DWORD receiveTimeout=1,sendTimeout=1;size=sizeof(DWORD);getsockopt(upstream,SOL_SOCKET,SO_RCVTIMEO,(char*)&receiveTimeout,&size);size=sizeof(DWORD);getsockopt(accepted,SOL_SOCKET,SO_SNDTIMEO,(char*)&sendTimeout,&size);
         require(waited<1000,"closing a flow must end its relay pump promptly");
         require(keepalive==1&&receiveTimeout==0&&sendTimeout==0,"established relay legs use keepalive and no send/receive timeout");
+        DWORD patience=0;size=sizeof(patience);require(!getsockopt(upstream,IPPROTO_TCP,TCP_MAXRT,(char*)&patience,&size)&&patience==120,"the leg to the node waits two minutes for a line that is away");
         for(SOCKET s:{client,accepted,upstream,server})closesocket(s);}
     // The application writes 4 MiB before reading while the server sends 4 MiB: a stalled
     // direction must not stop the other (the single blocking pump wedged, then timed out).
@@ -714,8 +715,19 @@ static void udpRelayChecks(uint32_t pid,uint64_t birth){
         require(socks.receive(got,target,1000)&&got==ping,"every queued datagram is relayed");double took=elapsedMs(start);worst=(std::max)(worst,took);sum+=took;}
     require(worst<50,"enqueue must wake the UDP worker instead of waiting for its poll timeout");
     printf("udp_doorbell: avg %.3f ms, max %.3f ms enqueue-to-relay\n",sum/20,worst);
+    // The computer reconnects its network: datagrams are lost for a moment, the association and its exit port stay.
+    static std::atomic<int> refused{0};static std::atomic<bool> away{false};
+    sendDatagram=[](SOCKET s,const char* p,int n,int flags)->int{if(away){++refused;WSASetLastError(WSAENETUNREACH);return SOCKET_ERROR;}return send(s,p,n,flags);};
+    away=true;for(int i=0;i<5;i++){enqueueDatagram(*f,hello.data(),hello.data()+hello.size(),pid,birth,30);Sleep(20);}
+    require(waitFor([]{return refused>=1;},1000)&&f->alive&&socks.associations==1,"a network that is away for a moment does not end a UDP game");
+    away=false;enqueueDatagram(*f,hello.data(),hello.data()+hello.size(),pid,birth,30);
+    require(socks.receive(got,target,1000)&&got==hello&&socks.associations==1,"the same association continues when the network is back");
+    sendDatagram=send;
     f->last=GetTickCount64()-50000;unsigned before=sentSoFar();socks.reply(f->key.dst,f->key.dp,{'p','u','s','h'});
     require(waitFor([&]{return sentSoFar()>before;},2000),"an inbound datagram is injected to the application");
+    {std::lock_guard lk(flowMutex);flows[f->key]=f;}require(Core_ProxyHeardMs(910)<1000&&Core_ProxyHeardMs(911)==UINT32_MAX,"data from a node proves its line without a separate check");
+    f->heard=GetTickCount64()-15000;{uint32_t quiet=Core_ProxyHeardMs(910);require(quiet>=15000&&quiet<17000,"a quiet line reports since when");}
+    {std::lock_guard lk(flowMutex);flows.erase(f->key);}
     {std::lock_guard lk(sendMutex);require(lastPacket.size()==32&&word(lastPacket.data()+12)==f->key.dst&&word(lastPacket.data()+16)==f->key.src&&be16(lastPacket.data()+22)==41020&&!memcmp(lastPacket.data()+28,"push",4),"the reply is addressed to the application socket");}
     require(elapsedSince(GetTickCount64(),f->last.load())<5000,"inbound datagrams keep receive-only UDP flows alive");
     socks.dropControls(); // a proxy that ends the association's control connection

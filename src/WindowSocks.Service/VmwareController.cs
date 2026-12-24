@@ -11,6 +11,13 @@ public sealed partial class Controller
     private bool? vmwareForwarding;
     private bool vmwareDiscoveryHealthy;
     private bool vmwareSetupFailed;
+    private DateTimeOffset? vmwareFailureSince;
+    // Machines whose network card was verified, and since when their file could not be read as it was then.
+    private readonly Dictionary<string, (ProcessIdentity Process, DateTimeOffset At)> vmwareVerified = new(StringComparer.OrdinalIgnoreCase);
+    // VMware rewrites the file of a running machine. A moment in which it cannot be read says nothing about its network card;
+    // a file that can be read and names another card blocks at once.
+    internal static bool KeepsVerifiedMachine(Exception error, bool verifiedBefore, TimeSpan since) =>
+        verifiedBefore && (error is not InvalidDataException || since < TimeSpan.FromSeconds(30));
     private string VmwareJournal => Path.Combine(directory, "vmware-network-backup.json");
     private void ValidateVmwareReservations(VmwareSettings settings)
     {
@@ -169,10 +176,11 @@ public sealed partial class Controller
     {
         try { DiscoverVmwareChecked(); }
         catch (Exception ex) when (ex is not OutOfMemoryException) {
-            // Preserve reservations across a transient WMI failure; still revoke all forwarding.
-            vmwareDiscoveryHealthy = false;
-            vmwareRuntime = vmwareRuntime.Select(r => r with { State = "程序辨識未完成 · 已封鎖", ConnectedAt = null }).ToArray(); vmwareError = "VMware 程序辨識未完成：" + ex.Message;
-            if (NativeEngine.SupportsVmwareGateway) NativeEngine.Core_ReplaceGatewayRules([], 0);
+            // The lookup failed, not the machines: one that was identified before and still runs as the same process keeps its line.
+            static bool Running(VmwareRuntime r) => r.Process is { } process && LdPlayer.Identity(process.Pid) == process;
+            vmwareDiscoveryHealthy = vmwareDiscoveryHealthy && vmwareRuntime.Any(Running);
+            vmwareRuntime = vmwareRuntime.Select(r => vmwareDiscoveryHealthy && Running(r) ? r : r with { State = "程序辨識未完成 · 已封鎖", ConnectedAt = null }).ToArray(); vmwareError = "VMware 程序辨識未完成：" + ex.Message;
+            if (!vmwareDiscoveryHealthy && NativeEngine.SupportsVmwareGateway) NativeEngine.Core_ReplaceGatewayRules([], 0);
         }
     }
     private void DiscoverVmwareChecked()
@@ -202,8 +210,12 @@ public sealed partial class Controller
     }
     private void ApplyVmwareRules()
     {
-        try { ApplyVmwareRulesChecked(); }
+        try { ApplyVmwareRulesChecked(); vmwareFailureSince = null; }
         catch (Exception ex) when (ex is not OutOfMemoryException) {
+            // A network adapter that is being reconfigured cannot be read for a moment. The rules already in the core still
+            // name the same machines, so running ones stay connected while this is retried.
+            vmwareFailureSince ??= handoffClock();
+            if (vmwareForwarding == true && handoffClock() - vmwareFailureSince < TimeSpan.FromSeconds(15)) { vmwareError = "VMware 網路暫時無法讀取，自動重試中：" + ex.Message; return; }
             if (NativeEngine.SupportsVmwareGateway) NativeEngine.Core_ReplaceGatewayRules([], 0);
             try { SuspendVmwareNetwork(); } catch { }
             vmwareRuntime = vmwareRuntime.Select(r => r with { State = "網路異常 · 已封鎖", ConnectedAt = null }).ToArray(); vmwareError = ex.Message;
@@ -220,15 +232,20 @@ public sealed partial class Controller
         var rules = new List<NativeEngine.GatewayRule>();
         foreach (var mapping in config.Vmware.Machines) {
             var runtime = vmwareRuntime.FirstOrDefault(r => r.VmxPath.Equals(mapping.VmxPath, StringComparison.OrdinalIgnoreCase));
-            bool identity = false;
-            try { var vm = VmwareVmx.Read(mapping.VmxPath); identity = vm.Uuid == mapping.Uuid && vm.Mac == mapping.Mac && vm.Connection.Equals("custom", StringComparison.OrdinalIgnoreCase) && adapter.Name.EndsWith(vm.Vnet, StringComparison.OrdinalIgnoreCase) && vm.Vnet.Length > 0; } catch (IOException) { }
-            bool duplicateExit = runtime is not null && (DuplicateExit(runtime.ProxyId) || VmwarePlanner.HasDuplicateExit(runtime.ProxyId, vmwareRuntime, probes));
+            bool identity = false; var running = runtime?.Process;
+            try { var vm = VmwareVmx.Read(mapping.VmxPath); identity = vm.Uuid == mapping.Uuid && vm.Mac == mapping.Mac && vm.Connection.Equals("custom", StringComparison.OrdinalIgnoreCase) && adapter.Name.EndsWith(vm.Vnet, StringComparison.OrdinalIgnoreCase) && vm.Vnet.Length > 0; if (identity && running is { } seen) vmwareVerified[mapping.VmxPath] = (seen, handoffClock()); else vmwareVerified.Remove(mapping.VmxPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) {
+                identity = vmwareVerified.TryGetValue(mapping.VmxPath, out var known) && KeepsVerifiedMachine(ex, known.Process == running, handoffClock() - known.At);
+            }
+            string held = "vmware:" + mapping.VmxPath;
+            bool duplicateExit = runtime is not null && !(playing.TryGetValue(held, out var line) && line == runtime.ProxyId) && (DuplicateExit(runtime.ProxyId) || VmwarePlanner.HasDuplicateExit(runtime.ProxyId, vmwareRuntime, probes));
             bool local = runtime?.UseLocalNetwork == true;
             bool ready = !config.Vmware.RuleDeleted && vmwareDiscoveryHealthy && config.Vmware.Enabled && identity && runtime?.Process is { } process && LdPlayer.Identity(process.Pid) == process && (local ? NativeEngine.SupportsVmwareLocalNetwork : runtime.ProxyId != Guid.Empty && Healthy(runtime.ProxyId) && !duplicateExit);
+            if (ready && !local) playing[held] = runtime!.ProxyId; else playing.Remove(held);
             rules.Add(new() { Source = Ip(mapping.GuestIp), Pid = (uint)(runtime?.Process?.Pid ?? 0), Created = (ulong)(runtime?.Process?.CreatedFileTime ?? 0), Proxy = local ? 0u : nativeIds.GetValueOrDefault(runtime?.ProxyId ?? Guid.Empty), Blocked = ready ? local ? 2u : 0u : 1u });
             if (runtime is not null) {
                 int i = Array.IndexOf(vmwareRuntime, runtime);
-                vmwareRuntime[i] = runtime with { State = !identity ? "網卡身分變更 · 已封鎖" : !config.Vmware.Enabled ? "已暫停 · 已封鎖" : runtime.Process is null ? "等待啟動" : local ? ready ? "本地網路已套用" : "本地網路未就緒 · 已封鎖" : runtime.ProxyId == Guid.Empty ? "容量不足 · 已封鎖" : duplicateExit ? "實際 IP 重複 · 已封鎖" : !ready ? "等待檢測 · 已封鎖" : "代理規則已套用", ConnectedAt = ready ? runtime.ConnectedAt ?? DateTimeOffset.UtcNow : null };
+                vmwareRuntime[i] = runtime with { State = !identity ? "網卡身分變更 · 已封鎖" : !config.Vmware.Enabled ? "已暫停 · 已封鎖" : runtime.Process is null ? "等待啟動" : local ? ready ? "本地網路已套用" : "本地網路未就緒 · 已封鎖" : runtime.ProxyId == Guid.Empty ? "容量不足 · 已封鎖" : duplicateExit ? "實際 IP 重複 · 已封鎖" : !ready ? "等待檢測 · 已封鎖" : "代理規則已套用" + RoutingNote(runtime.ProxyId), ConnectedAt = ready ? runtime.ConnectedAt ?? DateTimeOffset.UtcNow : null };
             }
         }
         if (NativeEngine.Core_ReplaceGatewayRules(rules.ToArray(), (uint)rules.Count) == 0) throw new IOException("核心拒絕 VMware 分流規則。");

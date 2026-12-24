@@ -11,7 +11,7 @@ public sealed class GameBackendIsolationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OneFailedProxyQuarantinesOnlyItsOwnTreeAndRestartRequiresFreshHealth(bool udpOnlyFailure)
+    public async Task AFailingProxyKeepsItsRunningGamesOnItAndRestartRequiresFreshHealth(bool udpOnlyFailure)
     {
         string directory = Path.Combine(Path.GetTempPath(), "WindowSocksTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory); File.WriteAllText(Path.Combine(directory, "owner.sid"), WindowsIdentity.GetCurrent().User!.Value);
@@ -59,11 +59,10 @@ public sealed class GameBackendIsolationTests
                 failed = true; await Probe(0); await Probe(0); Assert.Equal(firstProxy, Route(identities[0], 1)); // Window checks never add a blocking failure.
                 now = now.AddSeconds(21); await ScheduledCheck(); Assert.Equal(firstProxy, Route(identities[0], 1)); // One counted failure stays on the same upstream.
                 now = now.AddSeconds(20); await ScheduledCheck();
-                if (udpOnlyFailure) Assert.Equal(firstProxy, Route(identities[0], 1)); // UDP-only failures never stop TCP routing.
-                else Route(identities[0], 2); // Two spaced scheduler hard failures quarantine only this tree.
+                Assert.Equal(firstProxy, Route(identities[0], 1)); // However often it fails: the game waits for its line instead of being cut.
                 Assert.Equal(secondProxy, Route(identities[1], 1));
                 failed = false; await Probe(0); Assert.Equal(firstProxy, Route(identities[0], 1));
-                duplicate = true; await Probe(1); foreach (var p in identities) Route(p, 2);
+                duplicate = true; await Probe(1); Assert.Equal(firstProxy, Route(identities[0], 1)); Assert.Equal(secondProxy, Route(identities[1], 1)); // Both already play.
                 duplicate = false; await Probe(1); Assert.Equal(firstProxy, Route(identities[0], 1)); Assert.Equal(secondProxy, Route(identities[1], 1));
                 Assert.True((await service.Dispatch(Command.Create("pause", new TargetRequest(bindings[0].TargetKey)), default)).Ok);
                 await Probe(0); Route(identities[0], 2); Assert.Equal(secondProxy, Route(identities[1], 1));

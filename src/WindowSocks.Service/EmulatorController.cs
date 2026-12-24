@@ -92,7 +92,8 @@ public sealed partial class Controller
             string hash = current?.EmulatorCommandHash.Length > 0 ? current.EmulatorCommandHash : binding.EmulatorCommandHash;
             var matches = found.Where(p => p.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && p.Hash == hash).ToArray();
             if (matches.Length == 1) targets[binding.TargetKey] = new(binding.TargetKey, binding.Name, "MuMu", binding.Path, binding.Index, true, [matches[0].Identity]) { EmulatorProcessPath = path, EmulatorCommandHash = hash };
-            else if (matches.Length > 1 || !binding.Processes.Any(p => LdPlayer.Identity(p.Pid) == p))
+            // An ambiguous lookup never takes the line from a window that was identified before and still runs.
+            else if (!binding.Processes.Any(p => LdPlayer.Identity(p.Pid) == p))
                 targets[binding.TargetKey] = new(binding.TargetKey, binding.Name, "MuMu", binding.Path, binding.Index, false, [], matches.Length > 1 ? "MuMu 程序識別重複，等待唯一辨識" : "等待 MuMu 啟動；首次連入請開啟介面讀取清單") { EmulatorProcessPath = path, EmulatorCommandHash = hash };
         }
     }

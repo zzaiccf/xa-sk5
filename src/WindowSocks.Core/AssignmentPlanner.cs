@@ -39,9 +39,11 @@ public static class AssignmentPlanner
             if (t.Kind is not ("Process" or "LDPlayer" or "MuMu" or "GameGroup") || t.Kind == "Process" && (t.Processes.Length != 1 || !t.Running) || t.Kind == "GameGroup" && (t.Processes.Length is < 1 or > 64 || !t.Running)) throw new InvalidOperationException("請選取正在執行的程序或已辨識的模擬器／遊戲組。");
             if (item.IncludeChildren && t.Kind != "Process") throw new InvalidOperationException("子程序代理僅適用一般程序；雷電與遊戲組使用各自的成員規則。");
             var previous = existing.FirstOrDefault(b => b.TargetKey == t.Key);
+            // Assigned again to the node it already uses: a running game keeps its connection.
+            bool unchanged = previous is not null && previous.ProxyId == item.ProxyId && previous.Kind == t.Kind && previous.Processes.SequenceEqual(t.Processes);
             result.Add(new() { TargetKey = t.Key, ProxyId = item.ProxyId, SharedProxy = item.SharedProxy, IncludeChildren = item.IncludeChildren,
                 Descendants = item.IncludeChildren && previous?.IncludeChildren == true && previous.Processes.SequenceEqual(t.Processes) ? previous.Descendants.ToArray() : [],
-                Name = t.Name, Kind = t.Kind, Path = t.Path, Index = t.Index, Processes = t.Processes.ToArray(), Enabled = false,
+                Name = t.Name, Kind = t.Kind, Path = t.Path, Index = t.Index, Processes = t.Processes.ToArray(), Enabled = unchanged && previous!.Enabled,
                 EmulatorProcessPath = t.EmulatorProcessPath, EmulatorCommandHash = t.EmulatorCommandHash });
         }
         if (result.Count(b => !b.Idle) > 10) throw new InvalidOperationException("目前最多同時管理 10 個目標；請先解除不使用的綁定。");

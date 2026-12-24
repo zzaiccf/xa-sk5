@@ -14,4 +14,5 @@ builder.Services.AddSingleton<IHostedService>(services => new PipeWorker(service
 builder.Services.AddHostedService<MonitorWorker>();
 builder.Services.AddHostedService<SandboxMonitorWorker>();
 builder.Services.AddHostedService<NetworkChangeWorker>();
+builder.Services.AddHostedService<OutageWorker>();
 await builder.Build().RunAsync();

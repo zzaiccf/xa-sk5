@@ -18,6 +18,8 @@ internal static partial class Program
         var windows = Enumerable.Range(0, 2).Select(i => new Window { Title = "xa sk5 排列測試 " + (i + 1), Width = 420, Height = 300, Left = 80 + i * 40, Top = 80 + i * 40, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual }).ToArray();
         try {
             foreach (var w in windows) w.Show();
+            // The colours are read from the screen: windows shown without focus can start behind the one in use.
+            foreach (var w in windows) foreach (nint place in new nint[] { -1, -2 }) RaiseForSample(new WindowInteropHelper(w).Handle, place, 0, 0, 0, 0, 0x13);
             await Task.Delay(400);
             var group = new InstanceWindows.Group("sandbox:test", "測試實例", InstanceColors.Hex(0), [identity]);
             var stale = new InstanceWindows.Group("sandbox:stale", "舊程序", InstanceColors.Hex(1), [identity with { CreatedFileTime = identity.CreatedFileTime - 1 }]);
@@ -111,6 +113,7 @@ internal static partial class Program
         return Enumerable.Range(0, 3).All(i => Math.Abs((rgb >> (i * 8) & 0xFF) - (want >> (i * 8) & 0xFF)) <= 24);
     }
     // Screen pixel in the caption bar (physical pixels), as 0xRRGGBB.
+    [DllImport("user32.dll", EntryPoint = "SetWindowPos")] private static extern bool RaiseForSample(nint window, nint after, int x, int y, int width, int height, uint flags);
     private static int Sample(Window window)
     {
         var bounds = Visible(window);

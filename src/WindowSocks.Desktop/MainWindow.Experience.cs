@@ -80,6 +80,15 @@ public partial class MainWindow
         if (atEnd) box.ScrollToEnd(); else box.ScrollToVerticalOffset(offset);
     }
 
+    private void RenderOutages()
+    {
+        var recent = DateTimeOffset.UtcNow.AddHours(-24);
+        int today = snapshot!.Outages.Count(o => o.Start >= recent);
+        OutagePanel.Header = today > 0 ? $"斷線紀錄（24 小時內 {today} 次）" : "斷線紀錄";
+        SetLogText(OutageLog, snapshot.Outages.Length > 0 ? string.Join(Environment.NewLine, snapshot.Outages.Select(o => o.Label))
+            : !backend.Online ? "背景服務未連線，連線後顯示。" : snapshot.SupportsOutageLog ? "尚無斷線紀錄。線路中斷、整台電腦斷網、睡眠、服務中斷及遊戲連線中斷都會記錄在這裡。" : "目前的背景服務版本尚不支援，請更新背景服務。");
+    }
+
     private void UpdateRefreshCadence()
     {
         var interval = !IsVisible || WindowState == WindowState.Minimized ? BackgroundRefresh : ForegroundRefresh;
@@ -191,12 +200,15 @@ public partial class MainWindow
     // Only real failures alert: a window the user paused, or one assigned but not yet enabled,
     // is also reported as 已封鎖 by the service and must not turn the tray red.
     internal static bool IsFailureState(string state) =>
-        WaitsForPlace(state) || !state.Contains("暫停", StringComparison.Ordinal) && !state.Contains("UDP 異常", StringComparison.Ordinal) &&
+        WaitsForPlace(state) || WaitsForLine(state) || !state.Contains("暫停", StringComparison.Ordinal) && !state.Contains("UDP 異常", StringComparison.Ordinal) &&
         (state.Contains("異常", StringComparison.Ordinal) || state.Contains("重複", StringComparison.Ordinal) || state.Contains("失敗", StringComparison.Ordinal) ||
          state.Contains("容量不足", StringComparison.Ordinal) || state.Contains("未就緒", StringComparison.Ordinal) || state.Contains("未通過", StringComparison.Ordinal) ||
          state.Contains("身分變更", StringComparison.Ordinal) || state.Contains("不可用", StringComparison.Ordinal));
 
     internal static bool WaitsForPlace(string state) => state is "名額已滿 · 已封鎖" or "沒有節點 · 已封鎖";
+
+    // The game keeps its rule and its connections; the line or the computer's own network is away.
+    internal static bool WaitsForLine(string state) => state.Contains("線路中斷", StringComparison.Ordinal) || state.Contains("電腦網路中斷", StringComparison.Ordinal);
 
     // Called after every render: tray icon/tooltip reflect health, and problems that start while
     // the window is in the background raise one Windows notification.
@@ -204,7 +216,7 @@ public partial class MainWindow
     {
         if (snapshot is null) return;
         bool online = backend.Online;
-        bool globalProblem = snapshot.GlobalProxy.Enabled && online && (state.Title.Contains("受阻", StringComparison.Ordinal) || state.Title.Contains("封鎖", StringComparison.Ordinal) || state.Title.Contains("尚未生效", StringComparison.Ordinal));
+        bool globalProblem = snapshot.GlobalProxy.Enabled && online && (state.Title.Contains("受阻", StringComparison.Ordinal) || state.Title.Contains("封鎖", StringComparison.Ordinal) || WaitsForLine(state.Title) || state.Title.Contains("尚未生效", StringComparison.Ordinal));
         var blocked = windowRows.Where(r => IsFailureState(r.State)).ToArray();
         var newlyBlocked = blocked.Where(r => !blockedTargets.Contains(r.Target.Key)).ToArray();
         bool serviceLost = lastOnlineState == true && !online;
@@ -233,10 +245,15 @@ public partial class MainWindow
         string? title = null, message = null;
         if (sandboxesCut) { title = "背景服務中斷"; message = "沙盒遊戲副本目前無法連網（防直連保護）。請開啟 xa sk5 到「設定」啟動背景服務。"; }
         else if (serviceLost) { title = "背景服務中斷"; message = "代理中的窗口暫停連網，正在自動重新連線；可開啟 xa sk5 查看。"; }
-        else if (newGlobalProblem) { title = "全局代理受阻"; message = state.Hint.Length > 0 ? state.Hint : "全局代理節點目前無法使用，其餘外網保持封鎖。"; }
+        else if (snapshot.ComputerOffline && (newGlobalProblem || newlyBlocked.Any(r => WaitsForLine(r.State)))) { title = "電腦網路中斷"; message = "這台電腦目前無法連上網路，不是單一線路的問題。網路恢復後會自動接續。"; }
+        else if (newGlobalProblem) { title = WaitsForLine(state.Title) ? state.Title : "全局代理受阻"; message = state.Hint.Length > 0 ? state.Hint : "全局代理節點目前無法使用，其餘外網保持封鎖。"; }
         else if (online && newlyBlocked.Length > 0) {
             title = "窗口代理受阻";
             message = string.Join("、", newlyBlocked.Take(3).Select(r => r.Name)) + (newlyBlocked.Length > 3 ? $" 等 {newlyBlocked.Length} 個窗口" : "") + " 已暫停連網，請檢查節點。";
+            if (newlyBlocked.Where(r => WaitsForLine(r.State)).ToArray() is { Length: > 0 } waitingLine) {
+                title = "線路中斷";
+                message = string.Join("、", waitingLine.Select(r => r.Node?.Name ?? r.Proxy).Distinct().Take(3)) + " 沒有回應，正在自動重試；恢復後自動接續，期間不會改走直連。影響：" + string.Join("、", waitingLine.Take(3).Select(r => r.Name)) + (waitingLine.Length > 3 ? $" 等 {waitingLine.Length} 個窗口" : "");
+            }
             if (newlyBlocked.FirstOrDefault(r => WaitsForPlace(r.State)) is { } waiting) {
                 title = waiting.State.StartsWith("名額", StringComparison.Ordinal) ? "節點名額已滿" : "沒有可用節點";
                 message = waiting.Name + " 沒有分配到節點，已暫停連網以免露出真實 IP。請增加可分配數量，或關閉不用的窗口。";

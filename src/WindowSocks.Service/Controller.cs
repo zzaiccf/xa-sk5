@@ -92,8 +92,10 @@ public sealed partial class Controller : IDisposable
         Func<DateTimeOffset>? handoffClock = null, Func<VmwareDiscovered[]>? discoverVmware = null, ISandboxRuntime? sandboxRuntime = null, IEngineLifecycle? engineLifecycle = null, ISandboxFirewall? sandboxFirewall = null,
         Func<IEnumerable<SandboxInstanceProfile>,string[]>? discoverSandboxImages = null,
         Func<DateTimeOffset>? healthClock = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolveHost = null,
-        ProcessLineage? processLineage = null, bool recordProcessStarts = false)
+        ProcessLineage? processLineage = null, bool recordProcessStarts = false,
+        Func<ProxyProfile, CancellationToken, Task<string?>>? checkLine = null, Func<CancellationToken, Task<bool>>? checkInternet = null, Func<bool>? hasGateway = null)
     {
+        this.checkLine = checkLine ?? LineCheck.RunAsync; this.checkInternet = checkInternet ?? LineCheck.InternetAsync; this.hasGateway = hasGateway ?? LineCheck.HasGateway;
         lineage = processLineage ?? new();
         lineage.Started = name => {
             if (config is { AutoProxy: { Enabled: true, Kind: "Process" } rule } && name.Equals(Path.GetFileName(rule.Pattern), StringComparison.OrdinalIgnoreCase)) launcherStarted.Writer.TryWrite(true);
@@ -139,6 +141,7 @@ public sealed partial class Controller : IDisposable
         if (EngineNeeded && NativeEngine.DriverPresent) {
             try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; }
         } else if (!EngineNeeded) engineError = EngineIdleText;
+        LoadOutages();
         Log("背景服務啟動；等待程序身分及代理檢測。");
         if (startTrace is { Running: false }) Log(startTrace.Error + "登入器重新啟動自己時，可能無法自動合併成同一組。");
         PublishSnapshot();
@@ -292,9 +295,15 @@ public sealed partial class Controller : IDisposable
                     if (enabled.Kind == "Sandbox") throw new InvalidOperationException("請由桌面沙盒頁啟動或停止實例。");
                     if (enabled.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」啟動或關閉實例。");
                     EnsureEngine();
+                    // Already playing through this node: check the node without touching the connection.
+                    bool playingNow = enabled.Enabled && !conflicts.Contains(enabled.TargetKey) && BindingNetworkReady(enabled) && enabled.Processes.Concat(enabled.Descendants).Any(p => LdPlayer.Identity(p.Pid) == p);
                     // Quarantine before probing/launching; a failed test leaves this target blocked.
-                    enabled.Enabled = false; ApplyRules();
+                    if (!playingNow) { enabled.Enabled = false; ApplyRules(); }
                     var checkedProxy = await Probe(FindProxy(enabled.ProxyId), ct);
+                    if (playingNow) {
+                        if (!checkedProxy.Ready) throw new InvalidOperationException("這次檢測未通過 TCP／UDP 實測；既有連線保留，並會在背景重新檢測。");
+                        return Reply.Success(true);
+                    }
                     if (!checkedProxy.Ready) { store.Save(config); throw new InvalidOperationException("代理 TCP／UDP 尚未通過實測，實例保持封鎖。"); }
                     if (DuplicateExit(enabled.ProxyId)) { store.Save(config); throw new InvalidOperationException("與另一個綁定實例共用出口 IP，請改用不同代理。"); }
                     if (conflicts.Contains(enabled.TargetKey)) throw new InvalidOperationException("多個實例共用無法區分的程序，不支援獨立分流；目前保持封鎖。");
@@ -796,8 +805,8 @@ public sealed partial class Controller : IDisposable
             ProbeOutcome.UdpOnly => "；UDP 異常，TCP 繼續轉送",
             ProbeOutcome.Soft => "；節點可連線，僅出口檢測服務未回應，不影響轉送",
             ProbeOutcome.Hard when counted => $"；背景檢測失敗 {health.CountedFailures(p.Id)}／{ProxyHealth.BlockingFailures} 次",
-            ProbeOutcome.Hard when source == ProbeSource.OnDemand => "；手動檢測不計入封鎖，將由背景重新檢測",
-            ProbeOutcome.Hard => "；與上次失敗間隔過短或網路恢復中，未計入封鎖",
+            ProbeOutcome.Hard when source == ProbeSource.OnDemand => "；手動檢測不影響既有連線，將由背景重新檢測",
+            ProbeOutcome.Hard => "；與上次失敗間隔過短或網路恢復中，未計入",
             _ => ""
         };
         Log($"代理「{p.Name}」檢測：TCP {result.TcpLabel}，UDP {result.UdpLabel}{note}。");
@@ -814,12 +823,17 @@ public sealed partial class Controller : IDisposable
         if (config.GlobalProxy.Enabled && id == config.GlobalProxy.ProxyId) return false;
         return ProxyOwnershipLedger.From(config,vmwareRuntime).DuplicateExit(id,probes);
     }
+    // The node each running target already plays through. When a later check finds the same exit on another node,
+    // the target that plays keeps its line and the newcomer waits.
+    private readonly Dictionary<string, Guid> playing = new(StringComparer.OrdinalIgnoreCase);
+    private bool ExitTaken(string key, Guid proxyId) => !(playing.TryGetValue(key, out var held) && held == proxyId) && DuplicateExit(proxyId);
+    private bool ExitReady(string key, Guid proxyId) => Healthy(proxyId) && !ExitTaken(key, proxyId);
     private readonly Dictionary<string, bool> bindingHealth = [];
-    // A blip, a UDP-only failure or a dead echo service must not tear down a live session. Routing stops only after
-    // two spaced hard failures from the service's own scheduler (or a stale result re-checked after a gap); until
-    // then traffic still goes to the proxy only, so nothing falls back to a direct connection.
+    // A node opens only after it has passed its checks. Once it carries a game, failed checks never close it again: the
+    // traffic still goes to the node only, so nothing falls back to a direct connection, and it continues with the line.
     private bool Healthy(Guid proxyId) => health.CanRoute(proxyId, healthClock());
-    private string RoutingNote(Guid proxyId) => health.RecoveryUntil(healthClock()) is not null && probes.TryGetValue(proxyId, out var latest) && !ProxyHealth.ProxyAnswered(latest)
+    private bool LineDown(Guid proxyId) => outages.LineDown(proxyId) || health.LineDown(proxyId);
+    private string RoutingNote(Guid proxyId) => outages.ComputerDown ? " · 電腦網路中斷，自動重試中" : LineDown(proxyId) ? " · 線路中斷，自動重試中" : health.RecoveryUntil(healthClock()) is not null && probes.TryGetValue(proxyId, out var latest) && !ProxyHealth.ProxyAnswered(latest)
         ? " · 網路恢復中" : health.UdpDegraded(proxyId) ? " · UDP 異常" : "";
     private void ReportHealth(string targetKey, bool ready, Guid proxyId)
     {
@@ -891,12 +905,14 @@ public sealed partial class Controller : IDisposable
             var b = bindings[0]; bool shared = bindings.Select(x => x.TargetKey).Distinct().Count() > 1;
             if (shared) foreach (var binding in bindings) conflicts.Add(binding.TargetKey);
             bool ready = b.Enabled && !shared && BindingNetworkReady(b);
+            if (ready && b.ProxyId != Guid.Empty) playing[b.TargetKey] = b.ProxyId; else playing.Remove(b.TargetKey);
             // A binding that is not enabled yet says nothing about the node.
             if (b.ProxyId != Guid.Empty && b.Enabled) ReportHealth(b.TargetKey, ready, b.ProxyId);
             var sandbox = b.Kind == "Sandbox" ? config.SandboxInstances.FirstOrDefault(p => p.TargetKey == b.TargetKey) : null;
             rows.Add(sandbox is not null ? SandboxNetworkRules.Build(sandbox, process, nativeIds.GetValueOrDefault(b.ProxyId), b.Enabled, shared, BindingNetworkReady(b)) :
                 new() { Pid = (uint)process.Pid, Created = (ulong)process.CreatedFileTime, Proxy = nativeIds[b.ProxyId], Blocked = ready ? 0u : 1u, Reserved = b.Kind == "Sandbox" ? 13u : b.IncludeChildren ? 1u : 0u });
         }
+        foreach (var key in playing.Keys.Where(k => !k.StartsWith("vmware:", StringComparison.OrdinalIgnoreCase) && !ownership.Values.Any(list => list[0].TargetKey.Equals(k, StringComparison.OrdinalIgnoreCase))).ToArray()) playing.Remove(key);
         // Known unbound instances bypass the startup guard. Unknown new instances stay quarantined until identified.
         foreach (var target in targets.Values.Where(t => EmulatorCatalog.IsEmulator(t.Kind) && config.Bindings.All(b => b.TargetKey != t.Key)))
             foreach (var p in ProcessCatalog.WithChildren(target.Processes).Where(p => IsOwned(p.Pid)))
@@ -1078,7 +1094,7 @@ public sealed partial class Controller : IDisposable
         bool opened = health.BeginRecovery(used, now);
         nextGlobalResolve = now;
         if (opened && used.Length > 0)
-            Log($"{reason}；{(int)ProbeTiming.NetworkRecoveryGrace.TotalMinutes} 分鐘內沿用上次通過的檢測結果，並立即重新檢測 {used.Length} 個使用中的節點，未改走直連。");
+            Log($"{reason}；沿用上次通過的檢測結果，並立即重新檢測 {used.Length} 個使用中的節點，未改走直連。");
     }
     // The global node address is pinned for capture; re-resolve it so a provider IP change does not break global mode.
     private void MaybeStartGlobalResolve(DateTimeOffset now)
@@ -1247,7 +1263,7 @@ public sealed partial class Controller : IDisposable
             var live = new Dictionary<ProcessIdentity, (long Sent, long Received)>(); uint tcp = 0, udp = 0;
             foreach (var p in members) if (NativeEngine.Present && !live.ContainsKey(p)) { NativeEngine.Core_GetProcessStats((uint)p.Pid, (ulong)p.CreatedFileTime, out var t, out uint pt, out uint pu); live[p] = ((long)t.Sent, (long)t.Received); tcp += pt; udp += pu; }
             var (sent, received) = BindingTraffic(b.TargetKey, live);
-            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : DuplicateExit(b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
+            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : ExitTaken(b.TargetKey, b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
             return new RuntimeStatus(b.TargetKey, state, running ? "TCP／UDP 規則已下達；實際 IP 仍須從目標內驗證。連入時長為本次代理啟用時長；連線數為核心已建立的 TCP／UDP 關聯。" : engineError, sent, received) { TcpConnections = tcp, UdpAssociations = udp, ConnectedAt = sessions.ConnectedAt(b.TargetKey), UdpDegraded = state.StartsWith("代理執行中", StringComparison.Ordinal) && health.UdpDegraded(b.ProxyId) };
         }).Concat(WithoutPlace().Select(OverflowStatus)).ToArray();
         ForgetTraffic();
@@ -1256,7 +1272,7 @@ public sealed partial class Controller : IDisposable
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), visibleTargets, visibleProbes, statuses,
             new(true, NativeEngine.DriverPresent, NativeEngine.Present, running, AppReleasePackage.CurrentVersion + " 預覽版", NativeEngine.DriverPresent ? engineError : "缺少 WinDivert 驅動，未啟用攔截。", logs.ToArray()))
-            { SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(),
+            { SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(), SupportsOutageLog = true, Outages = outageLog.ToArray(), ComputerOffline = outages.ComputerDown,
               ProxyHealthStatuses = HealthStatuses(), NetworkRecoveryUntil = health.RecoveryUntil(healthClock()) + HealthToWall() };
     }
     // Health timestamps live on the monotonic clock; the window shows wall-clock times.
@@ -1266,7 +1282,7 @@ public sealed partial class Controller : IDisposable
         var now = healthClock(); var offset = HealthToWall();
         return config.Proxies.Select(p => {
             var h = health.Status(p.Id, now);
-            return h with { LastVerified = h.LastVerified + offset, LastAnswered = h.LastAnswered + offset, NextCheck = h.NextCheck + offset };
+            return h with { LineDown = LineDown(p.Id), LastVerified = h.LastVerified + offset, LastAnswered = h.LastAnswered + offset, NextCheck = h.NextCheck + offset };
         }).ToArray();
     }
     private uint GlobalPolicyState() => !config.GlobalProxy.Enabled ? 0u : Healthy(config.GlobalProxy.ProxyId) ? 1u : 2u;
@@ -1292,6 +1308,7 @@ public sealed partial class Controller : IDisposable
         if (raw.Length == 0) return;
         NotePassiveHealth(raw);
         var rows = raw.Select(ToNetworkEvent).ToArray();
+        NoteDisconnects(raw.Zip(rows));
         try {
             string file = Path.Combine(directory, "network-events.jsonl");
             if (File.Exists(file) && new FileInfo(file).Length > 2 * 1024 * 1024) File.Move(file, Path.Combine(directory, "network-events.previous.jsonl"), true);
@@ -1337,7 +1354,7 @@ public sealed partial class Controller : IDisposable
         }
         return new(DateTimeOffset.UtcNow, snapshot.Diagnostics.Version, snapshot.Diagnostics.EngineRunning, reports, ReadNetworkEvents(), logs.ToArray(),
             "只記錄程序、窗口與連線中繼資料，不含代理帳密、封包內容或遊戲帳密。上游 EOF／重設不能單獨證明是代理商或遊戲伺服器關閉；既有版本沒有事件的歷史無法補回。TCP 數不含已半關閉的連線。")
-        { SandboxLaunchErrors = sandboxLaunchDiagnostics.Values.ToArray(), RelayPerformance = NativeEngine.ReadRelayPerformance(), Compatibility = new("WinDivert 程序分流", NativeEngine.DriverPresent, snapshot.Diagnostics.EngineRunning, dllVersion, hash, signature,
+        { Outages = outageLog.ToArray(), SandboxLaunchErrors = sandboxLaunchDiagnostics.Values.ToArray(), RelayPerformance = NativeEngine.ReadRelayPerformance(), Compatibility = new("WinDivert 程序分流", NativeEngine.DriverPresent, snapshot.Diagnostics.EngineRunning, dllVersion, hash, signature,
             "本模式載入封包攔截驅動，不注入遊戲或修改遊戲檔案。Socket 關閉無法證明反作弊偵測；本模式不具備不可偵測保證。無主機驅動方向為遊戲原生代理或外部網關，需另行驗證多開分流。") };
     }
     private static void ValidateConsole(string path)
@@ -1382,6 +1399,7 @@ public sealed partial class Controller : IDisposable
         supplementalLifetime.Cancel();sandboxInitialization.GetAwaiter().GetResult();Task.WhenAll(supplementalTasks).GetAwaiter().GetResult();
         Task[] scheduled; lock (scheduledTasks) scheduled = scheduledTasks.ToArray();
         try { Task.WhenAll([.. scheduled, globalResolve]).GetAwaiter().GetResult(); } catch (Exception ex) when (ex is not OutOfMemoryException) { Log("背景檢測收尾未完成：" + ex.Message); }
+        if (lastWatch is not null) { SaveNetworkEvents(); foreach (var record in disconnects.Take(handoffClock(), all: true)) AddOutage(record); WriteHeartbeat(true); }
         bool sandboxesStopped=true;
         try { StopManagedSandboxes(); } catch (Exception ex) { sandboxesStopped=false;Log("停止沙盒未完成；保留核心封鎖：" + ex.Message); }
         gameObserver.Dispose(); sandboxRuntime?.Dispose(); startTrace?.Dispose();

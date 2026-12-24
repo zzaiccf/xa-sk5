@@ -119,6 +119,10 @@ public sealed record Snapshot(ProxyProfile[] Proxies, InstanceBinding[] Bindings
     public DateTimeOffset? GlobalProxyConnectedAt { get; init; }
     // Service-side routing health per node (empty for older services).
     public ProxyHealthStatus[] ProxyHealthStatuses { get; init; } = [];
+    // Outages of lines, of the computer and of single game connections, oldest first (empty for older services).
+    public bool SupportsOutageLog { get; init; }
+    public OutageRecord[] Outages { get; init; } = [];
+    public bool ComputerOffline { get; init; }
     // Set while the service keeps verified routes alive after resume or a network change.
     public DateTimeOffset? NetworkRecoveryUntil { get; init; }
 }

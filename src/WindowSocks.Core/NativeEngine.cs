@@ -87,13 +87,20 @@ public static class NativeEngine
         if (!Present) return 0;
         try { return Core_LiveFlows(); } catch (EntryPointNotFoundException) { return 0; }
     }
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern uint Core_ProxyHeardMs(uint proxy);
+    // How long ago this node last delivered something on an open connection; null without one, or with an older core.
+    public static TimeSpan? ProxyHeard(uint proxy)
+    {
+        if (!Present || proxy == 0) return null;
+        try { return Core_ProxyHeardMs(proxy) is var ms && ms != uint.MaxValue ? TimeSpan.FromMilliseconds(ms) : null; } catch (EntryPointNotFoundException) { return null; }
+    }
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint Core_LastError();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_GetTraffic(uint pid, out Traffic traffic);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_GetProcessStats(uint pid, ulong birth, out Traffic traffic, out uint tcp, out uint udp);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint Core_GetFlowEvents([Out] FlowEvent[] events, uint capacity);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint Core_RelayForTest(nuint accepted, nuint upstream, uint pid, ulong birth);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int Core_ReadRelayMetrics([Out] ulong[] values, uint capacity);
-    // Tests shorten the relay no-progress limit (default 60 s); 0 restores the default.
+    // Tests shorten the relay no-progress limit (default 120 s); 0 restores the default.
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_SetRelayStallLimitForTest(uint milliseconds);
     public static RelayPerformance? ReadRelayPerformance()
     {

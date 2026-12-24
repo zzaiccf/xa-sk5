@@ -29,6 +29,13 @@ public sealed class VmwareQuickSetupTests : IDisposable
         Assert.Equal(Vmx, VmwareVmx.ReadText(path)); Directory.Delete(lockPath);
         Assert.True(VmwareSetupReadiness.CanPrepare(restored, out _)); Assert.Equal(Vmx, VmwareVmx.ReadText(path));
     }
+    [Fact] public void AMachineFileThatCannotBeReadForAMomentDoesNotCutARunningMachine()
+    {
+        var busy = new IOException("in use"); var partly = new InvalidDataException("half written");
+        Assert.True(Controller.KeepsVerifiedMachine(busy, true, TimeSpan.FromMinutes(10))); Assert.True(Controller.KeepsVerifiedMachine(partly, true, TimeSpan.FromSeconds(4)));
+        Assert.False(Controller.KeepsVerifiedMachine(partly, true, TimeSpan.FromSeconds(40))); // a second network card that is there to stay
+        Assert.False(Controller.KeepsVerifiedMachine(busy, false, TimeSpan.Zero)); // never verified as this process
+    }
     [Fact] public void SuspendedOrChangedMachinesNeverPrepareInBackground()
     {
         string path = Machine(); var vm = VmwareVmx.Read(path);

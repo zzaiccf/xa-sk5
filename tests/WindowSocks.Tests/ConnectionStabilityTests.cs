@@ -139,7 +139,7 @@ public sealed class ConnectionStabilityTests
     [Fact] public void ResumeGraceKeepsVerifiedRoutesAndRechecksFast()
     {
         var health = new ProxyHealthTracker(); var used = Guid.NewGuid(); var blocked = Guid.NewGuid();
-        health.TrackUse([used, blocked], T0);
+        health.TrackUse([used], T0); // the other node carries nothing
         health.Record(used, Ready(used, T0), ProbeSource.Scheduled, T0);
         health.Record(blocked, Ready(blocked, T0), ProbeSource.Scheduled, T0);
         health.Record(blocked, Hard(blocked, T0.AddSeconds(30)), ProbeSource.Scheduled, T0.AddSeconds(30));
@@ -159,13 +159,18 @@ public sealed class ConnectionStabilityTests
         }
         Assert.Contains("網路恢復中", health.Status(used, at).State);
         Assert.False(health.CanRoute(blocked, at)); // grace never reopens a route that was already blocked
-        // Grace over and still no answer: the stale route is cut (fail closed; nothing goes direct).
+        // Grace over and still no answer: what plays through the node keeps it and continues when the line is back.
         var after = resume + ProbeTiming.NetworkRecoveryGrace + TimeSpan.FromSeconds(1);
-        Assert.Null(health.RecoveryUntil(after)); Assert.False(health.CanRoute(used, after));
-        health.Record(used, Ready(used, after), ProbeSource.Scheduled, after);
-        Assert.True(health.CanRoute(used, after));
+        Assert.Null(health.RecoveryUntil(after)); Assert.True(health.CanRoute(used, after)); Assert.False(health.LineDown(used));
+        for (int i = 0; i < 2; i++) health.Record(used, Hard(used, after.AddSeconds(i * 30)), ProbeSource.Scheduled, after.AddSeconds(i * 30));
+        Assert.True(health.CanRoute(used, after.AddHours(5))); Assert.True(health.LineDown(used));
+        Assert.Contains("線路中斷", health.Status(used, after.AddMinutes(1)).State);
+        // Nothing uses it any more: the next game waits for a passed check, as with any node.
+        health.TrackUse([], after.AddMinutes(1)); Assert.False(health.CanRoute(used, after.AddMinutes(1)));
+        health.Record(used, Ready(used, after.AddMinutes(2)), ProbeSource.Scheduled, after.AddMinutes(2));
+        Assert.True(health.CanRoute(used, after.AddMinutes(2)));
     }
-    [Fact] public void StaleRouteWaitsForOneScheduledAttemptButANewUseMustReverify()
+    [Fact] public void ARouteInUseIsKeptWhenItsCheckIsStaleButANewUseMustReverify()
     {
         var health = new ProxyHealthTracker(); var live = Guid.NewGuid(); var idle = Guid.NewGuid();
         health.TrackUse([live], T0);
@@ -176,7 +181,7 @@ public sealed class ConnectionStabilityTests
         Assert.False(health.CanRoute(idle, stale));
         Assert.True(health.CanRoute(live, stale));
         Assert.True(health.Record(live, Hard(live, stale), ProbeSource.Scheduled, stale));
-        Assert.False(health.CanRoute(live, stale));
+        Assert.True(health.CanRoute(live, stale));
     }
     [Fact] public void RepeatedDialFailuresRequestAnImmediateRateLimitedRecheck()
     {
@@ -301,7 +306,7 @@ public sealed class ConnectionStabilityTests
             Assert.Contains(recovering.Diagnostics.Logs, line => line.Contains(NetworkInterruptionSignal.Resume, StringComparison.Ordinal));
             now += ProbeTiming.NetworkRecoveryGrace + TimeSpan.FromSeconds(1);
             var expired = await Fresh(service);
-            Assert.Null(expired.NetworkRecoveryUntil); Assert.All(expired.ProxyHealthStatuses, h => Assert.False(h.Routing));
+            Assert.Null(expired.NetworkRecoveryUntil); Assert.All(expired.ProxyHealthStatuses, h => Assert.True(h.Routing));
             Volatile.Write(ref fail, false); await service.Tick(default);
             await Until(async () => (await Fresh(service)).ProxyHealthStatuses.All(h => h.Routing));
         } finally { NativeEngine.Core_ReplacePolicy([], 0, "\0\0"); Directory.Delete(directory, true); }

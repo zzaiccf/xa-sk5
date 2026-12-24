@@ -2,8 +2,8 @@
 // No extra thread, unbounded buffering, or timeout-driven reconnect is introduced.
 // No progress while bytes are queued means the receiver stopped reading (window full). Keepalive
 // detects dead peers, so this only bounds a peer that is alive but not reading: long enough for a
-// game loading screen, short enough to release a wedged connection. Was 5 s, which cut live games.
-constexpr uint32_t defaultRelayStallMs=60000;
+// game loading screen or a line that is away for a while (lineOutageSeconds), short enough to release a wedged connection.
+constexpr uint32_t defaultRelayStallMs=120000;
 static std::atomic<uint32_t> relayStallLimitMs{defaultRelayStallMs};
 struct TcpRelayBuffer {
     std::array<char,65536> bytes{};
@@ -19,7 +19,7 @@ struct TcpRelayBuffer {
 };
 static uint32_t tcpPump(std::shared_ptr<Flow> f,SOCKET accepted,SOCKET remote,bool managed,uint32_t& error) {
     // Data phase: no send/receive timeout, OS buffer autotuning and TCP keepalive on both legs.
-    streamOptions(accepted);streamOptions(remote);
+    streamOptions(accepted);streamOptions(remote);lineOptions(remote);
     u_long nonblocking=1;
     if(ioctlsocket(accepted,FIONBIO,&nonblocking)||ioctlsocket(remote,FIONBIO,&nonblocking)){error=WSAGetLastError();return SelectFailed;}
     f->connected=true;trace(*f,Connected);
@@ -27,7 +27,7 @@ static uint32_t tcpPump(std::shared_ptr<Flow> f,SOCKET accepted,SOCKET remote,bo
     TrafficBatch traffic{*f}; // per-process accounting takes stateMutex: coalesce it
     auto receive=[&](SOCKET source,TcpRelayBuffer& buffer,uint32_t eof,uint32_t failure)->uint32_t {
         int n=recv(source,buffer.bytes.data(),(int)buffer.bytes.size(),0);
-        if(n>0){buffer.queued(n);f->last=GetTickCount64();return 0;}
+        if(n>0){buffer.queued(n);f->last=GetTickCount64();if(source==remote&&f->heard)f->heard=f->last.load();return 0;}
         if(n==0){buffer.readOpen=false;f->connected=false;trace(*f,eof);return 0;}
         uint32_t code=WSAGetLastError();if(code==WSAEWOULDBLOCK)return 0;
         error=code;return failure;

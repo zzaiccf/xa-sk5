@@ -9,7 +9,11 @@ public enum ProbeFailureKind { None, Soft, Hard }
 public enum ProbeOutcome { Ready, UdpOnly, Soft, Hard, Pending }
 
 public sealed record ProxyHealthStatus(Guid ProxyId, bool Routing, string State, int CountedFailures,
-    DateTimeOffset? LastVerified, DateTimeOffset? LastAnswered, DateTimeOffset? NextCheck, bool Recovering);
+    DateTimeOffset? LastVerified, DateTimeOffset? LastAnswered, DateTimeOffset? NextCheck, bool Recovering)
+{
+    // In use, but the line does not answer. Its games stay on it and continue when it is back.
+    public bool LineDown { get; init; }
+}
 
 public static class ProxyHealth
 {
@@ -46,6 +50,10 @@ public sealed class ProxyHealthTracker
         public int CountedFailures, Consecutive, ConsecutiveSoft;
         public DateTimeOffset NextDue = DateTimeOffset.MinValue;
         public bool Recovering, GraceEligible;
+        // Passed its checks and carries a game, the global proxy or a virtual machine right now. A check can be wrong or
+        // late, and a connection that still works must not be closed because of one: from here on only the line decides.
+        // Traffic keeps going to this node only, so a dead line shows as a failed connection and never as a direct one.
+        public bool Carrying;
         public readonly Queue<DateTimeOffset> DialFailures = new();
     }
     private readonly Dictionary<Guid, Entry> entries = [];
@@ -61,10 +69,11 @@ public sealed class ProxyHealthTracker
     public void TrackUse(IEnumerable<Guid> ids, DateTimeOffset now)
     {
         var used = ids.ToHashSet();
-        foreach (var id in used) Get(id).InUseSince ??= now;
-        foreach (var (id, entry) in entries) if (!used.Contains(id)) entry.InUseSince = null;
+        foreach (var id in used) { var entry = Get(id); entry.InUseSince ??= now; NoteCarrying(entry, now); }
+        foreach (var (id, entry) in entries) if (!used.Contains(id)) { entry.InUseSince = null; entry.Carrying = false; }
     }
-    // Returns true when this result was counted toward blocking.
+    private void NoteCarrying(Entry entry, DateTimeOffset now) => entry.Carrying |= entry.InUseSince is not null && (InGrace(entry, now) || RoutesWithoutGrace(entry, now));
+    // Returns true when this result was counted as a line failure (which keeps an unused node from being taken into use).
     public bool Record(Guid id, ProbeResult result, ProbeSource source, DateTimeOffset now)
     {
         var outcome = ProxyHealth.Classify(result);
@@ -87,6 +96,7 @@ public sealed class ProxyHealthTracker
         if (outcome == ProbeOutcome.Ready) { entry.Consecutive = 0; entry.Recovering = false; entry.NextDue = now + ProbeTiming.RefreshInterval; }
         else if (source == ProbeSource.Scheduled) { entry.Consecutive++; entry.NextDue = now + ProbeTiming.ServiceRetryDelay(entry.Consecutive, entry.Recovering, entry.InUseSince is not null); }
         else ScheduleSoon(entry, now);
+        NoteCarrying(entry, now);
         return counted;
     }
     // A failed or incomplete window check asks the scheduler for its own spaced verification.
@@ -136,7 +146,9 @@ public sealed class ProxyHealthTracker
         }
         return opened;
     }
-    public bool CanRoute(Guid id, DateTimeOffset now) => entries.TryGetValue(id, out var entry) && (InGrace(entry, now) || RoutesWithoutGrace(entry, now));
+    public bool CanRoute(Guid id, DateTimeOffset now) => entries.TryGetValue(id, out var entry) && (entry.Carrying || InGrace(entry, now) || RoutesWithoutGrace(entry, now));
+    // In use, but its own spaced checks keep failing.
+    public bool LineDown(Guid id) => entries.TryGetValue(id, out var entry) && entry.Carrying && entry.CountedFailures >= ProxyHealth.BlockingFailures;
     private bool InGrace(Entry entry, DateTimeOffset now) => now < graceUntil && entry.GraceEligible;
     private static bool RoutesWithoutGrace(Entry entry, DateTimeOffset now)
     {
@@ -156,6 +168,7 @@ public sealed class ProxyHealthTracker
         string state = entry.LastReady is null ? "尚未通過 TCP／UDP 完整檢測，保持封鎖"
             : grace && outcome is ProbeOutcome.Hard ? "網路恢復中，沿用上次通過的檢測結果"
             : !routing ? entry.CountedFailures >= ProxyHealth.BlockingFailures ? "連續檢測失敗，已封鎖；未改走直連" : "檢測結果已過期，已封鎖；未改走直連"
+            : entry.CountedFailures >= ProxyHealth.BlockingFailures ? "線路中斷，持續自動重試；保留既有連線，未改走直連"
             : outcome == ProbeOutcome.UdpOnly ? "UDP 異常；TCP 繼續轉送"
             : outcome == ProbeOutcome.Soft ? "出口檢測服務未回應；節點可轉送資料，繼續轉送"
             : entry.CountedFailures > 0 ? $"檢測失敗 {entry.CountedFailures} 次，等待重試"

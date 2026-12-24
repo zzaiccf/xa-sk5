@@ -97,8 +97,9 @@ public sealed class P0SandboxRegressionTests : IDisposable
         Assert.Contains(identity,binding.Processes);Assert.True(binding.Enabled,"one failed observation must not pause a healthy existing binding");
         var verified=(HashSet<ProcessIdentity>)typeof(Controller).GetField("verifiedSandboxMembers",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(controller)!;
         Assert.Contains(identity,verified);
-        Invoke("ReconcileSandboxes",new object?[]{null});Invoke("ReconcileSandboxes",new object?[]{null});
-        Assert.False(binding.Enabled);Assert.Contains(identity,verified);
+        // The lookup runs four times a second: a busy computer must not cut a game that was already verified, however long it lasts.
+        for(int i=0;i<80;i++)Invoke("ReconcileSandboxes",new object?[]{null});
+        Assert.True(binding.Enabled);Assert.Contains(identity,binding.Processes);Assert.Contains(identity,verified);
         runtime.ListError=null;Invoke("ReconcileSandboxes",new object?[]{null});Assert.True(binding.Enabled);Assert.Equal(a.ProxyId,binding.ProxyId);
     }
     [Fact] public void P02_PartialQueryFailureCannotBecomeACompleteEmptySnapshot()

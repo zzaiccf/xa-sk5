@@ -369,6 +369,7 @@ public partial class MainWindow : Window
         DiagnosticsText.Text = $"背景服務：{(backend.Online ? "已連線" : "未連線")}\n原生核心：{(snapshot.Diagnostics.CorePresent ? "已就緒" : "缺少檔案")}\nWinDivert：{(snapshot.Diagnostics.DriverPresent ? "檔案存在，載入結果以核心狀態為準" : "缺少官方驅動檔案")}\n{snapshot.Diagnostics.Detail}\n\nWindows x64／IPv4 TCP、UDP：雷電 NAT、一般程序與子程序、全局代理。\n不同遊戲及模擬器仍需逐一驗收。核心及驅動崩潰時不保證零直連。";
         SetLogText(Logs, string.Join(Environment.NewLine, snapshot.Diagnostics.Logs));
         SetLogText(NetworkEvents, snapshot.FlowEvents.Length == 0 ? "尚無連線事件。啟動遊戲或代理中的程式後會自動收集。" : string.Join(Environment.NewLine, snapshot.FlowEvents.TakeLast(40).Select(e => e.Label)));
+        RenderOutages();
         BatchSandboxButton.Content = SandboxBatchLabel;
         if (MuMuPath.Text != backend.MuMuConsolePath) MuMuPath.Text = backend.MuMuConsolePath;
         AutoStatus.Text = snapshot.AutoProxy.Enabled ? "自動代理已開啟" : "手動模式";
@@ -1128,8 +1129,8 @@ public partial class MainWindow : Window
         public void UpdateDuration() => PropertyChanged?.Invoke(this, new(nameof(ConnectionDuration)));
         public string Uploaded => "↑ " + Traffic.Split('/')[0].Trim();
         public string Downloaded => Traffic.Contains('/') ? "↓ " + Traffic.Split('/')[1].Trim() : "—";
-        public string StateLabel => State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("名額已滿") ? "名額已滿" : State.Contains("沒有節點") ? "沒有節點" : State.StartsWith("接續遊戲中", StringComparison.Ordinal) ? "接續中" : State.Contains("待命") ? "待命" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
-        public string Tone => State.Contains("UDP 異常") || State.Contains("網路恢復中") || State.Contains("使用本機網路") ? "warning" : State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
+        public string StateLabel => State.Contains("電腦網路中斷") ? "電腦斷網" : State.Contains("線路中斷") ? "線路中斷" : State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("名額已滿") ? "名額已滿" : State.Contains("沒有節點") ? "沒有節點" : State.StartsWith("接續遊戲中", StringComparison.Ordinal) ? "接續中" : State.Contains("待命") ? "待命" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
+        public string Tone => WaitsForLine(State) ? "danger" : State.Contains("UDP 異常") || State.Contains("網路恢復中") || State.Contains("使用本機網路") ? "warning" : State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
         public string Connections { get; init; } = "—";
         public string Members { get; init; } = "";
         public ProxyNodeDisplay? Node { get; init; }

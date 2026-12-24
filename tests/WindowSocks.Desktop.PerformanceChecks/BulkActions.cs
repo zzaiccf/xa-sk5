@@ -58,7 +58,7 @@ internal static partial class Program
             var menu = (MenuItem)((Menu)main.FindName("RuntimeMenu")).Items[0]; menu.IsSubmenuOpen = true;
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var popup = (System.Windows.Controls.Primitives.Popup)menu.Template.FindName("PART_Popup", menu);
-            if (popup?.Child is FrameworkElement content) SaveBulkElement(content, Path.Combine(output, "window-actions-menu.png"));
+            if (popup?.Child is FrameworkElement { ActualWidth: > 0 } content) SaveBulkElement(content, Path.Combine(output, "window-actions-menu.png"));
             menu.IsSubmenuOpen = false;
             accept = false; int before = confirmations; Invoke(main, "CloseAllProxyProcessesClick");
             await Until(() => confirmations == before + 1 && !Pending());

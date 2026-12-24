@@ -111,10 +111,10 @@ public sealed partial class Controller
     }
     private ISandboxRuntime SandboxRuntime => sandboxRuntime;
     private bool SandboxNetworkReady(SandboxInstanceProfile profile) => profile.UseLocalNetwork
-        ? profile.ProxyId == Guid.Empty : Healthy(profile.ProxyId) && !DuplicateExit(profile.ProxyId);
+        ? profile.ProxyId == Guid.Empty : ExitReady(profile.TargetKey, profile.ProxyId);
     private bool BindingNetworkReady(InstanceBinding binding) => binding.Kind == "Sandbox"
         ? config.SandboxInstances.FirstOrDefault(p => p.TargetKey == binding.TargetKey) is { } profile && SandboxNetworkReady(profile)
-        : Healthy(binding.ProxyId) && !DuplicateExit(binding.ProxyId);
+        : ExitReady(binding.TargetKey, binding.ProxyId);
     private async Task<SandboxInstanceProfile> BeginSandboxRemoval(Guid id,CancellationToken ct)
     {
         SandboxInstanceProfile profile;long revision;
@@ -335,7 +335,9 @@ public sealed partial class Controller
                 var failures=(Count:previous.Item1+1,Since:previous.Item2);sandboxQueryFailures[profile.Id]=failures;
                 if (binding is not null) {
                     binding.Processes=binding.Processes.Where(p=>verifiedSandboxMembers.Contains(p)&&LdPlayer.Identity(p.Pid)==p).ToArray();
-                    if(failures.Count>=3||handoffClock()-failures.Since>=TimeSpan.FromSeconds(15)) binding.Enabled=false;
+                    // The lookup failed, not the game: members verified earlier keep their line however long it takes (a busy
+                    // computer answers late). Nothing new gets in meanwhile; the core holds unknown members of the box itself.
+                    if(binding.Processes.Length==0&&(failures.Count>=3||handoffClock()-failures.Since>=TimeSpan.FromSeconds(15))) binding.Enabled=false;
                 }
             }
         }
@@ -425,7 +427,7 @@ public sealed partial class Controller
     private SandboxInstanceStatus[] SandboxStatuses() => config.SandboxInstances.Select(p => {
         var binding = config.Bindings.FirstOrDefault(b => b.TargetKey == p.TargetKey); var members = binding?.Processes ?? [];
         return new SandboxInstanceStatus(p.Id, p.RemovalPending ? "清理未完成 · 請重試移除" : !sandboxFirewallReady ? "正在建立 WFP 防護 · 沙盒暫停" : sandboxIdentityUnavailable.Contains(p.Id) ? "身分查詢不可用 · 已封鎖 · 自動重試" : members.Length > 0 && (!started || !engineLifecycle.Healthy) ? "網路核心未執行 · 請停止沙盒" : sandboxLaunchErrors.ContainsKey(p.Id) ? "啟動失敗 · 已封鎖" : sandboxErrors.ContainsKey(p.Id) ? binding?.Enabled==true ? "身分查詢重試 · 保留既有線路" : "沙盒身分查詢失敗 · 已封鎖" : sandboxTickets.ContainsKey(p.Id) ? "正在啟動" :
-            members.Length == 0 ? "未啟動" : !p.Enabled ? "已暫停 · 已封鎖" : !SandboxNetworkReady(p) ? "線路異常 · 已封鎖" : p.UseLocalNetwork ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : !sandboxNetworkChecks.ContainsKey(p.Id) ? "正在驗證出口" : "代理執行中",
+            members.Length == 0 ? "未啟動" : !p.Enabled ? "已暫停 · 已封鎖" : !SandboxNetworkReady(p) ? "線路異常 · 已封鎖" : p.UseLocalNetwork ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : !sandboxNetworkChecks.ContainsKey(p.Id) ? "正在驗證出口" : "代理執行中" + RoutingNote(p.ProxyId),
             sandboxLaunchErrors.GetValueOrDefault(p.Id, sandboxErrors.GetValueOrDefault(p.Id, sandboxStages.GetValueOrDefault(p.Id, p.BoxName))), members) { Network = sandboxNetworkChecks.GetValueOrDefault(p.Id), LauncherStarted = sandboxBootstraps.TryGetValue(p.Id, out var helper) && sandboxLaunchSucceeded.GetValueOrDefault(p.Id) == helper };
     }).ToArray();
 }

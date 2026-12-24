@@ -42,9 +42,16 @@ enum Stage : uint32_t { Captured=1, Connected=2, ClientEof=3, UpstreamEof=4, Clo
 // keepalive plus the socket-owner table to find dead peers. Buffers are left to Windows
 // autotuning: a fixed SO_RCVBUF disables receive-window autotuning for that socket.
 constexpr DWORD dialTimeoutMs=3000,handshakeTimeoutMs=5000;
-constexpr ULONG keepaliveIdleMs=30000,keepaliveIntervalMs=5000;
-// Some SOCKS servers end a UDP association after ~60 s without control traffic (ProxyBridge pb_socks5.c).
-constexpr ULONG controlKeepaliveIdleMs=10000,controlKeepaliveIntervalMs=2000;
+// Windows sends ten keepalive probes: a silent line is given up after about two minutes (30 s + 10 x 10 s).
+constexpr ULONG keepaliveIdleMs=30000,keepaliveIntervalMs=10000;
+// Unacknowledged data gets the same two minutes. The Windows default gives up after about 20 s, which ended every game
+// on a line that was away for half a minute although both ends were still there when it came back.
+constexpr DWORD lineOutageSeconds=120;
+// Some SOCKS servers end a UDP association after ~60 s without control traffic (ProxyBridge pb_socks5.c). The channel
+// survives a line that is away for up to a minute, so the game keeps its association and its port at the exit.
+constexpr ULONG controlKeepaliveIdleMs=10000,controlKeepaliveIntervalMs=5000;
+// While the computer reconnects its network, Windows refuses datagrams for a moment; they are lost like on any bad line.
+constexpr uint64_t udpUnreachableGraceMs=10000;
 constexpr unsigned maxLiveFlows=2048,maxWorkers=512,udpQueueLimit=128;
 // An answered DNS flow ends 2 s after its last packet (worker), 5 s at the latest (prune backstop).
 constexpr uint64_t udpIdleMs=60000,dnsAnsweredLingerMs=2000,dnsAnsweredBackstopMs=5000,dnsUnansweredIdleMs=15000;
@@ -114,6 +121,7 @@ struct Flow {
     std::atomic<SOCKET> client{INVALID_SOCKET}, upstream{INVALID_SOCKET}, datagram{INVALID_SOCKET};
     std::atomic<bool> alive{true}, connected{false}; std::atomic<uint64_t> last{0},closedAt{0};
     std::atomic<uint64_t> sent{0},received{0};
+    std::atomic<uint64_t> heard{0}; // when the node last delivered something for this flow
     // Packed stillBound() cache: bit 63 result, bits 32-62 policy generation, bits 0-31 tick.
     std::atomic<uint64_t> boundCache{0};
     std::mutex queueMutex; std::deque<std::vector<uint8_t>> queue;
@@ -146,7 +154,7 @@ static void trace(const Flow& f,uint32_t stage,uint32_t error) {
     FILETIME now;GetSystemTimeAsFileTime(&now);uint64_t at=((uint64_t)now.dwHighDateTime<<32)|now.dwLowDateTime;
     std::lock_guard lk(eventMutex);
     events.push_back({++nextEvent,f.id,at,f.rule.created,f.sent.load(),f.received.load(),f.rule.pid,f.rule.proxy,
-        f.key.src,f.key.dst,f.key.sp,f.key.dp,f.key.protocol,stage,error,0});
+        f.key.src,f.key.dst,f.key.sp,f.key.dp,f.key.protocol,stage,error,f.ownerPid});
     while(events.size()>1024)events.pop_front();
 }
 static std::shared_mutex stateMutex;
@@ -758,6 +766,10 @@ static void streamOptions(SOCKET s,ULONG idle=keepaliveIdleMs,ULONG interval=kee
     tcpOptions(s,0);BOOL on=TRUE;setsockopt(s,SOL_SOCKET,SO_KEEPALIVE,(const char*)&on,sizeof(on));
     tcp_keepalive keepalive{1,idle,interval};DWORD bytes=0;WSAIoctl(s,SIO_KEEPALIVE_VALS,&keepalive,sizeof(keepalive),nullptr,0,&bytes,nullptr,nullptr);
 }
+// The leg to the node crosses the internet; the leg to the game never leaves this computer.
+static void lineOptions(SOCKET s){DWORD seconds=lineOutageSeconds;setsockopt(s,IPPROTO_TCP,TCP_MAXRT,(const char*)&seconds,sizeof(seconds));}
+static bool networkAway(int error){return error==WSAENETDOWN||error==WSAENETUNREACH||error==WSAEHOSTUNREACH||error==WSAEADDRNOTAVAIL;}
+static int (WSAAPI *sendDatagram)(SOCKET,const char*,int,int)=send; // replaced by packet-path fixtures
 static SOCKET openLocal(uint32_t destination,uint16_t port,bool udp=false) {
     SOCKET s=socket(AF_INET,udp?SOCK_DGRAM:SOCK_STREAM,udp?IPPROTO_UDP:IPPROTO_TCP);if(s==INVALID_SOCKET)return s;
     if(!udp)tcpOptions(s,handshakeTimeoutMs); // bounded only until the relay starts
@@ -852,7 +864,7 @@ static void udpWorker(std::shared_ptr<Flow> f) {
             // BND.ADDR 0.0.0.0 means the address of the control connection (RFC 1928).
             if(!relay.sin_addr.s_addr){sockaddr_in peer{};int size=sizeof(peer);if(!getpeername(control,(sockaddr*)&peer,&size))relay.sin_addr=peer.sin_addr;}
             // Keep the association's control channel alive and remove the negotiation timeouts.
-            streamOptions(control,controlKeepaliveIdleMs,controlKeepaliveIntervalMs);
+            streamOptions(control,controlKeepaliveIdleMs,controlKeepaliveIntervalMs);lineOptions(control);
             if(WSAEventSelect(control,events.control,FD_READ|FD_CLOSE)){stage=UdpFailed;error=WSAGetLastError();return false;}
         }
         udp=local?openLocal(destination,f->key.dp,true):socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
@@ -864,7 +876,7 @@ static void udpWorker(std::shared_ptr<Flow> f) {
         stage=0;error=0;return true;
     };
     if(!establish()){f->close(stage,error);return;}
-    f->connected=true;trace(*f,Connected);
+    f->connected=true;if(!local)f->heard=GetTickCount64();trace(*f,Connected);
     // A lost control channel ends the proxy's association. Re-associate the same flow (a few times
     // per minute at most) so the application keeps its socket; give up and end the flow otherwise.
     unsigned reassociations=0;uint64_t reassociationWindow=GetTickCount64();
@@ -889,9 +901,9 @@ static void udpWorker(std::shared_ptr<Flow> f) {
         const std::vector<uint8_t>* outgoing=&payload;
         if(!local){message.assign(10+payload.size(),0);message[3]=1;memcpy(message.data()+4,&target,4);put16(message.data()+8,f->key.dp);
             if(!payload.empty())memcpy(message.data()+10,payload.data(),payload.size());outgoing=&message;}
-        return send(udp,outgoing->empty()?"":(const char*)outgoing->data(),(int)outgoing->size(),0)==SOCKET_ERROR?WSAGetLastError():0;
+        return sendDatagram(udp,outgoing->empty()?"":(const char*)outgoing->data(),(int)outgoing->size(),0)==SOCKET_ERROR?WSAGetLastError():0;
     };
-    uint32_t reason=Closed;
+    uint32_t reason=Closed;uint64_t awaySince=0;
     for(;;) {
         // Reset the doorbell before every check: a close() or enqueue after this point rings it
         // again, so neither can be lost to the reset.
@@ -908,7 +920,8 @@ static void udpWorker(std::shared_ptr<Flow> f) {
         bool failed=false;
         for(auto& payload:pending) {
             const int sendError=transmit(payload,destination);
-            if(sendError==WSAEWOULDBLOCK||sendError==WSAENOBUFS){count(f->rule.pid,0,0,payload.size(),f->rule.created);continue;}
+            if(!sendError)awaySince=0;else if(networkAway(sendError)&&!awaySince)awaySince=now;
+            if(sendError==WSAEWOULDBLOCK||sendError==WSAENOBUFS||(networkAway(sendError)&&elapsedSince(now,awaySince)<udpUnreachableGraceMs)){count(f->rule.pid,0,0,payload.size(),f->rule.created);continue;}
             if(sendError){reason=SendToProxyFailed;error=sendError;failed=true;break;}
             f->sent+=payload.size();traffic.add(payload.size(),0);
             if(proxiedDns&&payload.size()>=12){if(queries.size()>=16)queries.erase(queries.begin());queries.push_back({be16(payload.data()),payload,now,false});}
@@ -940,6 +953,7 @@ static void udpWorker(std::shared_ptr<Flow> f) {
             }
             const int payloadLength=length-header;
             if(payloadLength>65507)continue;
+            if(!local)f->heard=GetTickCount64();
             f->last=GetTickCount64(); // inbound traffic keeps receive-only flows (voice, server push) alive
             if(proxiedDns&&payloadLength>=2){
                 const uint16_t id=be16(data.data()+header);
@@ -983,6 +997,7 @@ static void tcpWorker(std::shared_ptr<Flow> f,SOCKET accepted) {
         if(local||!socks5_connect(remote,destination,f->key.dp,&cfg)){stage=0;error=0;break;}
         stage=SocksFailed;error=WSAGetLastError();
     }
+    if(!stage&&!local)f->heard=GetTickCount64();
     if(!stage&&!stillBound(*f))stage=PolicyClosed;
     // Reset while the alias still maps the listener's RST back to the application.
     if(stage){f->release(f->client,true);f->close(stage,error);return;}
@@ -1415,6 +1430,12 @@ API uint32_t Core_LastError(){return lastError;}
 API int Core_IsRunning(){return active&&!captureFailed&&!acceptFailed;}
 // Proxied flows still alive. The service stops an idle capture only when none remain.
 API uint32_t Core_LiveFlows(){return liveFlowCount.load();}
+// Milliseconds since this node last delivered anything on a connection that is still open; UINT32_MAX without one.
+// A line that delivers data needs no separate check.
+API uint32_t Core_ProxyHeardMs(uint32_t proxy){
+    uint64_t heard=0;{std::lock_guard lk(flowMutex);for(const auto& [key,f]:flows)if(f->alive&&f->rule.proxy==proxy)heard=(std::max)(heard,f->heard.load());}
+    return heard?(uint32_t)(std::min)(elapsedSince(GetTickCount64(),heard),(uint64_t)UINT32_MAX-1):UINT32_MAX;
+}
 // The host's own DHCP client stays out of capture. Reinjected from user mode, its broadcasts from
 // 0.0.0.0 never got an address back, so a lost lease stayed lost until xa sk5 was closed. Only
 // client-to-server packets that stay on the local network are left out (broadcast, unspecified

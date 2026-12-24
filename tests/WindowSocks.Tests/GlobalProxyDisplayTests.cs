@@ -26,6 +26,14 @@ public sealed class GlobalProxyDisplayTests
         var grace = State() with { Probes = [new(profile.Id, true, true, true, false, "203.0.113.20", null, 20, "補測中", DateTimeOffset.UtcNow) { UdpPending = true }] };
         Assert.Equal("全局代理中", GlobalProxyDisplay.From(grace, true).Title);
     }
+    [Fact] public void ALineThatIsAwayAndAComputerWithoutNetworkAreToldApart()
+    {
+        ProxyHealthStatus health = new(profile.Id, true, "", 0, null, null, null, false);
+        Assert.Equal("全局代理中", GlobalProxyDisplay.From(State() with { ProxyHealthStatuses = [health, health with { ProxyId = Guid.NewGuid(), LineDown = true }] }, true).Title);
+        var line = State() with { ProxyHealthStatuses = [health with { LineDown = true }] };
+        Assert.Equal("全局線路中斷", GlobalProxyDisplay.From(line, true).Title); Assert.Contains("不會改走直連", GlobalProxyDisplay.From(line, true).Hint);
+        Assert.Equal("電腦網路中斷", GlobalProxyDisplay.From(line with { ComputerOffline = true }, true).Title);
+    }
     [Fact] public void DisconnectShowsUnknownAndClearlyLabelsCachedDetailsUntilReconnected()
     {
         var previous = State() with { Probes = [new(profile.Id, true, true, true, true, "203.0.113.20", "203.0.113.20", 20, "", DateTimeOffset.UtcNow)] };
