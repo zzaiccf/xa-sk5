@@ -33,6 +33,7 @@ public partial class MainWindow
     private bool lastGlobalProblem;
     private DateTimeOffset lastProblemNotice = DateTimeOffset.MinValue;
     private bool trayHintShown;
+    private readonly HashSet<string> hiddenUnreachable = [], notifiedUnreachable = [];
     private static readonly TimeSpan ForegroundRefresh = TimeSpan.FromSeconds(5), BackgroundRefresh = TimeSpan.FromSeconds(15);
 
     private void InitializeExperience()
@@ -87,6 +88,27 @@ public partial class MainWindow
         OutagePanel.Header = today > 0 ? $"斷線紀錄（24 小時內 {today} 次）" : "斷線紀錄";
         SetLogText(OutageLog, snapshot.Outages.Length > 0 ? string.Join(Environment.NewLine, snapshot.Outages.Select(o => o.Label))
             : !backend.Online ? "背景服務未連線，連線後顯示。" : snapshot.SupportsOutageLog ? "尚無斷線紀錄。線路中斷、整台電腦斷網、睡眠、服務中斷及遊戲連線中斷都會記錄在這裡。" : "目前的背景服務版本尚不支援，請更新背景服務。");
+    }
+
+    // The line works, yet a program does not get through to its server: name both instead of leaving it at "代理中".
+    private void RenderUnreachable()
+    {
+        var current = backend.Online && snapshot is not null ? snapshot.Unreachable : [];
+        hiddenUnreachable.IntersectWith(current.Select(u => u.Key));
+        var shown = current.Where(u => !hiddenUnreachable.Contains(u.Key)).ToArray();
+        // Small windows keep their list: one line there, the rest in the tooltip.
+        bool brief = Workspace.ActualHeight is > 0 and < 650;
+        string full = UnreachableDestination.Summary(shown), text = brief ? UnreachableDestination.Brief(shown) : full;
+        if (UnreachableText.Text != text) UnreachableText.Text = text;
+        UnreachableBanner.ToolTip = brief && full.Length > 0 ? full : null;
+        UnreachableBanner.Padding = brief ? new(14, 2, 6, 2) : new(14, 9, 14, 9); UnreachableBanner.Margin = new(0, 0, 0, brief ? 6 : 10);
+        HideUnreachable.Padding = brief ? new(8, 2, 8, 2) : new(10, 5, 10, 5); UnreachableText.VerticalAlignment = brief ? VerticalAlignment.Center : VerticalAlignment.Top;
+        UnreachableBanner.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+    private void HideUnreachableClick(object sender, RoutedEventArgs e)
+    {
+        if (snapshot is null) return;
+        hiddenUnreachable.UnionWith(snapshot.Unreachable.Select(u => u.Key)); RenderUnreachable();
     }
 
     private void UpdateRefreshCadence()
@@ -241,7 +263,10 @@ public partial class MainWindow
         tray.Text = tip.Length > 63 ? tip[..62] + "…" : tip;
         if (tone != trayTone) { trayTone = tone; tray.Icon = TrayIconFor(tone); }
 
-        if (!preferences.NotifyProblems || IsActive && WindowState != WindowState.Minimized && IsVisible) return;
+        var unreachable = online ? snapshot.Unreachable : [];
+        if (online) notifiedUnreachable.IntersectWith(unreachable.Select(u => u.Key));
+        if (!preferences.NotifyProblems || IsActive && WindowState != WindowState.Minimized && IsVisible) { notifiedUnreachable.UnionWith(unreachable.Select(u => u.Key)); return; }
+        var newlyUnreachable = unreachable.Where(u => !notifiedUnreachable.Contains(u.Key)).ToArray();
         string? title = null, message = null;
         if (sandboxesCut) { title = "背景服務中斷"; message = "沙盒遊戲副本目前無法連網（防直連保護）。請開啟 xa sk5 到「設定」啟動背景服務。"; }
         else if (serviceLost) { title = "背景服務中斷"; message = "代理中的窗口暫停連網，正在自動重新連線；可開啟 xa sk5 查看。"; }
@@ -259,6 +284,11 @@ public partial class MainWindow
                 message = waiting.Name + " 沒有分配到節點，已暫停連網以免露出真實 IP。請增加可分配數量，或關閉不用的窗口。";
             }
         }
+        bool reach = title is null && newlyUnreachable.Length > 0;
+        if (reach) {
+            title = "代理正常，但連不到伺服器";
+            message = string.Join("、", newlyUnreachable.Take(2).Select(u => $"{u.Program} → {u.Address}:{u.Port}")) + (newlyUnreachable.Length > 2 ? $" 等 {newlyUnreachable.Length} 個位址" : "") + "。可能是線路到不了，或對方沒有開放；詳情請看 xa sk5。";
+        }
         if (title is null || message is null) return;
         var now = DateTimeOffset.UtcNow;
         if (!serviceLost && now - lastProblemNotice < TimeSpan.FromSeconds(30)) {
@@ -267,6 +297,7 @@ public partial class MainWindow
             return;
         }
         lastProblemNotice = now;
+        if (reach) notifiedUnreachable.UnionWith(newlyUnreachable.Select(u => u.Key));
         if (backgroundNotification is not null) backgroundNotification(title, message, 5000);
         else if (integrateShell) tray.ShowBalloonTip(5000, title, message, System.Windows.Forms.ToolTipIcon.Warning);
     }

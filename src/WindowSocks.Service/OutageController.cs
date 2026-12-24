@@ -13,6 +13,7 @@ public sealed partial class Controller
     private sealed class LineLook { public DateTimeOffset At = DateTimeOffset.MinValue; public string? Problem; }
     private readonly OutageTracker outages = new();
     private readonly GameDisconnectTracker disconnects = new();
+    private readonly UnreachableTracker unreachable = new();
     private readonly List<OutageRecord> outageLog = [];
     private readonly Dictionary<Guid, LineLook> lineLooks = [];
     private readonly Func<ProxyProfile, CancellationToken, Task<string?>> checkLine;
@@ -68,7 +69,10 @@ public sealed partial class Controller
             foreach (var record in outages.Observe(lines.Select(l => {
                 string? problem = lineLooks.GetValueOrDefault(l.Node.Id)?.Problem;
                 return new LineSample(l.Node.Id, l.Node.Name, problem is null, problem ?? "", l.Games);
-            }).ToArray(), online, wall)) { AddOutage(record); changed = true; if (record.Kind == OutageKind.Line) RecheckLine(record); }
+            }).ToArray(), online, wall)) {
+                AddOutage(record); changed = true;
+                if (record.Kind == OutageKind.Line) RecheckLine(record); else unreachable.Forget();
+            }
             foreach (var record in disconnects.Take(wall)) { AddOutage(record); changed = true; }
             if (lastHeartbeat is not { } beat || now - beat >= HeartbeatInterval) { WriteHeartbeat(false); lastHeartbeat = now; }
         } finally { if (changed) ReleaseGate(); else Gate.Release(); }
@@ -76,7 +80,10 @@ public sealed partial class Controller
     // The full check follows at once: its result opens the line for games that wait, and names the cause.
     private void RecheckLine(OutageRecord record)
     {
-        foreach (var node in config.Proxies.Where(p => p.Name == record.Subject)) if (lineLooks.ContainsKey(node.Id)) health.RequestProbe(node.Id, healthClock());
+        foreach (var node in config.Proxies.Where(p => p.Name == record.Subject)) {
+            unreachable.Forget(node.Id);
+            if (lineLooks.ContainsKey(node.Id)) health.RequestProbe(node.Id, healthClock());
+        }
     }
     // Nodes that carry something running right now, with the names the user knows it by.
     private Dictionary<Guid, string[]> GamesInUse()
@@ -87,7 +94,7 @@ public sealed partial class Controller
             .Concat(config.GlobalProxy.Enabled ? [(config.GlobalProxy.ProxyId, Name: "全局代理")] : []);
         return used.Where(u => config.Proxies.Any(p => p.Id == u.ProxyId)).GroupBy(u => u.ProxyId).ToDictionary(g => g.Key, g => g.Select(u => u.Name).Distinct().ToArray());
     }
-    private void NoteDisconnects(IEnumerable<(NativeEngine.FlowEvent Raw, NetworkFlowEvent Event)> events)
+    internal void NoteDisconnects(IEnumerable<(NativeEngine.FlowEvent Raw, NetworkFlowEvent Event)> events)
     {
         InstanceBinding[]? bindings = null; var owners = new Dictionary<ProcessIdentity, InstanceBinding>();
         foreach (var (raw, e) in events) {
@@ -101,7 +108,9 @@ public sealed partial class Controller
             var owner = raw.Reserved == 0 ? default : owners.Keys.FirstOrDefault(p => p.Pid == raw.Reserved);
             var process = owner.Pid != 0 ? owner : e.Process;
             bool running = LdPlayer.Identity(process.Pid) == process;
-            if (owners.TryGetValue(process, out var binding)) disconnects.Note(e, binding.TargetKey, binding.Name.Length > 0 ? binding.Name : Path.GetFileName(binding.Path), running);
+            owners.TryGetValue(process, out var binding);
+            NoteReach(raw, e, process, running, binding);
+            if (binding is not null) disconnects.Note(e, binding.TargetKey, binding.Name.Length > 0 ? binding.Name : Path.GetFileName(binding.Path), running);
             else if (config.GlobalProxy.Enabled && raw.Proxy == nativeIds.GetValueOrDefault(config.GlobalProxy.ProxyId)) {
                 // Everything on the computer uses this node: servers that end a finished connection are not news, lost lines are.
                 string name = Path.GetFileName(ProcessCatalog.ImagePath(process.Pid));
@@ -110,6 +119,23 @@ public sealed partial class Controller
             else disconnects.Note(e, null, "", false);
         }
     }
+    // "Proxying" only says that the line works. Whether it gets a program to its server shows here.
+    private void NoteReach(NativeEngine.FlowEvent raw, NetworkFlowEvent e, ProcessIdentity process, bool running, InstanceBinding? binding)
+    {
+        if (raw.Stage is not (2 or 21) || raw.Protocol != 6 || raw.Proxy == 0 || e.DestinationPort == 53) return;
+        var node = nativeIds.FirstOrDefault(n => n.Value == raw.Proxy).Key;
+        if (node == Guid.Empty) return;
+        if (raw.Stage == 2) { unreachable.Reached(node, e.DestinationAddress, e.DestinationPort); return; }
+        string path = running ? ProcessCatalog.ImagePath(process.Pid) : binding?.Path ?? "";
+        if (!UnreachableTracker.Concerns(path, binding is not null)) return;
+        string program = Path.GetFileName(path);
+        if (unreachable.Failed(node, e.DestinationAddress, e.DestinationPort, program, e.At) && WorkingNode(node) is { } name)
+            Log($"「{program}」透過節點「{name}」連不到 {e.DestinationAddress}:{e.DestinationPort}，已連續失敗 {UnreachableTracker.Failures} 次。{UnreachableDestination.Advice}未改走直連。");
+    }
+    // The name of a node that is in use and works itself; a line that is away is reported as such.
+    private string? WorkingNode(Guid id) =>
+        !outages.ComputerDown && Healthy(id) && !LineDown(id) && probes.GetValueOrDefault(id)?.Tcp != false &&
+        (config.GlobalProxy.Enabled && config.GlobalProxy.ProxyId == id || config.Bindings.Any(b => b.Enabled && b.ProxyId == id)) ? config.Proxies.FirstOrDefault(p => p.Id == id)?.Name : null;
     private void AddOutage(OutageRecord record)
     {
         int known = outageLog.FindIndex(o => o.Id == record.Id);

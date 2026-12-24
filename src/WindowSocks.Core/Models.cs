@@ -123,6 +123,8 @@ public sealed record Snapshot(ProxyProfile[] Proxies, InstanceBinding[] Bindings
     public bool SupportsOutageLog { get; init; }
     public OutageRecord[] Outages { get; init; } = [];
     public bool ComputerOffline { get; init; }
+    // Addresses that programs ask for in vain through a line that works, latest first (empty for older services).
+    public UnreachableDestination[] Unreachable { get; init; } = [];
     // Set while the service keeps verified routes alive after resume or a network change.
     public DateTimeOffset? NetworkRecoveryUntil { get; init; }
 }

@@ -5,16 +5,22 @@ namespace WindowSocks.Core;
 public sealed record UpdateReminderState(string? SkippedVersion);
 public sealed record UpdateSourcePreference(string ManifestUrl);
 
-// Recommends a newer release when xa sk5 starts with Windows (the --autostart launch). It only
-// checks and asks; downloading and installing stay in the update window, after the user agrees.
+// Asks about a newer release whenever the user opens xa sk5: at a start by hand, after a start with
+// Windows (the --autostart launch) and when its window comes back from the tray. It only checks and
+// asks; downloading and installing stay in the update window, after the user agrees.
 public static class UpdateReminder
 {
     public const string AutostartArgument = "--autostart";
     public const int NotesLimit = 1200;
     public static string StateFile => Path.Combine(UpdatePaths.UserData, "update-reminder.json");
     // Right after sign-in the network is often not up yet. A failed check is retried quietly;
-    // after the last attempt the reminder waits for the next start with Windows.
+    // after the last attempt the reminder waits until xa sk5 is opened again.
     public static readonly TimeSpan[] CheckDelays = [TimeSpan.FromSeconds(45), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)];
+    // Opened by hand: the user is there, so ask soon.
+    public static readonly TimeSpan[] OpenedDelays = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(20), TimeSpan.FromMinutes(2)];
+    // The window of a running copy may be opened many times a day: the source is asked again after ten
+    // minutes, and the user about the same version again after four hours. A new start always asks.
+    public static readonly TimeSpan LookAgain = TimeSpan.FromMinutes(10), AskAgain = TimeSpan.FromHours(4);
 
     public static bool IsAutostart(IEnumerable<string> arguments) => arguments.Contains(AutostartArgument, StringComparer.OrdinalIgnoreCase);
 
@@ -53,9 +59,9 @@ public static class UpdateReminder
         return text.Length == 0 ? "（此版本沒有附更新說明）" : text.Length <= NotesLimit ? text : text[..NotesLimit].TrimEnd() + "…";
     }
 
-    public static async Task<AppRelease?> CheckAsync(ReleaseClient client, Uri source, Func<TimeSpan, CancellationToken, Task> delay, CancellationToken ct)
+    public static async Task<AppRelease?> CheckAsync(ReleaseClient client, Uri source, Func<TimeSpan, CancellationToken, Task> delay, CancellationToken ct, TimeSpan[]? delays = null)
     {
-        foreach (var wait in CheckDelays) {
+        foreach (var wait in delays ?? CheckDelays) {
             await delay(wait, ct);
             try { return await client.CheckAsync(source, ct); }
             // Offline, a timeout or a release still uploading: try again later.

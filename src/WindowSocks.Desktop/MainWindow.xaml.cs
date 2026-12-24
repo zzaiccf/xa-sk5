@@ -74,12 +74,14 @@ public partial class MainWindow : Window
         this.backend = backend ?? throw new ArgumentNullException(nameof(backend));
         startupRequest = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         this.backgroundNotification = backgroundNotification;
+        if (integrateShell) findRelease = FindRelease;
         this.confirmBulkAction = confirmBulkAction ?? ((message, title) => MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
         this.startup = startup ?? new PreviewStartupController();
         this.serviceSession = serviceSession ?? (integrateShell ? new DesktopProxySession(backend) : new PreviewProxySession());
         InitializeComponent(); InitializeExperience(); LdPath.Text = backend.ConsolePath; ProductVersionText.Text = AboutVersionText.Text = AppReleasePackage.CurrentVersion + " · 預覽版";
         RenderStartup();
         Activated += async (_, _) => { if (this.integrateShell && !taskbarRequesting) await RefreshTaskbar(); };
+        IsVisibleChanged += (_, _) => NoteWindowOpened(); StateChanged += (_, _) => NoteWindowOpened();
         Activated += (_, _) => { if (pendingRecommendation is not null) Dispatcher.BeginInvoke(new Action(ShowPendingRecommendation)); };
         trayIcon = LoadTrayIcon();
         tray = new() { Icon = trayIcon, Visible = integrateShell, Text = "xa sk5" };
@@ -104,7 +106,9 @@ public partial class MainWindow : Window
                 } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException) { ShellHint.Text = "捷徑設定未完成：" + ex.Message; }
             }
             string[] arguments = Environment.GetCommandLineArgs(); int index = Array.IndexOf(arguments, "--update-result");
-            if (this.integrateShell && UpdateReminder.IsAutostart(arguments)) _ = RecommendUpdateAtStartup();
+            // Right after an update the result is shown instead.
+            if (index < 0) _ = RecommendUpdate(UpdateReminder.IsAutostart(arguments) ? UpdateReminder.CheckDelays : UpdateReminder.OpenedDelays);
+            else lastUpdateLook = DateTimeOffset.UtcNow;
             if (index >= 0 && index + 1 < arguments.Length) try {
                 string path = Path.GetFullPath(arguments[index + 1]);
                 if (path.StartsWith(Path.Combine(UpdatePaths.UserData, "Updates") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && new FileInfo(path).Length < 32768) {
@@ -369,7 +373,7 @@ public partial class MainWindow : Window
         DiagnosticsText.Text = $"背景服務：{(backend.Online ? "已連線" : "未連線")}\n原生核心：{(snapshot.Diagnostics.CorePresent ? "已就緒" : "缺少檔案")}\nWinDivert：{(snapshot.Diagnostics.DriverPresent ? "檔案存在，載入結果以核心狀態為準" : "缺少官方驅動檔案")}\n{snapshot.Diagnostics.Detail}\n\nWindows x64／IPv4 TCP、UDP：雷電 NAT、一般程序與子程序、全局代理。\n不同遊戲及模擬器仍需逐一驗收。核心及驅動崩潰時不保證零直連。";
         SetLogText(Logs, string.Join(Environment.NewLine, snapshot.Diagnostics.Logs));
         SetLogText(NetworkEvents, snapshot.FlowEvents.Length == 0 ? "尚無連線事件。啟動遊戲或代理中的程式後會自動收集。" : string.Join(Environment.NewLine, snapshot.FlowEvents.TakeLast(40).Select(e => e.Label)));
-        RenderOutages();
+        RenderOutages(); RenderUnreachable();
         BatchSandboxButton.Content = SandboxBatchLabel;
         if (MuMuPath.Text != backend.MuMuConsolePath) MuMuPath.Text = backend.MuMuConsolePath;
         AutoStatus.Text = snapshot.AutoProxy.Enabled ? "自動代理已開啟" : "手動模式";
@@ -514,7 +518,7 @@ public partial class MainWindow : Window
         else if (integrateShell) tray.ShowBalloonTip(8000, title, text, System.Windows.Forms.ToolTipIcon.Warning);
     }
     private void UpdateGlobalDuration() => GlobalDuration.Text = GlobalProxyDisplay.Duration(snapshot, backend.Online, DateTimeOffset.UtcNow);
-    private void WorkspaceSizeChanged(object sender, SizeChangedEventArgs e) => UpdateSummaryCards();
+    private void WorkspaceSizeChanged(object sender, SizeChangedEventArgs e) { UpdateSummaryCards(); if (UnreachableBanner is not null) RenderUnreachable(); }
     private void UpdateSummaryCards()
     {
         if (SummaryCards is null || Pages is null || GlobalBanner is null) return;

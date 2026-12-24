@@ -68,6 +68,14 @@ public sealed class UpdateReminderTests : IDisposable
         Assert.Equal("0.1.43", release?.Version); Assert.Equal(3, calls); Assert.Equal(UpdateReminder.CheckDelays, waits);
     }
 
+    [Fact] public async Task OpenedByHandItAsksWithinSeconds()
+    {
+        int calls = 0; var waits = new List<TimeSpan>();
+        using var client = new ReleaseClient(new Handler(() => ++calls < 2 ? throw new HttpRequestException("offline") : Manifest(Release("0.1.43"))));
+        Assert.Equal("0.1.43", (await UpdateReminder.CheckAsync(client, Source, (wait, _) => { waits.Add(wait); return Task.CompletedTask; }, default, UpdateReminder.OpenedDelays))?.Version);
+        Assert.Equal(UpdateReminder.OpenedDelays[..2], waits); Assert.True(waits[0] <= TimeSpan.FromSeconds(3));
+    }
+
     [Fact] public async Task GivesUpUntilTheNextStartWhenEveryAttemptFails()
     {
         int calls = 0;
