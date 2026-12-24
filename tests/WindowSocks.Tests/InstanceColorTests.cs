@@ -74,8 +74,17 @@ public sealed class StartPageTests
 {
     [Fact] public void DefaultsOpenOnlyTheIpLookupPage()
     {
-        Assert.Equal(["https://ipinfo.io/"], StartPages.Opened(StartPages.Defaults()));
+        Assert.Equal(["https://www.whatismyip.com.tw/tw/"], StartPages.Opened(StartPages.Defaults()));
+        Assert.Equal(["https://ip.me/", "https://a.example/"], StartPages.WithBackup([StartPages.IpPage, "https://a.example/"]));
         Assert.Empty(StartPages.Opened(null));
+    }
+    [Fact] public void ListsSavedByOlderVersionsGetTheClearerIpPageInTheSamePlace()
+    {
+        BrowserStartPage other = new("https://example.com/", true), former = new("https://ipinfo.io/", true), current = new(StartPages.IpPage, true);
+        Assert.Equal([other, current], StartPages.Upgrade([other, former]));
+        Assert.Equal([current with { Enabled = false }], StartPages.Upgrade([former with { Enabled = false }])); // unticked stays unticked
+        Assert.Equal([former, current], StartPages.Upgrade([former, current]));
+        Assert.Empty(StartPages.Upgrade(null));
     }
     [Fact] public void AddressesAreNormalisedAndUnsafeOnesRejected()
     {

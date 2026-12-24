@@ -46,6 +46,15 @@ internal static partial class Program
             Check(Choices()[1].Problem.Contains(Choices()[0].Name) && Choices()[0].Problem.Length > 0, "Two instances on one node were not flagged on their rows.");
             Choices()[1].ProxyId = b.ProxyId;
             Check(Choices().All(r => r.Problem.Length == 0), "Fixing the duplicate left a problem on a row.");
+            // A browser instance on a node neither blocks the game nor takes one of its ten places.
+            string places = ((TextBlock)window.FindName("InstanceCountText")).Text;
+            var chrome = new BrowserInstanceProfile { Name = "Chrome A", ProxyId = b.ProxyId, ColorIndex = 5, MirrorDirectory = @"C:\x\Application" };
+            fixture.State = fixture.State with { BrowserInstances = [chrome], Bindings = [.. fixture.State.Bindings, new InstanceBinding { TargetKey = chrome.TargetKey, Kind = "Browser", Name = chrome.Name, ProxyId = chrome.ProxyId }] };
+            await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!;
+            Check(Choices().All(r => r.Problem.Length == 0) && Choices()[1].Options.Single(o => o.Id == b.ProxyId) is { Usable: true, Free: false } shared && shared.Label.Contains("Chrome A") && shared.Label.Contains("共用"), "A node shared with a browser instance was refused or not named.");
+            Check(((TextBlock)window.FindName("InstanceCountText")).Text == places, "A browser instance used one of the ten game places.");
+            fixture.State = fixture.State with { BrowserInstances = [], Bindings = fixture.State.Bindings.Where(x => x.Kind != "Browser").ToArray() };
+            await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!;
             Check(((CheckBox)window.FindName("SimulateAdmin")).IsChecked == true, "Compatibility setting was not restored.");
             Check(((DataGrid)window.FindName("Instances")).Items.Count == 3, "Instances missing from sandbox list.");
             var instancesCard = (FrameworkElement)window.FindName("InstancesCard");
@@ -164,6 +173,15 @@ internal static partial class Program
             await Until(() => backend.PreparedProfiles is { Length: 3 } && ((Button)window.FindName("PrepareButton")).IsEnabled);
             Check(backend.Installs == 2 && backend.PreparedProfiles!.Select(p => p.ProxyId).SequenceEqual(requestedLines), "Prepare did not automatically install and retain every selected line.");
             Check(((DataGrid)window.FindName("Instances")).Items.Count == 3, "Prepared third instance did not appear in the launch list.");
+            // A browser belongs in its own window: nothing is copied or locked for it.
+            string browserExe = Path.Combine(sourceFolder, "chrome.exe"); File.WriteAllText(browserExe, "synthetic non-executable input");
+            var preparedGame = backend.PreparedProfiles;
+            ((TextBox)window.FindName("SourcePath")).Text = browserExe;
+            await Until(() => ((TextBlock)window.FindName("CompatibilityHint")).Text.Contains("瀏覽器多開"));
+            ((Button)window.FindName("PrepareButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Until(() => ((TextBlock)window.FindName("ProgressText")).Text.Contains("瀏覽器多開") && ((Button)window.FindName("PrepareButton")).IsEnabled);
+            Check(ReferenceEquals(preparedGame, backend.PreparedProfiles), "A browser was prepared as a sandbox game.");
+            ((TextBox)window.FindName("SourcePath")).Text = sourcePath; await Task.Delay(300);
             Guid savedA = Choices()[0].InstanceId!.Value;
             Choices()[0].ProxyId = Guid.Empty; // network-only change: the one button saves it without re-preparing
             ((Button)window.FindName("PrepareButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

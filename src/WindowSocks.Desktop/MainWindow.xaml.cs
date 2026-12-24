@@ -518,12 +518,28 @@ public partial class MainWindow : Window
         else if (integrateShell) tray.ShowBalloonTip(8000, title, text, System.Windows.Forms.ToolTipIcon.Warning);
     }
     private void UpdateGlobalDuration() => GlobalDuration.Text = GlobalProxyDisplay.Duration(snapshot, backend.Online, DateTimeOffset.UtcNow);
+    // Narrow windows drop the least important columns instead of squeezing every address beyond recognition.
+    private void ListSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged || sender is not DataGrid grid) return;
+        DataGridColumn[] expendable = grid == TargetGrid ? [TargetEntryColumn, TargetDurationColumn, TargetTrafficColumn, TargetAccountColumn] : grid == RuleGrid ? [RuleMembersColumn, RuleAllocationColumn] : [ProxyLatencyColumn];
+        static double Needed(IEnumerable<DataGridColumn> columns) => columns.Sum(c => c.Width.IsAbsolute ? c.Width.Value : Math.Max(c.MinWidth, 80));
+        var shown = grid.Columns.ToList();
+        foreach (var column in expendable) if (Needed(shown) > grid.ActualWidth - 14) shown.Remove(column);
+        if (expendable.All(c => c.Visibility == (shown.Contains(c) ? Visibility.Visible : Visibility.Collapsed))) return;
+        foreach (var column in expendable) column.Visibility = shown.Contains(column) ? Visibility.Visible : Visibility.Collapsed;
+        // The grid has squeezed the columns that stay before this runs; give them their widths back once it has settled.
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => {
+            foreach (var column in shown.Where(c => c.Width.IsAbsolute)) { double width = column.Width.Value; column.Width = DataGridLength.SizeToHeader; column.Width = new DataGridLength(width); }
+        }));
+    }
     private void WorkspaceSizeChanged(object sender, SizeChangedEventArgs e) { UpdateSummaryCards(); if (UnreachableBanner is not null) RenderUnreachable(); }
     private void UpdateSummaryCards()
     {
         if (SummaryCards is null || Pages is null || GlobalBanner is null) return;
         // Small screens: give the table the room instead of the subtitle and summary cards.
         PageSubtitle.Visibility = Workspace.ActualHeight is > 0 and < 600 ? Visibility.Collapsed : Visibility.Visible;
+        TargetEmptyIcon.Visibility = PageSubtitle.Visibility;
         SummaryCards.Visibility = Pages.SelectedIndex == 3 || Workspace.ActualHeight is > 0 and < 560 || GlobalBanner.Visibility == Visibility.Visible && Workspace.ActualHeight is > 0 and < 650 ? Visibility.Collapsed : Visibility.Visible;
     }
     private static string Size(long n) => n >= 1048576 ? $"{n / 1048576d:F1} MB" : $"{n / 1024d:F1} KB";
@@ -581,7 +597,7 @@ public partial class MainWindow : Window
         if (RuleGrid.SelectedItems.Count != 1 || RuleGrid.SelectedItem is not ProxyRuleItem rule) return;
         if (BrowserIdFromKey(rule.Key) is { } browserId) { _ = OpenBrowsersGuarded(browserId); return; }
         if (rule.Key == "vmware") VmwareClick(sender, e);
-        else if (rule.Key.StartsWith("sandbox:", StringComparison.Ordinal)) SandboxClick(rule, e);
+        else if (rule.Key.StartsWith("sandbox:", StringComparison.Ordinal)) _ = OpenSandboxGuarded(rule.Key);
         else if (rule.Key == "automatic") AutoProxyClick(sender, e);
         else {
             WindowFilter.SelectedIndex = 1; SelectWorkspace(0); TargetGrid.UnselectAll();
@@ -889,7 +905,7 @@ public partial class MainWindow : Window
     private async void GlobalProxyClick(object sender, RoutedEventArgs e) {
         var state = snapshot ?? backend.EditorState;
         if (state.Proxies.Length == 0) { StatusText.Text = "請先匯入代理。"; return; }
-        var dialog = new GlobalProxyWindow(state.Proxies, state.GlobalProxy, state.Probes, serviceVersion: backend.Online ? state.Diagnostics.Version : null, remoteBypassSupported: backend.Online ? state.SupportsRemoteControlBypass : null) { Owner = this };
+        var dialog = new GlobalProxyWindow(state.Proxies, state.GlobalProxy, state.Probes, serviceVersion: backend.Online ? state.Diagnostics.Version : null, remoteBypassSupported: backend.Online ? state.SupportsRemoteControlBypass : null, state: state) { Owner = this };
         if (dialog.ShowDialog() != true || dialog.Settings is null) return;
         await Run("正在套用全局代理…", async () => {
             await Refresh(false, skipDiscovery: true); RequireServiceVersion(new(0, 1, 9), "全局代理");
@@ -998,7 +1014,7 @@ public partial class MainWindow : Window
     private async void BindClick(object sender, RoutedEventArgs e)
     {
         var selected = TargetGrid.SelectedItems.Cast<TargetRow>().Select(r => r.Target).ToArray();
-        if (selected.Any(t => t.Kind == "Sandbox")) { SandboxClick(sender, e); return; }
+        if (selected.FirstOrDefault(t => t.Kind == "Sandbox") is { } sandboxTarget) { _ = OpenSandboxGuarded(sandboxTarget.Key); return; }
         if (selected.FirstOrDefault(t => t.Kind == "Browser") is { } browserTarget) { _ = OpenBrowsersGuarded(BrowserIdFromKey(browserTarget.Key)); return; }
         if (selected.Any(t => t.Kind == "VMware")) { VmwareClick(sender, e); return; }
         if (selected.Length == 0) { MessageBox.Show(this, "請先在清單中選取窗口，或用「自動代理規則」設定持續套用的規則。", "xa sk5"); return; }
@@ -1131,9 +1147,9 @@ public partial class MainWindow : Window
         public string ConnectionHint => (ConnectedAt is null ? "尚未連入代理，或背景服務尚未提供計時。" : $"本次代理自 {ConnectedAt.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} 啟用；暫停、換 IP 或重開窗口會重新計時。") + $"\n連線 TCP / UDP：{Connections}";
         public event PropertyChangedEventHandler? PropertyChanged;
         public void UpdateDuration() => PropertyChanged?.Invoke(this, new(nameof(ConnectionDuration)));
-        public string Uploaded => "↑ " + Traffic.Split('/')[0].Trim();
-        public string Downloaded => Traffic.Contains('/') ? "↓ " + Traffic.Split('/')[1].Trim() : "—";
-        public string StateLabel => State.Contains("電腦網路中斷") ? "電腦斷網" : State.Contains("線路中斷") ? "線路中斷" : State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State.Contains("名額已滿") ? "名額已滿" : State.Contains("沒有節點") ? "沒有節點" : State.StartsWith("接續遊戲中", StringComparison.Ordinal) ? "接續中" : State.Contains("待命") ? "待命" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
+        public string Uploaded => Traffic.Contains('/') ? "↑ " + Traffic.Split('/')[0].Trim() : "—";
+        public string Downloaded => Traffic.Contains('/') ? "↓ " + Traffic.Split('/')[1].Trim() : "";
+        public string StateLabel => State.Contains("電腦網路中斷") ? "電腦斷網" : State.Contains("線路中斷") ? "線路中斷" : State.Contains("UDP 異常") ? "UDP 異常" : State.Contains("網路恢復中") ? "網路恢復中" : State == "正在驗證出口" ? "驗證出口中" : State == "正在啟動" ? "正在啟動" : State == "尚未建立" ? "未啟動" : State is "需要處理" or "等待防火牆保護" ? State : State.Contains("名額已滿") ? "名額已滿" : State.Contains("沒有節點") ? "沒有節點" : State.StartsWith("接續遊戲中", StringComparison.Ordinal) ? "接續中" : State.Contains("待命") ? "待命" : State.Contains("封鎖") ? "已封鎖" : State.Contains("準備未完成") ? "準備未完成" : State.Contains("等待網路準備") ? "等待準備" : State.Contains("待確認") ? "待確認" : State.Contains("本地網路已套用") ? "本地網路" : State.Contains("代理執行中") || State.Contains("代理規則已套用") ? "代理中" : State.Contains("全局") ? "全局規則" : State.Contains("等待") ? "等待啟動" : State.Contains("未啟動") ? "未啟動" : State.Contains("核心") ? "核心未啟用" : "未代理";
         public string Tone => WaitsForLine(State) ? "danger" : State.Contains("UDP 異常") || State.Contains("網路恢復中") || State.Contains("使用本機網路") ? "warning" : State.Contains("封鎖") || State.Contains("異常") || State.Contains("準備未完成") ? "danger" : State.Contains("代理執行中") || State.Contains("代理規則已套用") || State.Contains("本地網路已套用") ? "success" : State.Contains("等待") || State.Contains("待確認") || State == "正在驗證出口" || State == "正在啟動" ? "warning" : "neutral";
         public string Connections { get; init; } = "—";
         public string Members { get; init; } = "";

@@ -165,7 +165,7 @@ public sealed partial class Controller
         ProxyOwnershipLedger.From(config,vmwareRuntime).Require(profile.ProxyId,profile.TargetKey,"Sandbox");
         if (!profile.UseLocalNetwork && !config.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("線路已移除，請重新選取。");
         var old = config.SandboxInstances.SingleOrDefault(p => p.Id == profile.Id);
-        if (profile.ColorIndex < 0) profile = profile with { ColorIndex = old is { ColorIndex: >= 0 } ? old.ColorIndex : InstanceColors.Next(InstanceColors.ForSandboxes(config.SandboxInstances.Where(p => p.Id != profile.Id)).Values) };
+        if (profile.ColorIndex < 0) profile = profile with { ColorIndex = old is { ColorIndex: >= 0 } ? old.ColorIndex : InstanceColors.Next(InstanceColors.For(config.SandboxInstances.Where(p => p.Id != profile.Id), config.BrowserInstances).Values) };
         if (old is null && config.SandboxInstances.Count >= 10) throw new InvalidOperationException("最多建立十個沙盒實例。");
         if (old is not null && (old.BoxName != profile.BoxName || old.LauncherPath != profile.LauncherPath || old.WorkingDirectory != profile.WorkingDirectory || old.FileRoot != profile.FileRoot))
             throw new InvalidOperationException("已保存實例不可更換沙盒身分或遊戲位置，請另建實例。");
@@ -175,7 +175,7 @@ public sealed partial class Controller
         profile = profile with { Enabled = false };
         var profiles = config.SandboxInstances.Where(p => p.Id != profile.Id).Append(profile).ToList();
         var bindings = config.Bindings.Where(b => b.TargetKey != profile.TargetKey).ToList();
-        if (bindings.Count >= 10) throw new InvalidOperationException("管理數量已達十個。");
+        if (bindings.Count(b => b.Kind != "Browser") >= 10) throw new InvalidOperationException("遊戲與窗口已達十個，請先移除不使用的實例或規則（瀏覽器多開不計入）。");
         bindings.Add(new() { TargetKey = profile.TargetKey, Kind = "Sandbox", Name = profile.Name, Path = profile.LauncherPath, ProxyId = profile.ProxyId, Enabled = false });
         ReplaceSandboxFirewallImages(images);
         store.Save(config with { SandboxInstances = profiles, Bindings = bindings });
@@ -196,14 +196,14 @@ public sealed partial class Controller
         if(profile.RemovalPending)throw new InvalidOperationException("此實例正在清理，不能啟動。");
         ProxyOwnershipLedger.From(config,vmwareRuntime).Require(profile.ProxyId,profile.TargetKey,"Sandbox");
         sandboxIdentityUnavailable.Remove(id);
-        if (!NativeEngine.SupportsP0RoutingSafety) throw new InvalidOperationException("桌面沙盒需要 0.1.31 原生核心的封包身分保護，請安裝／修復元件。");
+        if (!NativeEngine.SupportsP0RoutingSafety) throw new InvalidOperationException("沙盒多開需要 0.1.31 原生核心的封包身分保護，請安裝／修復元件。");
         if (running || sandboxTickets.TryGetValue(id, out var pending) && pending.Expires > DateTimeOffset.UtcNow)
             throw new InvalidOperationException("此實例已執行或正在啟動，不會重複開啟。");
         try { _ = File.GetAttributes(profile.LauncherPath); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new InvalidOperationException($"服務無法讀取遊戲副本（{ex.GetType().Name} / {ex.HResult:X8}）：{ex.Message}"); }
-        if (!SandboxNetworkReady(profile)) throw new InvalidOperationException("線路未通過檢測或出口重複，未啟動遊戲。");
-        if (!profile.UseLocalNetwork && config.Bindings.Any(b => b.TargetKey != profile.TargetKey && b.ProxyId == profile.ProxyId)) throw new InvalidOperationException("此線路仍被其他窗口使用。");
-        if (config.Bindings.Count(b => b.TargetKey != profile.TargetKey) >= 10) throw new InvalidOperationException("管理數量已達十個。");
+        if (!SandboxNetworkReady(profile)) throw new InvalidOperationException(ExitTwinName(profile.TargetKey, profile.ProxyId) is { } twin
+            ? $"此節點的出口 IP 和{twin}相同，未啟動遊戲；請改選出口不同的節點。" : "節點未通過檢測，未啟動遊戲。");
+        if (config.Bindings.Count(b => b.TargetKey != profile.TargetKey && b.Kind != "Browser") >= 10) throw new InvalidOperationException("遊戲與窗口已達十個，請先移除不使用的實例或規則（瀏覽器多開不計入）。");
         EnsureEngine(); profile = profile with { Enabled = true };
         sandboxMembershipRevision++;
         config.SandboxInstances = config.SandboxInstances.Select(p => p.Id == id ? profile : p).ToList();
@@ -276,7 +276,7 @@ public sealed partial class Controller
             SandboxRuntime.Query(helper.Pid) is not { } member || member.BoxName != profile.BoxName || member.OwnerSid != OwnerSid)
             throw new InvalidOperationException("出口驗證程序身分不符。");
         var probe = probes.GetValueOrDefault(profile.ProxyId);
-        if (!profile.Enabled || !Healthy(profile.ProxyId) || DuplicateExit(profile.ProxyId) || !SandboxInstances.ExitMatches(report, probe))
+        if (!profile.Enabled || !Healthy(profile.ProxyId) || ExitRepeated(profile.TargetKey, profile.ProxyId) || !SandboxInstances.ExitMatches(report, probe))
             throw new InvalidOperationException($"沙盒出口驗證未通過（TCP：{report.TcpExit ?? "未收到回覆"}，UDP：{report.UdpExit ?? "未收到回覆"}），未啟動遊戲。");
         sandboxNetworkChecks[report.Id] = report;
         Log($"沙盒「{profile.Name}」TCP／UDP 實測出口吻合；直接 DNS 檢測：{(report.DirectDns ? "通過" : "未通過")}。共享 Windows DNS 另行驗證。");

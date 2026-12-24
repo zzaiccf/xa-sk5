@@ -31,8 +31,10 @@ public sealed record ProxyAllocation(int Used, int? Limit, string ReservedBy = "
             .Concat(vmware.Settings.ByStartup || vmware.Settings.RuleDeleted ? [] : vmware.Settings.Machines.Where(m => m.ProxyId == id && !m.UseLocalNetwork).Select(m => m.VmxPath)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         int used = holders.Count + machines; var rule = state.AutoProxy;
         bool automatic = rule.Enabled && rule.Kind != "Emulator", byStartup = state.Vmware is { } vm && vm.Settings is { Enabled: true, ByStartup: true, RuleDeleted: false };
-        if (state.GlobalProxy.Enabled && state.GlobalProxy.ProxyId == id) return new(used, null, "全局代理");
-        if (holders.FirstOrDefault(b => !b.SharedProxy) is { } alone) return new(used, null, ProxyOwnershipLedger.Holder(alone));
+        // A browser instance may sit next to a sandbox or the global proxy, so there can be more than one.
+        var alone = holders.Where(b => !b.SharedProxy).Select(ProxyOwnershipLedger.Holder).ToList();
+        if (state.GlobalProxy.Enabled && state.GlobalProxy.ProxyId == id) alone.Insert(0, "全局代理");
+        if (alone.Count > 0) return new(used, null, string.Join("、", alone));
         // Windows and virtual machines never share a node with each other.
         if (machines > 0) return byStartup ? new(used, state.Vmware!.Settings.PerProxy) : new(used, null, "VMware 虛擬機");
         return new(used, automatic ? ProxyCapacity.For(id, rule.PerProxy, rule.ProxyCapacities) : holders.Count == 0 && byStartup ? state.Vmware!.Settings.PerProxy : null);
@@ -41,6 +43,6 @@ public sealed record ProxyAllocation(int Used, int? Limit, string ReservedBy = "
     public static int? TotalRemaining(Snapshot state, IEnumerable<ProxyAllocation> nodes)
     {
         var limited = nodes.Where(n => n.ReservedBy.Length == 0 && n.Limit.HasValue).ToArray();
-        return limited.Length == 0 ? null : Math.Min(limited.Sum(n => n.Remaining!.Value), Math.Max(0, MaximumWindows - state.Bindings.Count(b => !b.Idle)));
+        return limited.Length == 0 ? null : Math.Min(limited.Sum(n => n.Remaining!.Value), Math.Max(0, MaximumWindows - state.Bindings.Count(b => b.TakesPlace)));
     }
 }

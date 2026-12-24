@@ -20,6 +20,8 @@ public sealed class UiPreferences
     public bool ColorInstanceWindows { get; set; } = true;
     // Pages a browser instance opens when started from xa sk5 (ticked ones, in order).
     public System.Collections.Generic.List<BrowserStartPage> BrowserStartPages { get; set; } = StartPages.Defaults();
+    // Which defaults the saved list knows; 0 in files written up to 0.1.49.
+    public int StartPagesRevision { get; set; }
     public int SandboxLaunchIntervalSeconds { get; set; } = 10;
 
     public const int MinLaunchInterval = 1, MaxLaunchInterval = 300;
@@ -35,10 +37,13 @@ public sealed class UiPreferences
         try {
             if (File.Exists(FilePath) && new FileInfo(FilePath).Length < 65536) {
                 var loaded = JsonSerializer.Deserialize<UiPreferences>(File.ReadAllText(FilePath), Json.Options);
-                if (loaded is not null) { loaded.SandboxLaunchIntervalSeconds = ClampInterval(loaded.SandboxLaunchIntervalSeconds); return loaded; }
+                if (loaded is not null) {
+                    if (loaded.StartPagesRevision < StartPages.Revision) { loaded.BrowserStartPages = StartPages.Upgrade(loaded.BrowserStartPages); loaded.StartPagesRevision = StartPages.Revision; }
+                    loaded.SandboxLaunchIntervalSeconds = ClampInterval(loaded.SandboxLaunchIntervalSeconds); return loaded;
+                }
             }
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
-        return new UiPreferences();
+        return new UiPreferences { StartPagesRevision = StartPages.Revision };
     }
 
     public void Save()

@@ -67,7 +67,7 @@ public static class AutoProxyPlanner
             ? candidates.Where(t => t.Running && t.Processes.Length > 0).OrderBy(t => t.Processes.Min(p => p.CreatedFileTime)).ThenBy(t => t.Key, StringComparer.Ordinal)
             : candidates.OrderBy(t => t.Kind).ThenBy(t => t.Index).ThenBy(t => t.Processes.FirstOrDefault().CreatedFileTime).ThenBy(t => t.Key, StringComparer.Ordinal);
         foreach (var target in ordered) {
-            if (bindings.Count(b => !b.Idle) + items.Count >= 10) break;
+            if (bindings.Count(b => b.TakesPlace) + items.Count >= 10) break;
             if (skip.Contains(target.Key) || target.Processes.Any(usedProcesses.Contains)) continue;
             var proxy = pool.FirstOrDefault(id => counts.GetValueOrDefault(id) < ProxyCapacity.For(id, perProxy, capacities));
             if (proxy == Guid.Empty) break;

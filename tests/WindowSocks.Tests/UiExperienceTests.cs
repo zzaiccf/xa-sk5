@@ -95,6 +95,13 @@ public sealed class UiExperienceTests
             Assert.True(loaded.CloseToTray);
             Assert.Equal(2, loaded.LastPage);
             Assert.Equal(UiPreferences.MaxLaunchInterval, loaded.SandboxLaunchIntervalSeconds);
+            // The former IP page is replaced once; adding it back afterwards is the user's choice.
+            Assert.Equal(StartPages.Revision, loaded.StartPagesRevision);
+            File.WriteAllText(UiPreferences.FilePath, "{\"browserStartPages\":[{\"url\":\"https://ipinfo.io/\",\"enabled\":true}]}");
+            UiPreferences.Reset();
+            Assert.Equal([StartPages.IpPage], StartPages.Opened(UiPreferences.Current.BrowserStartPages));
+            UiPreferences.Current.BrowserStartPages = [new("https://ipinfo.io/", true)]; UiPreferences.Current.Save(); UiPreferences.Reset();
+            Assert.Equal(["https://ipinfo.io/"], StartPages.Opened(UiPreferences.Current.BrowserStartPages));
             File.WriteAllText(UiPreferences.FilePath, "{ not json");
             UiPreferences.Reset();
             Assert.False(UiPreferences.Current.CloseToTray);

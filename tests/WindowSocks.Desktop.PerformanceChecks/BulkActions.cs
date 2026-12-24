@@ -54,6 +54,15 @@ internal static partial class Program
                 Bindings = [new() { TargetKey = "fixture-game", Name = "Synthetic game", Kind = "Process", ProxyId = fixture.Initial.Proxies[1].Id, Processes = [new(777777, 100)], IncludeChildren = true }]
             };
             await Refresh(); Workspace(0);
+            // Both kinds of instances open from one menu, and the toolbar still fits at the minimum width.
+            var instances = (MenuItem)((Menu)main.FindName("InstancesMenu")).Items[0]; instances.IsSubmenuOpen = true;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(instances.Items.OfType<MenuItem>().Select(m => (string)m.Header).ToArray() is [var games, var browsers, _] && games.Contains("沙盒多開") && browsers.Contains("瀏覽器多開"), "The instances menu does not list both kinds.");
+            if (((System.Windows.Controls.Primitives.Popup)instances.Template.FindName("PART_Popup", instances))?.Child is FrameworkElement { ActualWidth: > 0 } both) SaveBulkElement(both, Path.Combine(output, "instances-menu.png"));
+            instances.IsSubmenuOpen = false;
+            var last = (Button)main.FindName("GlobalProxyButton"); var filter = (ComboBox)main.FindName("WindowFilter"); var more = (Menu)main.FindName("RuntimeMenu"); var workspace = (Grid)main.FindName("Workspace");
+            Check(last.TranslatePoint(new Point(last.ActualWidth, 0), workspace).X <= workspace.ActualWidth + 1 && more.TranslatePoint(new Point(more.ActualWidth, 0), workspace).X <= filter.TranslatePoint(new Point(), workspace).X + 1, "Minimum-width window toolbar clips or overlaps.");
+            SaveBulkImage(main, Path.Combine(output, "window-toolbar-minimum.png"));
             var global = fixture.State.GlobalProxy; Check(close.IsEnabled, "Individual process scopes did not enable the close option.");
             var menu = (MenuItem)((Menu)main.FindName("RuntimeMenu")).Items[0]; menu.IsSubmenuOpen = true;
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);

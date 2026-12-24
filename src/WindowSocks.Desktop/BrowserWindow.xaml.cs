@@ -17,13 +17,18 @@ public partial class BrowserWindow : Window
     private BrowserInstall[] installs = [];
     private bool busy, refreshing;
     private HashSet<Guid> preferred;
-    private string nodeStamp = "";
+    private bool rendering;
+    // The instance shown in the change-node picker and the node it had when shown.
+    private (Guid Instance, Guid Node)? changing;
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(3) };
-    public sealed record NodeOption(Guid Id, string Label);
+    public sealed record NodeOption(Guid Id, string Label, bool Usable = true, string SharedWith = "") { public bool Free => Usable && SharedWith.Length == 0; }
     public sealed record BrowserRow(BrowserInstanceProfile Profile, string Name, string Browser, string Node, string State, string Exit, string Detail, bool Running, bool Preparing)
     {
         public string? Color { get; init; }
+        public bool CanLaunch { get; init; }
+        public bool CanStop { get; init; }
+        public string StateTip => Detail.Length > 0 ? State + "\n" + Detail : State;
     }
     public bool Changed { get; private set; }
 
@@ -36,6 +41,9 @@ public partial class BrowserWindow : Window
         Render();
         timer.Tick += async (_, _) => { if (!busy) await RefreshState(); };
         Loaded += async (_, _) => { await DetectInstalls(); await RefreshState(); timer.Start(); };
+        Closing += (_, e) => {
+            if (busy && MessageBox.Show(this, "還有工作在進行，關閉視窗會中斷它；啟動到一半的瀏覽器會被關閉。確定關閉？", "瀏覽器多開", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) e.Cancel = true;
+        };
         Closed += (_, _) => { timer.Stop(); lifetime.Cancel(); };
     }
 
@@ -113,19 +121,15 @@ public partial class BrowserWindow : Window
         UpdateButtons();
     }
 
-    private HashSet<Guid> UsedNodes(Guid? except) =>
-        state.Bindings.Where(b => b.TargetKey != (except is { } id ? BrowserInstances.KeyPrefix + id.ToString("N") : "")).Select(b => b.ProxyId)
-            .Concat(state.SandboxInstances.Select(p => p.ProxyId))
-            .Concat(state.BrowserInstances.Where(p => p.Id != except).Select(p => p.ProxyId))
-            .Concat(state.GlobalProxy.Enabled ? [state.GlobalProxy.ProxyId] : [])
-            // Same reservations the service enforces (fixed VMware machines and running VM sessions).
-            .Concat(state.Vmware is { } vm && !vm.Settings.ByStartup ? vm.Settings.Machines.Where(m => !m.UseLocalNetwork).Select(m => m.ProxyId) : [])
-            .Concat(state.Vmware?.Machines.Where(m => !m.UseLocalNetwork).Select(m => m.ProxyId) ?? [])
-            .Where(id => id != Guid.Empty).ToHashSet();
-    private NodeOption[] Nodes(Guid? except)
+    private static HashSet<string> Own(Guid? instance) => new(StringComparer.OrdinalIgnoreCase) { instance is { } id ? BrowserInstances.KeyPrefix + id.ToString("N") : "" };
+    // Free nodes first, then those shared with a sandbox or the global proxy, then the ones that cannot be chosen.
+    private NodeOption[] Nodes(Guid? instance)
     {
-        var used = UsedNodes(except);
-        return state.Proxies.Where(p => !used.Contains(p.Id)).Select(p => new NodeOption(p.Id, ProxyNodeDisplay.PickerLabelFor(p, state.Probes))).ToArray();
+        var holders = NodeUse.Holders(state); var own = Own(instance);
+        return state.Proxies.Select(p => {
+            var use = NodeUse.For(holders, p.Id, "Browser", own);
+            return new NodeOption(p.Id, ProxyNodeDisplay.PickerLabelFor(p, state.Probes) + use.Note, use.Usable, use.SharedWith);
+        }).OrderBy(o => o.Free ? 0 : o.Usable ? 1 : 2).ToArray();
     }
 
     private void ArrangeClick(object sender, RoutedEventArgs e)
@@ -136,26 +140,34 @@ public partial class BrowserWindow : Window
     }
     private void Render()
     {
-        var colors = InstanceColors.ForBrowsers(state.BrowserInstances);
+        var colors = InstanceColors.For(state.SandboxInstances, state.BrowserInstances); var holders = NodeUse.Holders(state);
         var rows = state.BrowserInstances.Select(p => {
             var status = state.BrowserStatuses.FirstOrDefault(s => s.Id == p.Id);
             var node = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId);
             var probe = state.Probes.FirstOrDefault(r => r.ProxyId == p.ProxyId);
-            return new BrowserRow(p, p.Name, BrowserCatalog.ShortName(p.Browser), node is null ? "節點已移除" : ProxyNodeDisplay.PickerLabelFor(node, state.Probes),
-                status?.State ?? "未啟動", probe?.TcpExit ?? "未驗證", status?.Detail ?? "", status?.Running == true, status?.Preparing == true) { Color = InstanceColors.Hex(colors[p.Id]) };
+            return new BrowserRow(p, p.Name, BrowserCatalog.ShortName(p.Browser), node is null ? "節點已移除" : ProxyNodeDisplay.PickerLabelFor(node, state.Probes) + NodeUse.For(holders, node.Id, "Browser", Own(p.Id)).Note,
+                status?.State ?? "未啟動", probe?.TcpExit ?? "未驗證", status?.Detail ?? "", status?.Running == true, status?.Preparing == true) {
+                Color = InstanceColors.Hex(colors[p.Id]), CanLaunch = !busy && status is not { Running: true } and not { Preparing: true }, CanStop = !busy && status?.Running == true };
         }).ToArray();
-        var selected = Selected().Select(r => r.Profile.Id).ToHashSet(); selected.UnionWith(preferred);
-        Instances.ItemsSource = rows;
-        foreach (var row in rows.Where(r => selected.Contains(r.Profile.Id))) Instances.SelectedItems.Add(row);
-        if (Instances.SelectedItems.Count > 0) preferred.Clear();
-        string stamp = string.Join("|", state.Proxies.Select(p => p.Id + ProxyNodeDisplay.PickerLabelFor(p, state.Probes))) + "#" + string.Join(",", UsedNodes(null));
-        if (stamp != nodeStamp) {
-            nodeStamp = stamp;
-            var keep = NewNode.SelectedValue;
-            NewNode.ItemsSource = Nodes(null);
-            NewNode.SelectedValue = keep; if (NewNode.SelectedIndex < 0 && NewNode.Items.Count > 0) NewNode.SelectedIndex = 0;
-            RenderChangeNode();
+        // Rebuilding unchanged rows every refresh would drop a click that lands mid-rebuild and reset the pickers below.
+        if (preferred.Count > 0 || Instances.ItemsSource is not BrowserRow[] shown || !shown.SequenceEqual(rows)) {
+            var selected = Selected().Select(r => r.Profile.Id).ToHashSet(); selected.UnionWith(preferred);
+            rendering = true;
+            try {
+                Instances.ItemsSource = rows;
+                foreach (var row in rows.Where(r => selected.Contains(r.Profile.Id))) Instances.SelectedItems.Add(row);
+            } finally { rendering = false; }
+            if (Instances.SelectedItems.Count > 0) preferred.Clear();
         }
+        var nodes = Nodes(null);
+        if (NewNode.ItemsSource is not NodeOption[] offered || !offered.SequenceEqual(nodes)) {
+            var keep = NewNode.SelectedValue as Guid?;
+            NewNode.ItemsSource = nodes;
+            NewNode.SelectedItem = nodes.FirstOrDefault(o => o.Usable && o.Id == keep) ?? nodes.FirstOrDefault(o => o.Usable);
+        }
+        RenderChangeNode();
+        EmptyInstances.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        InstancePanel.Visibility = rows.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (NewName.Text.Trim().Length == 0 || state.BrowserInstances.Any(p => p.Name.Equals(NewName.Text.Trim(), StringComparison.OrdinalIgnoreCase)))
             NewName.Text = BrowserInstances.NextName((BrowserChoice.SelectedItem as BrowserInstall)?.Browser ?? "Chrome", state.BrowserInstances.Select(p => p.Name));
         UpdateButtons();
@@ -163,16 +175,19 @@ public partial class BrowserWindow : Window
     private BrowserRow[] Selected() => Instances.SelectedItems.OfType<BrowserRow>().ToArray();
     private void RenderChangeNode()
     {
-        if (Selected() is [var row]) {
-            ChangeNode.ItemsSource = Nodes(row.Profile.Id);
-            ChangeNode.SelectedValue = row.Profile.ProxyId;
-        } else ChangeNode.ItemsSource = Array.Empty<NodeOption>();
+        if (Selected() is not [var row]) { changing = null; ChangeNode.ItemsSource = Array.Empty<NodeOption>(); return; }
+        var options = Nodes(row.Profile.Id); var current = (row.Profile.Id, row.Profile.ProxyId);
+        // A node picked but not applied yet survives the refresh every few seconds.
+        var node = changing == current && ChangeNode.SelectedItem is NodeOption picked && options.Any(o => o.Id == picked.Id && o.Usable) ? picked.Id : row.Profile.ProxyId;
+        if (ChangeNode.ItemsSource is not NodeOption[] shown || !shown.SequenceEqual(options)) ChangeNode.ItemsSource = options;
+        ChangeNode.SelectedValue = node; changing = current;
     }
     private void UpdateButtons()
     {
         var rows = Selected(); var row = rows.Length == 1 ? rows[0] : null;
-        AddButton.IsEnabled = !busy && installs.Length > 0 && NewNode.Items.Count > 0 && state.BrowserInstances.Length < BrowserInstances.MaximumInstances;
-        AddButton.ToolTip = installs.Length == 0 ? "找不到可用的瀏覽器" : NewNode.Items.Count == 0 ? "沒有可用的節點：每個實例需要一個未被其他窗口使用的節點" : state.BrowserInstances.Length >= BrowserInstances.MaximumInstances ? $"最多 {BrowserInstances.MaximumInstances} 個實例" : null;
+        bool nodes = NewNode.Items.OfType<NodeOption>().Any(o => o.Usable);
+        AddButton.IsEnabled = !busy && installs.Length > 0 && nodes && state.BrowserInstances.Length < BrowserInstances.MaximumInstances;
+        AddButton.ToolTip = installs.Length == 0 ? "找不到可用的瀏覽器" : !nodes ? "沒有可用的節點：請先匯入節點，或解除其他窗口的分配" : state.BrowserInstances.Length >= BrowserInstances.MaximumInstances ? $"最多 {BrowserInstances.MaximumInstances} 個實例" : null;
         LaunchButton.IsEnabled = !busy && rows.Any(r => !r.Preparing);
         LaunchAllButton.IsEnabled = !busy && state.BrowserInstances.Length > 0;
         StopButton.IsEnabled = !busy && rows.Any(r => r.Running);
@@ -191,11 +206,11 @@ public partial class BrowserWindow : Window
     }
     private async Task Work(Func<CancellationToken, Task<string>> action)
     {
-        if (busy) return; busy = true; UpdateButtons();
+        if (busy) return; busy = true; Render();
         try { string done = await action(lifetime.Token); if (!lifetime.IsCancellationRequested) ProgressText.Text = done; Changed = true; }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException) { if (!lifetime.IsCancellationRequested) ProgressText.Text = ex.Message; }
-        finally { busy = false; if (!lifetime.IsCancellationRequested) { await RefreshState(); UpdateButtons(); } }
+        finally { busy = false; if (!lifetime.IsCancellationRequested) { await RefreshState(); Render(); } }
     }
     private Progress<string> Progress() => new(text => { if (!lifetime.IsCancellationRequested) ProgressText.Text = text; });
 
@@ -204,9 +219,17 @@ public partial class BrowserWindow : Window
         if (BrowserChoice.SelectedItem is BrowserInstall install)
             NewName.Text = BrowserInstances.NextName(install.Browser, state.BrowserInstances.Select(p => p.Name));
     }
-    private void InstanceSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) { RenderChangeNode(); UpdateButtons(); }
+    private void InstanceSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) { if (rendering) return; RenderChangeNode(); UpdateButtons(); }
     private void InstanceDoubleClick(object sender, MouseButtonEventArgs e) { if (LaunchButton.IsEnabled && Selected().Length == 1) LaunchSelected(sender, e); }
 
+    // The picker cuts long names off, so a shared node is also spelled out below it.
+    private void NewNodeChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        string with = (NewNode.SelectedItem as NodeOption)?.SharedWith ?? "";
+        SharedNote.Text = with.Length > 0 ? $"這個節點和{with}共用：兩邊會是同一個 IP。" : "";
+        SharedNote.Visibility = with.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+    private void NewNameKeyDown(object sender, KeyEventArgs e) { if (e.Key != Key.Enter) return; e.Handled = true; if (AddButton.IsEnabled) AddInstance(sender, e); }
     private async void AddInstance(object sender, RoutedEventArgs e)
     {
         if (BrowserChoice.SelectedItem is not BrowserInstall install || NewNode.SelectedValue is not Guid node) { ProgressText.Text = "請選擇瀏覽器與節點。"; return; }
@@ -217,16 +240,19 @@ public partial class BrowserWindow : Window
             return $"已新增「{profile.Name}」。按「啟動」開始使用；第一次啟動會建立專用資料夾。";
         });
     }
-    private async void LaunchSelected(object sender, RoutedEventArgs e)
+    private async void LaunchRow(object sender, RoutedEventArgs e) { if ((sender as FrameworkElement)?.DataContext is BrowserRow row) await Launch([row]); }
+    private async void StopRow(object sender, RoutedEventArgs e) { if ((sender as FrameworkElement)?.DataContext is BrowserRow row) await Stop([row]); }
+    private async void LaunchSelected(object sender, RoutedEventArgs e) => await Launch(Selected());
+    private async Task Launch(BrowserRow[] chosen)
     {
-        var rows = Selected().Where(r => !r.Preparing).ToArray();
+        var rows = chosen.Where(r => !r.Preparing).ToArray();
         if (rows.Length == 0) return;
         await Work(async ct => {
-            var failures = new List<string>(); int started = 0;
+            var failures = new List<string>(); int started = 0; string note = "";
             foreach (var row in rows)
-                try { await backend.LaunchBrowser(row.Profile.Id, Progress(), ct); started++; }
+                try { note = await backend.LaunchBrowser(row.Profile.Id, Progress(), ct); started++; }
                 catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { failures.Add($"{row.Name}：{ex.Message}"); }
-            string done = rows.Length == 1 && started == 1 ? $"已啟動「{rows[0].Name}」。請在瀏覽器內開啟 IP 查詢網站核對實際 IP。" : $"已啟動 {started} 個實例。";
+            string done = rows.Length == 1 && started == 1 ? $"已啟動「{rows[0].Name}」。{note}" : $"已啟動 {started} 個實例。";
             return failures.Count == 0 ? done : done + "未完成：\n" + string.Join("\n", failures);
         });
     }
@@ -239,9 +265,10 @@ public partial class BrowserWindow : Window
         }
         return failures.Count == 0 ? $"已啟動 {started} 個實例。" : $"已啟動 {started} 個實例；未完成：\n" + string.Join("\n", failures);
     });
-    private async void StopSelected(object sender, RoutedEventArgs e)
+    private async void StopSelected(object sender, RoutedEventArgs e) => await Stop(Selected());
+    private async Task Stop(BrowserRow[] chosen)
     {
-        var rows = Selected().Where(r => r.Running).ToArray();
+        var rows = chosen.Where(r => r.Running).ToArray();
         if (rows.Length == 0) return;
         string names = string.Join("、", rows.Take(6).Select(r => "「" + r.Name + "」")) + (rows.Length > 6 ? $" 等 {rows.Length} 個" : "");
         if (MessageBox.Show(this, $"關閉{names}的所有視窗？未儲存的網頁內容可能遺失。", "關閉瀏覽器實例", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;

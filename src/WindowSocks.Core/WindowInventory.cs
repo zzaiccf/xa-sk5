@@ -3,7 +3,7 @@ namespace WindowSocks.Core;
 public sealed record WindowListItem(TargetInstance Target, Guid ProxyId, bool UseLocalNetwork, string Rule, string State, string Detail,
     DateTimeOffset? ConnectedAt = null, long? Sent = null, long? Received = null, uint? TcpConnections = null, uint? UdpAssociations = null)
 {
-    public string InstanceDetail => (Target.Kind switch { "Sandbox" => "桌面沙盒", "Browser" => "瀏覽器", "VMware" => "VMware", "LDPlayer" => "雷電", "MuMu" => "MuMu", "GameGroup" => "遊戲組", _ => "程序" }) +
+    public string InstanceDetail => (Target.Kind switch { "Sandbox" => "沙盒多開", "Browser" => "瀏覽器多開", "VMware" => "VMware", "LDPlayer" => "雷電", "MuMu" => "MuMu", "GameGroup" => "遊戲組", _ => "程序" }) +
         (Target.Processes.Length == 0 ? " · 未啟動" : " · PID " + string.Join(", ", Target.Processes.Select(p => p.Pid)));
 }
 
@@ -34,8 +34,11 @@ public static class WindowInventory
             var sandbox = snapshot.SandboxInstances.FirstOrDefault(p => p.TargetKey == target.Key);
             var sandboxStatus = sandbox is null ? null : snapshot.SandboxStatuses.FirstOrDefault(s => s.Id == sandbox.Id);
             bool localSandbox = sandbox?.UseLocalNetwork == true;
+            // A closed browser instance says the same here as in its own window.
+            var browser = target.Kind == "Browser" && !target.Running ? snapshot.BrowserInstances.FirstOrDefault(p => p.TargetKey == target.Key) : null;
+            var browserStatus = browser is null ? null : snapshot.BrowserStatuses.FirstOrDefault(s => s.Id == browser.Id);
             result.Add(new(visible, sandbox?.ProxyId ?? binding?.ProxyId ?? Guid.Empty, localSandbox, sandbox is not null ? localSandbox ? "沙盒本地網路" : "沙盒固定線路" : waiting ? "自動代理 · 等待名額" : binding is null ? "未設定個別規則" : binding.AutoManaged ? "自動代理" : "手動分配",
-                sandboxStatus?.State ?? (binding?.Idle == true ? "登入器待命 · 不佔名額" : status?.State) ?? (target.Kind is "GameGroup" or "GameOrphan" ? "未分配 · 已封鎖" : snapshot.GlobalProxy.Enabled ? "依全局代理規則" : target.Running ? "執行中 · 未代理" : "未啟動"), sandboxStatus?.Detail ?? visible.Detail,
+                sandboxStatus?.State ?? browserStatus?.State ?? (binding?.Idle == true ? "登入器待命 · 不佔名額" : status?.State) ?? (target.Kind is "GameGroup" or "GameOrphan" ? "未分配 · 已封鎖" : snapshot.GlobalProxy.Enabled ? "依全局代理規則" : target.Running ? "執行中 · 未代理" : "未啟動"), sandboxStatus?.Detail ?? visible.Detail,
                 status?.ConnectedAt, localSandbox ? null : status?.Sent, localSandbox ? null : status?.Received, localSandbox ? null : status?.TcpConnections, localSandbox ? null : status?.UdpAssociations));
         }
         var observed = (discovered ?? []).GroupBy(v => v.Machine.Path, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);

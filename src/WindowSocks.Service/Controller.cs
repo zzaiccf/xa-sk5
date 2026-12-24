@@ -13,6 +13,7 @@ namespace WindowSocks.Service;
 public sealed partial class Controller : IDisposable
 {
     public readonly SemaphoreSlim Gate = new(1, 1);
+    private readonly Func<ProxyProfile, CancellationToken, Task<bool>> openIpPage;
     public string OwnerSid { get; }
     private readonly string directory;
     private readonly ConfigStore store;
@@ -93,8 +94,10 @@ public sealed partial class Controller : IDisposable
         Func<IEnumerable<SandboxInstanceProfile>,string[]>? discoverSandboxImages = null,
         Func<DateTimeOffset>? healthClock = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolveHost = null,
         ProcessLineage? processLineage = null, bool recordProcessStarts = false,
-        Func<ProxyProfile, CancellationToken, Task<string?>>? checkLine = null, Func<CancellationToken, Task<bool>>? checkInternet = null, Func<bool>? hasGateway = null)
+        Func<ProxyProfile, CancellationToken, Task<string?>>? checkLine = null, Func<CancellationToken, Task<bool>>? checkInternet = null, Func<bool>? hasGateway = null,
+        Func<ProxyProfile, CancellationToken, Task<bool>>? openIpPage = null)
     {
+        this.openIpPage = openIpPage ?? ((line, token) => ProxyProbe.PageOpensAsync(line, StartPages.IpPage, TimeSpan.FromSeconds(6), token));
         this.checkLine = checkLine ?? LineCheck.RunAsync; this.checkInternet = checkInternet ?? LineCheck.InternetAsync; this.hasGateway = hasGateway ?? LineCheck.HasGateway;
         lineage = processLineage ?? new();
         lineage.Started = name => {
@@ -209,6 +212,14 @@ public sealed partial class Controller : IDisposable
                 return Reply.Failure(ex is OperationCanceledException ? "操作逾時或已取消。" : ex.Message);
             }
         }
+        if (cmd.Action is "probeTarget" or "checkIpPage") {
+            try {
+                var target = cmd.Action == "probeTarget" ? Json.Read<TargetProbeRequest>(cmd.Data) : null; ProxyProfile line;
+                await Gate.WaitAsync(ct);
+                try { line = FindProxy(target?.ProxyId ?? Json.Read<ProxyRequest>(cmd.Data).ProxyId) with { }; } finally { ReleaseGate(); }
+                return target is not null ? Reply.Success(await TargetConnectivityProbe.RunAsync(line, target, ct)) : Reply.Success(await openIpPage(line, ct));
+            } catch (Exception ex) when (ex is not OutOfMemoryException) { return Reply.Failure(ex is OperationCanceledException ? "操作逾時或已取消。" : ex.Message); }
+        }
         await Gate.WaitAsync(ct);
         try
         {
@@ -238,9 +249,6 @@ public sealed partial class Controller : IDisposable
                 case "prepareCloseProxyProcesses": return Reply.Success(PrepareCloseProxyProcesses());
                 case "closeProxyProcesses": return Reply.Success(await CloseProxyProcesses(Json.Read<CloseProxyProcessesRequest>(cmd.Data)));
                 case "diagnose": return Reply.Success(GetDiagnosticBundle());
-                case "probeTarget":
-                    var targetProbe = Json.Read<TargetProbeRequest>(cmd.Data);
-                    return Reply.Success(await TargetConnectivityProbe.RunAsync(FindProxy(targetProbe.ProxyId), targetProbe, ct));
                 case "import":
                     var imported = ProxyImport.Parse(Json.Read<ImportRequest>(cmd.Data).Text);
                     ProxyImport.ApplyTo(config.Proxies, imported);
@@ -292,7 +300,7 @@ public sealed partial class Controller : IDisposable
                     return Reply.Success(true);
                 case "enable":
                     var enabled = GetBinding(cmd);
-                    if (enabled.Kind == "Sandbox") throw new InvalidOperationException("請由桌面沙盒頁啟動或停止實例。");
+                    if (enabled.Kind == "Sandbox") throw new InvalidOperationException("請由「沙盒多開」啟動或停止實例。");
                     if (enabled.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」啟動或關閉實例。");
                     EnsureEngine();
                     // Already playing through this node: check the node without touching the connection.
@@ -305,13 +313,13 @@ public sealed partial class Controller : IDisposable
                         return Reply.Success(true);
                     }
                     if (!checkedProxy.Ready) { store.Save(config); throw new InvalidOperationException("代理 TCP／UDP 尚未通過實測，實例保持封鎖。"); }
-                    if (DuplicateExit(enabled.ProxyId)) { store.Save(config); throw new InvalidOperationException("與另一個綁定實例共用出口 IP，請改用不同代理。"); }
+                    if (ExitRepeated(enabled.TargetKey, enabled.ProxyId)) { store.Save(config); throw new InvalidOperationException("與另一個綁定實例共用出口 IP，請改用不同代理。"); }
                     if (conflicts.Contains(enabled.TargetKey)) throw new InvalidOperationException("多個實例共用無法區分的程序，不支援獨立分流；目前保持封鎖。");
                     enabled.Enabled = true; enabled.AutoPaused = false; store.Save(config); ApplyRules(); return Reply.Success(true);
                 case "pause": var paused = GetBinding(cmd); if (paused.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」關閉實例。"); if (paused.Kind == "Sandbox") { PauseSandbox(config.SandboxInstances.Single(p => p.TargetKey == paused.TargetKey).Id); return Reply.Success(true); } paused.Enabled = false; paused.AutoPaused = true; ApplyRules(); store.Save(config); Log("已暫停並保留實例封鎖。"); return Reply.Success(true);
                 case "unbind":
                     var unbind = GetBinding(cmd);
-                    if (unbind.Kind == "Sandbox") throw new InvalidOperationException("請先在桌面沙盒頁停止實例，再移除沙盒規則。");
+                    if (unbind.Kind == "Sandbox") throw new InvalidOperationException("請先在「沙盒多開」停止實例，再移除。");
                     if (unbind.Kind == "Browser") throw new InvalidOperationException("請由「瀏覽器多開」移除瀏覽器實例。");
                     unbind.Enabled = false; ApplyRules();
                     if (unbind.AutoManaged) { if (!config.AutoExcludedTargets.Contains(unbind.TargetKey)) config.AutoExcludedTargets.Add(unbind.TargetKey); automaticUnassigned.Add(unbind.TargetKey); }
@@ -340,7 +348,7 @@ public sealed partial class Controller : IDisposable
     private void BindBatch(BatchBindRequest request)
     {
         if (request.Items.Any(i => i.Target.Kind == "Sandbox" || config.SandboxInstances.Any(p => p.TargetKey == i.Target.Key || p.ProxyId == i.ProxyId)))
-            throw new InvalidOperationException("沙盒固定線路請在桌面沙盒頁調整，不能分配給其他窗口。");
+            throw new InvalidOperationException("沙盒實例的節點請在「沙盒多開」調整，不能分配給其他窗口。");
         if (request.Items.Any(i => i.Target.Kind == "Browser" || IsBrowserTarget(i.Target.Key) || config.BrowserInstances.Any(p => p.ProxyId == i.ProxyId)))
             throw new InvalidOperationException("瀏覽器實例的節點請在「瀏覽器多開」調整，不能分配給其他窗口。");
         RefreshBindingChildren();
@@ -487,7 +495,8 @@ public sealed partial class Controller : IDisposable
     }
     private void RejectGlobalExitConflict(Guid id)
     {
-        if (ProxyOwnershipLedger.From(config, vmwareRuntime).DuplicateExit(id, probes))
+        // As it would be with this node as the global one, whoever uses the node today.
+        if (ProxyOwnershipLedger.From(config with { GlobalProxy = new() { Enabled = true, ProxyId = id } }, vmwareRuntime).DuplicateExit(id, probes, "global"))
             throw new InvalidOperationException("全局節點與既有綁定的出口重複，未變更全局設定；請選擇其他節點。");
     }
     private void SetAutoProxy(AutoProxyRule rule)
@@ -823,10 +832,14 @@ public sealed partial class Controller : IDisposable
         if (config.GlobalProxy.Enabled && id == config.GlobalProxy.ProxyId) return false;
         return ProxyOwnershipLedger.From(config,vmwareRuntime).DuplicateExit(id,probes);
     }
+    // The same for one user of the node: a browser and a game may leave from the same address.
+    private bool ExitRepeated(string key, Guid id) => !(config.GlobalProxy.Enabled && id == config.GlobalProxy.ProxyId) &&
+        ProxyOwnershipLedger.From(config, vmwareRuntime).DuplicateExit(id, probes, key);
+    private string? ExitTwinName(string key, Guid id) => Healthy(id) && ExitRepeated(key, id) && ProxyOwnershipLedger.From(config, vmwareRuntime).ExitTwin(id, probes, key) is { } twin ? ProxyOwnershipLedger.Holder(twin) : null;
     // The node each running target already plays through. When a later check finds the same exit on another node,
     // the target that plays keeps its line and the newcomer waits.
     private readonly Dictionary<string, Guid> playing = new(StringComparer.OrdinalIgnoreCase);
-    private bool ExitTaken(string key, Guid proxyId) => !(playing.TryGetValue(key, out var held) && held == proxyId) && DuplicateExit(proxyId);
+    private bool ExitTaken(string key, Guid proxyId) => !(playing.TryGetValue(key, out var held) && held == proxyId) && ExitRepeated(key, proxyId);
     private bool ExitReady(string key, Guid proxyId) => Healthy(proxyId) && !ExitTaken(key, proxyId);
     private readonly Dictionary<string, bool> bindingHealth = [];
     // A node opens only after it has passed its checks. Once it carries a game, failed checks never close it again: the
@@ -855,7 +868,9 @@ public sealed partial class Controller : IDisposable
         foreach (var sandbox in config.SandboxInstances) {
             guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(sandbox.WorkingDirectory) + "\\");
             guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(sandbox.FileRoot) + "\\");
-            guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(sandbox.SourceLauncherPath)!) + "\\");
+            // The original game, opened outside its sandbox, must not play from the computer's own address. With the
+            // global proxy on it leaves through the global node like every other program.
+            if (!config.GlobalProxy.Enabled) guardPaths.Add("@dir:" + Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(sandbox.SourceLauncherPath)!) + "\\");
             if (ShouldGuardSandbox(sandbox)) guardPaths.Add("@box:" + sandbox.BoxName);
         }
         // A browser instance's folder stays blocked until its processes are bound to the instance's node.

@@ -78,6 +78,9 @@ public partial class AutoProxyWindow : Window
         ready = true; pristine = Fingerprint(); UpdateScopeWarning();
         Closed += (_, _) => lifetime.Cancel();
     }
+    // Enter belongs to the field: without this it pressed 儲存配置 and closed the window before the number was used.
+    private void WindowIndexKeyDown(object sender, System.Windows.Input.KeyEventArgs e) { if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; AddEmulator(sender, e); } }
+    private void BatchCapacityKeyDown(object sender, System.Windows.Input.KeyEventArgs e) { if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; ApplyCapacityBatch(sender, e); } }
     private void ModeChanged(object sender, SelectionChangedEventArgs e) { if (ClientPanel is not null) UpdateMode(); }
     private void AllocationChanged(object sender, SelectionChangedEventArgs e) { if (ClientPanel is not null) UpdateMode(); }
     private void ProgramChanged(object sender, RoutedEventArgs e) { if (ClientPanel is not null) UpdateMode(); }
@@ -163,7 +166,7 @@ public partial class AutoProxyWindow : Window
     {
         // The outer scroll viewer measures the auto-height table before its viewport settles.
         // Give the line label the available width instead of leaving its star column at minimum width.
-        if (CapacityGrid.Columns.Count > 1) CapacityGrid.Columns[1].Width = new DataGridLength(Math.Max(180, CapacityGrid.ActualWidth - 48 - 75 - 110 - 20));
+        if (CapacityGrid.Columns.Count > 1) CapacityGrid.Columns[1].Width = new DataGridLength(Math.Max(160, CapacityGrid.ActualWidth - CapacityGrid.Columns.Where((_, i) => i != 1).Sum(c => c.Width.Value) - 20));
     }
     private void SelectAllCapacities(object sender, RoutedEventArgs e) { foreach (var row in capacities) row.Selected = true; }
     private void ClearCapacitySelection(object sender, RoutedEventArgs e) { foreach (var row in capacities) row.Selected = false; }

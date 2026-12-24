@@ -15,13 +15,15 @@ public partial class GlobalProxyWindow : Window
     // serviceVersion / remoteBypassSupported are optional: when the caller passes them, the
     // tooltips name the exact background service needed instead of a generic hint.
     public GlobalProxyWindow(ProxyProfile[] profiles, GlobalProxySettings settings, ProbeResult[]? probes = null,
-        string? serviceVersion = null, bool? remoteBypassSupported = null)
+        string? serviceVersion = null, bool? remoteBypassSupported = null, Snapshot? state = null)
     {
         InitializeComponent(); EnableGlobalButton.Content = settings.Enabled ? "套用全局設定" : "啟用全局代理";
         WindowFit.Attach(this);
         HighContrastFallback.Note(ImpactNote, ImpactText); HighContrastFallback.Text(Error);
-        Proxy.ItemsSource = profiles.Select(p => new ProxyNodeDisplay(p, probes?.FirstOrDefault(result => result.ProxyId == p.Id))).ToArray();
-        Proxy.SelectedValue = profiles.Any(p => p.Id == settings.ProxyId) ? settings.ProxyId : profiles.FirstOrDefault()?.Id;
+        var holders = state is null ? [] : NodeUse.Holders(state); var own = new System.Collections.Generic.HashSet<string> { "global" };
+        var nodes = profiles.Select(p => new ProxyNodeDisplay(p, probes?.FirstOrDefault(result => result.ProxyId == p.Id)) { Use = NodeUse.For(holders, p.Id, "Global", own) }).ToArray();
+        Proxy.ItemsSource = nodes;
+        Proxy.SelectedItem = nodes.FirstOrDefault(p => p.Id == settings.ProxyId && (p.Usable || settings.Enabled)) ?? nodes.FirstOrDefault(p => p.Usable);
         BypassLan.IsChecked = settings.BypassLan;
         BypassRemoteControl.IsChecked = settings.BypassRemoteControl;
         BypassRdHost.IsChecked = settings.RdHostDirect;
@@ -43,6 +45,7 @@ public partial class GlobalProxyWindow : Window
     private void Confirm(object sender, RoutedEventArgs e)
     {
         if (Proxy.SelectedItem is not ProxyNodeDisplay p) { Error.Text = "請先選擇節點。"; return; }
+        if (!p.Usable) { Error.Text = $"此節點已被{p.Use!.BlockedBy}使用，請選擇其他節點。"; return; }
         if (p.Profile.ExpiresOn is { } day && day <= DateOnly.FromDateTime(DateTime.Today)) {
             Error.Text = $"此節點已於 {day:yyyy-MM-dd} 到期，請選擇有效節點。"; return;
         }

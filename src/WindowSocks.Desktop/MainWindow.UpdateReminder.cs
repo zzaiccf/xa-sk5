@@ -81,6 +81,7 @@ public partial class MainWindow
             Owner = this, Title = "xa sk5 有新版本", Width = 520, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false
         };
+        WindowFit.Attach(dialog);
         var panel = new StackPanel { Margin = new Thickness(24) };
         panel.Children.Add(new TextBlock { Text = $"有新版本 {release.Version}，要現在更新嗎？", Style = (Style)FindResource("SectionTitle") });
         panel.Children.Add(new TextBlock {

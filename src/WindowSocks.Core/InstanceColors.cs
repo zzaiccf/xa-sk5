@@ -13,9 +13,10 @@ public static class InstanceColors
 
     public static int Next(IEnumerable<int> used)
     {
-        var taken = used.Where(i => i >= 0).ToHashSet();
-        for (int i = 0; i < Palette.Length; i++) if (!taken.Contains(i)) return i;
-        return taken.Count % Palette.Length;
+        // With more instances than colours, the colour seen least so far.
+        var times = new int[Palette.Length];
+        foreach (int i in used) if (i >= 0) times[i % Palette.Length]++;
+        return Array.IndexOf(times, times.Min());
     }
     // Colour index per instance: the stored one, otherwise the next free one in name order.
     public static Dictionary<Guid, int> Resolve(IEnumerable<(Guid Id, string Name, int Stored)> instances)
@@ -27,8 +28,20 @@ public static class InstanceColors
         }
         return result;
     }
-    public static Dictionary<Guid, int> ForSandboxes(IEnumerable<SandboxInstanceProfile> profiles) => Resolve(profiles.Select(p => (p.Id, p.Name, p.ColorIndex)));
-    public static Dictionary<Guid, int> ForBrowsers(IEnumerable<BrowserInstanceProfile> profiles) => Resolve(profiles.Select(p => (p.Id, p.Name, p.ColorIndex)));
+    // Sandbox and browser instances share one palette: their windows stand side by side on the same screen.
+    public static Dictionary<Guid, int> For(IEnumerable<SandboxInstanceProfile> sandboxes, IEnumerable<BrowserInstanceProfile> browsers) =>
+        Resolve(sandboxes.Select(p => (p.Id, p.Name, p.ColorIndex)).Concat(browsers.Select(p => (p.Id, p.Name, p.ColorIndex))));
+    // Versions up to 0.1.49 counted the two kinds separately, so both began with red. Browsers move to a free colour while
+    // there is one; sandboxes keep theirs, because Sandboxie draws its own border with it.
+    public static Dictionary<Guid, int> Separate(IEnumerable<SandboxInstanceProfile> sandboxes, IEnumerable<BrowserInstanceProfile> browsers)
+    {
+        var list = browsers.OrderBy(p => p.Name, StringComparer.CurrentCulture).ThenBy(p => p.Id).ToArray(); var result = For(sandboxes, list);
+        foreach (var p in list) {
+            var others = result.Where(r => r.Key != p.Id).Select(r => r.Value).ToArray();
+            if (others.Contains(result[p.Id]) && Next(others) is var free && !others.Contains(free)) result[p.Id] = free;
+        }
+        return result;
+    }
 
     // COLORREF (0x00BBGGRR) for DWM window attributes.
     public static uint ColorRef(string hex)

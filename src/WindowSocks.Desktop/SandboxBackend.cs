@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -22,10 +23,10 @@ public partial class Backend
     public virtual Task<SandboxInstanceProfile[]> ResumeSandboxPreparation(string source, Guid[] proxies, SandboxInstanceProfile[] existing, CancellationToken ct) => Task.Run(() => SandboxPreparation.Resume(source, proxies, existing), ct);
     public virtual async Task<SandboxInstanceProfile[]> ResumeSandboxNetworkPreparation(string source, SandboxNetworkChoice[] choices, SandboxInstanceProfile[] existing, CancellationToken ct)
     {
-        // Every sandbox instance (all games), so a new instance never repeats another's colour.
-        SandboxInstanceProfile[] everyone = existing;
-        try { everyone = (await SandboxSnapshot(ct).ConfigureAwait(false)).SandboxInstances; } catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { }
-        return await Task.Run(() => SandboxPreparation.ResumeNetwork(source, choices, existing, everyone: everyone), ct).ConfigureAwait(false);
+        // Every sandbox instance (all games) and browser instance, so a new instance never repeats another's colour.
+        SandboxInstanceProfile[] everyone = existing; BrowserInstanceProfile[] browsers = [];
+        try { var state = await SandboxSnapshot(ct).ConfigureAwait(false); everyone = state.SandboxInstances; browsers = state.BrowserInstances; } catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { }
+        return await Task.Run(() => SandboxPreparation.ResumeNetwork(source, choices, existing, everyone: everyone, browsers: browsers), ct).ConfigureAwait(false);
     }
     public virtual Task<bool> DetectYongOrigin(string path, CancellationToken ct) => Task.Run(() => SandboxCompatibility.IsYongOrigin(path), ct);
     public virtual async Task SaveSandboxNetworks(SandboxInstanceProfile[] profiles, IProgress<string>? progress, CancellationToken ct)
@@ -59,16 +60,15 @@ public partial class Backend
         if (!state.SupportsSandboxExperience) throw new InvalidOperationException(UiText.ServiceVersionRequired("建立遊戲環境", new Version(0, 1, 30), state.Diagnostics.Version));
         SandboxPreparation.ValidateBatch(pair);
         if (state.SandboxInstances.Select(p => p.Id).Concat(pair.Select(p => p.Id)).Distinct().Count() > 10 ||
-            state.Bindings.Select(b => b.TargetKey).Concat(pair.Select(p => p.TargetKey)).Distinct().Count() > 10)
-            throw new InvalidOperationException("最多管理十個實例，請先移除不使用的規則。");
+            state.Bindings.Where(b => b.Kind != "Browser").Select(b => b.TargetKey).Concat(pair.Select(p => p.TargetKey)).Distinct().Count() > 10)
+            throw new InvalidOperationException("遊戲與窗口最多十個，請先移除不使用的實例或規則（瀏覽器多開不計入）。");
+        var holders = NodeUse.Holders(state);
         foreach (var profile in pair) {
             SandboxInstances.Validate(profile);
             RequireSandboxNetworkSupport(state, profile);
             if (profile.UseLocalNetwork) continue;
-            if (state.Bindings.Any(b => b.TargetKey != profile.TargetKey && b.ProxyId == profile.ProxyId) ||
-                state.SandboxInstances.Any(p => p.Id != profile.Id && p.ProxyId == profile.ProxyId) ||
-                state.GlobalProxy.Enabled && state.GlobalProxy.ProxyId == profile.ProxyId)
-                throw new InvalidOperationException(profile.Name + " 的節點已被其他規則使用，請選擇未使用的節點。");
+            if (NodeUse.For(holders, profile.ProxyId, "Sandbox", new HashSet<string> { profile.TargetKey }) is { Usable: false } use)
+                throw new InvalidOperationException($"{profile.Name} 的節點已被{use.BlockedBy}使用，請選擇其他節點。");
             if (!state.Proxies.Any(p => p.Id == profile.ProxyId)) throw new InvalidOperationException("指定的節點已移除，請重新選取。");
         }
         await Task.Run(() => {
@@ -82,8 +82,8 @@ public partial class Backend
     public async Task<Snapshot> SandboxSnapshot(CancellationToken ct = default)
     {
         var state = await Call<Snapshot>(Command.Create("snapshot", new { }), ct).ConfigureAwait(false);
-        if (!state.SupportsSandboxInstances) throw new InvalidOperationException(SandboxServiceMessage("桌面沙盒", new Version(0, 1, 27), state));
-        if (!state.SupportsSandboxSafety) throw new InvalidOperationException(SandboxServiceMessage("桌面沙盒的封包身分保護", new Version(0, 1, 31), state));
+        if (!state.SupportsSandboxInstances) throw new InvalidOperationException(SandboxServiceMessage("沙盒多開", new Version(0, 1, 27), state));
+        if (!state.SupportsSandboxSafety) throw new InvalidOperationException(SandboxServiceMessage("沙盒多開的封包身分保護", new Version(0, 1, 31), state));
         return state;
     }
     private static void RequireSandboxNetworkSupport(Snapshot state, SandboxInstanceProfile profile)

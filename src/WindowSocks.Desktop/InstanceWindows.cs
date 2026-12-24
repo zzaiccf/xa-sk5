@@ -19,10 +19,9 @@ public static partial class InstanceWindows
     public static Dictionary<string, string> KeyColors(Snapshot state)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        var sandbox = InstanceColors.ForSandboxes(state.SandboxInstances);
-        foreach (var p in state.SandboxInstances) result[p.TargetKey] = InstanceColors.Hex(sandbox[p.Id]);
-        var browser = InstanceColors.ForBrowsers(state.BrowserInstances);
-        foreach (var p in state.BrowserInstances) result[p.TargetKey] = InstanceColors.Hex(browser[p.Id]);
+        var colors = InstanceColors.For(state.SandboxInstances, state.BrowserInstances);
+        foreach (var p in state.SandboxInstances) result[p.TargetKey] = InstanceColors.Hex(colors[p.Id]);
+        foreach (var p in state.BrowserInstances) result[p.TargetKey] = InstanceColors.Hex(colors[p.Id]);
         return result;
     }
     // Running instances (optionally only the given target keys) in name order.

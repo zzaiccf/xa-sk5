@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
@@ -68,6 +69,15 @@ internal static partial class Program
             Check(((CheckBox)dialog.FindName("BypassRdHost")).IsChecked == true && ((CheckBox)dialog.FindName("BypassRemoteControl")).IsChecked == false,
                 "The independent host choice was lost when the remote group was off.");
             dialog.Close();
+            // The global picker says who holds a node: a sandbox keeps it, a browser instance shares it.
+            ProxyProfile held = new() { Name = "沙盒節點", Host = "192.0.2.11", Port = 1080 }, browsing = new() { Name = "瀏覽器節點", Host = "192.0.2.12", Port = 1080 };
+            var occupied = fixture.State with { GlobalProxy = new(), Bindings = [], SandboxInstances = [SandboxInstances.Create("遊戲 A", @"C:\SyntheticGame\Launcher.exe", held.Id)], BrowserInstances = [new() { Name = "Chrome A", ProxyId = browsing.Id }] };
+            dialog = new GlobalProxyWindow([held, browsing], new(), state: occupied) { ShowInTaskbar = false, Left = -5000, Top = -5000, WindowStartupLocation = WindowStartupLocation.Manual };
+            var picker = (ComboBox)dialog.FindName("Proxy"); var offered = picker.Items.Cast<ProxyNodeDisplay>().ToArray();
+            Check(!offered[0].Usable && offered[0].UseNote.Contains("遊戲 A") && offered[1].Usable && offered[1].UseNote.Contains("共用") && Equals(picker.SelectedValue, browsing.Id), "The global node picker does not say who uses a node or preselects a taken one.");
+            dialog.Show(); picker.IsDropDownOpen = true; await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(picker.ItemContainerGenerator.ContainerFromIndex(0) is ComboBoxItem { IsEnabled: false }, "A node held by a sandbox can be chosen as the global one.");
+            picker.IsDropDownOpen = false; SaveBulkImage(dialog, Path.Combine(output, "global-node-picker.png")); dialog.Close();
             File.WriteAllText(Path.Combine(output, "summary.json"), System.Text.Json.JsonSerializer.Serialize(new {
                 version = AppReleasePackage.CurrentVersion, passed = true, perSecondRpcCalls = durationRpcCalls, expiryAlerts = alerts.Count,
                 checks = new[] { "service timestamp with days", "one-second ticks without RPC", "minimum window layout", "interruption and restoration", "offline state", "legacy service", "expiry banner and notification deduplication", "independent host checkbox" },

@@ -16,7 +16,7 @@ public sealed class PipeWorker(Controller controller, ILogger<PipeWorker> logger
     private readonly SemaphoreSlim slowSlots = new(MaxSlowHandlers, MaxSlowHandlers);
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint pid);
-    internal static bool IsSlow(string action) => action is "probe" or "probeTcp" or "probeTarget";
+    internal static bool IsSlow(string action) => action is "probe" or "probeTcp" or "probeTarget" or "checkIpPage";
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var pending = new HashSet<Task>();

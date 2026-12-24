@@ -77,20 +77,31 @@ public partial class Backend
 
     // Folder (if needed) → node check → start the browser as this user → bind at once. The whole
     // Browsers folder is guarded, so even packets sent before binding are blocked, never direct.
-    public virtual async Task LaunchBrowser(Guid id, IProgress<string>? progress = null, CancellationToken ct = default)
+    // Returns what the user should know about the opened pages (empty: nothing).
+    public virtual async Task<string> LaunchBrowser(Guid id, IProgress<string>? progress = null, CancellationToken ct = default)
     {
         // One launch per instance at a time (main window, shortcut, double-click): concurrent builds
         // would delete each other's in-progress folder.
         using var gate = new Semaphore(1, 1, @"Local\xa-sk5-browser-" + id.ToString("N"));
         if (!gate.WaitOne(0)) throw new InvalidOperationException("此瀏覽器實例正在啟動中，請稍候。");
-        try { await LaunchBrowserCore(id, progress, ct).ConfigureAwait(false); } finally { gate.Release(); }
+        try { return await LaunchBrowserCore(id, progress, ct).ConfigureAwait(false); } finally { gate.Release(); }
     }
-    private async Task LaunchBrowserCore(Guid id, IProgress<string>? progress, CancellationToken ct)
+    // The IP page turns some addresses away; its tab would then show an error instead of the instance's IP.
+    private async Task<string[]> StartPagesThrough(Guid proxyId, CancellationToken ct)
+    {
+        string[] opened = StartPages.Opened(UiPreferences.Current.BrowserStartPages);
+        if (!opened.Contains(StartPages.IpPage)) return opened;
+        try { return await Call<bool>(Command.Create("checkIpPage", new ProxyRequest(proxyId)), ct).ConfigureAwait(false) ? opened : StartPages.WithBackup(opened); }
+        catch (Exception ex) when (ex is not OutOfMemoryException && !ct.IsCancellationRequested) { return opened; } // not checked (older service): open it as chosen
+    }
+    private async Task<string> LaunchBrowserCore(Guid id, IProgress<string>? progress, CancellationToken ct)
     {
         var state = await BrowserSnapshot(ct).ConfigureAwait(false);
         var profile = state.BrowserInstances.SingleOrDefault(p => p.Id == id) ?? throw new InvalidOperationException("找不到瀏覽器實例。");
         RequireOwnFolder(profile);
         bool running = state.BrowserStatuses.FirstOrDefault(s => s.Id == id) is { Running: true };
+        string? exit = state.Probes.FirstOrDefault(r => r.ProxyId == profile.ProxyId)?.TcpExit;
+        var startPages = StartPagesThrough(profile.ProxyId, ct); // runs next to the preparation and the node check
         if (running) progress?.Report($"「{profile.Name}」已在執行，開啟新視窗…");
         else {
             progress?.Report($"正在準備「{profile.Name}」…");
@@ -102,11 +113,13 @@ public partial class Backend
             progress?.Report($"正在檢測「{profile.Name}」的節點…");
             var probe = await Call<ProbeResult>(Command.Create("probe", new ProxyRequest(profile.ProxyId)), ct).ConfigureAwait(false);
             if (!probe.Ready) throw new InvalidOperationException("節點未通過 TCP／UDP 檢測，未啟動瀏覽器：" + probe.Message);
+            exit = probe.TcpExit;
         }
         if (!running)
             try { BrowserInstances.EnsureSecureDns(BrowserInstances.ProfileDirectory(id)); } // Chrome rewrites Local State while running
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { progress?.Report("加密 DNS 預設值未寫入：" + ex.Message); }
-        using (Process.Start(new ProcessStartInfo(profile.ExecutablePath) { Arguments = BrowserInstances.LaunchArguments(id, StartPages.Opened(UiPreferences.Current.BrowserStartPages)), WorkingDirectory = profile.MirrorDirectory, UseShellExecute = false })) { }
+        string[] pages = await startPages.ConfigureAwait(false);
+        using (Process.Start(new ProcessStartInfo(profile.ExecutablePath) { Arguments = BrowserInstances.LaunchArguments(id, pages), WorkingDirectory = profile.MirrorDirectory, UseShellExecute = false })) { }
         progress?.Report($"已啟動「{profile.Name}」，正在綁定節點…");
         // The service must see and bind the instance; otherwise close it rather than leave it unconfirmed.
         bool bound = false;
@@ -120,6 +133,9 @@ public partial class Backend
             try { await StopBrowser(id, CancellationToken.None).ConfigureAwait(false); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
             throw new InvalidOperationException($"無法確認「{profile.Name}」已受 xa sk5 保護，已關閉。請確認背景服務正常後再試。");
         }
+        bool backup = pages.Contains(StartPages.BackupIpPage);
+        return (string.IsNullOrEmpty(exit) || !backup && !pages.Contains(StartPages.IpPage) ? "" : $"網頁上顯示的 IP 應該是 {exit}。") +
+            (backup && StartPages.Opened(UiPreferences.Current.BrowserStartPages).Contains(StartPages.IpPage) ? $"{new Uri(StartPages.IpPage).Host} 不接受這個節點的連線，已改開 {new Uri(StartPages.BackupIpPage).Host}。" : "");
     }
 
     // Closes only this instance's own processes: windows first, then the remaining members one by one.

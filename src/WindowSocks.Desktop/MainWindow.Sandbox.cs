@@ -9,7 +9,7 @@ namespace WindowSocks.Desktop;
 public partial class MainWindow
 {
     private SandboxLaunchWindow? sandboxLaunchWindow;
-    // Batch launches share one remembered interval (edited in 桌面沙盒多開). Bind the toolbar
+    // Batch launches share one remembered interval (edited in 沙盒多開). Bind the toolbar
     // button to SandboxBatchLabel and refresh it when SandboxBatchLabelChanged is raised.
     public static int SandboxLaunchIntervalSeconds => UiPreferences.Current.SandboxLaunchIntervalSeconds;
     public string SandboxBatchLabel => $"批量啟動沙盒（{SandboxLaunchIntervalSeconds} 秒）";
@@ -22,18 +22,19 @@ public partial class MainWindow
         if (interval != SandboxLaunchIntervalSeconds) SandboxBatchLabelChanged?.Invoke(this, EventArgs.Empty);
         await Refresh(false, skipDiscovery: true);
     }
-    private async void SandboxClick(object sender, RoutedEventArgs e)
+    private async void SandboxClick(object sender, RoutedEventArgs e) => await OpenSandboxGuarded(null);
+    // key: an instance whose game is shown first.
+    private async Task OpenSandboxGuarded(string? key)
     {
         if (closingService || quitting || ruleDialogOpen) return;
         ruleDialogOpen = true;
-        string source = sender is not System.Windows.Controls.Button && RuleGrid.SelectedItem is ProxyRuleItem rule
-            ? snapshot?.SandboxInstances.FirstOrDefault(p => p.TargetKey == rule.Key)?.SourceLauncherPath ?? "" : "";
+        string source = key is null ? "" : snapshot?.SandboxInstances.FirstOrDefault(p => p.TargetKey == key)?.SourceLauncherPath ?? "";
         try { await OpenSandbox(source); } catch (Exception ex) { StatusText.Text = ex.Message; } finally { ruleDialogOpen = false; }
     }
     private void OpenSandboxLaunch(SandboxInstanceProfile[] profiles) {
         if (closingService || quitting) return;
         if (sandboxLaunchWindow is { IsVisible: true, Finished: false }) { sandboxLaunchWindow.Activate(); return; }
-        if (profiles.Length == 0) { StatusText.Text = "請先從桌面沙盒多開準備遊戲環境。"; return; }
+        if (profiles.Length == 0) { StatusText.Text = "請先到「沙盒多開」準備遊戲環境。"; return; }
         sandboxLaunchWindow?.Close();
         sandboxLaunchWindow = new SandboxLaunchWindow(backend, profiles, SandboxLaunchIntervalSeconds) { Owner = this };
         sandboxLaunchWindow.Show();

@@ -9,6 +9,8 @@ public static class SandboxCompatibility
         string launcher = Path.Combine(Path.GetDirectoryName(path) ?? "", "Launcher.exe");
         return File.Exists(launcher) && IsYongOrigin(launcher) ? launcher : path;
     }
+    // Browsers have their own kind of instance. In a sandbox the original folder is held back, and with it the everyday browser.
+    public static string? OwnBrowser(string path) => Path.GetFileName(path).ToLowerInvariant() switch { "chrome.exe" => "Chrome", "msedge.exe" => "Edge", _ => null };
     public static bool IsYongOrigin(string launcher)
     {
         if (!Path.IsPathFullyQualified(launcher)) return false;

@@ -38,9 +38,10 @@ public partial class MainWindow
         return profiles.Length > 0 && profiles.All(p => p is not null) ? profiles.Select(p => p!).ToArray() : [];
     }
     private async Task LaunchBrowsers(BrowserInstanceProfile[] profiles) => await Run("正在啟動瀏覽器實例…", async () => {
-        foreach (var profile in profiles) await backend.LaunchBrowser(profile.Id, new Progress<string>(text => StatusText.Text = text));
+        string note = "";
+        foreach (var profile in profiles) note = await backend.LaunchBrowser(profile.Id, new Progress<string>(text => StatusText.Text = text));
         await Refresh(false, skipDiscovery: true);
-        StatusText.Text = profiles.Length == 1 ? $"已啟動「{profiles[0].Name}」。" : $"已啟動 {profiles.Length} 個瀏覽器實例。";
+        StatusText.Text = profiles.Length == 1 ? $"已啟動「{profiles[0].Name}」。{note}" : $"已啟動 {profiles.Length} 個瀏覽器實例。";
     });
     private async Task StopBrowsers(BrowserInstanceProfile[] profiles)
     {

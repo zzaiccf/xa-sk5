@@ -28,5 +28,9 @@ public sealed record ProxyNodeDisplay(ProxyProfile Profile, ProbeResult? Probe =
         if (probes is not null) foreach (var result in probes) if (result.ProxyId == profile.Id) { probe = result; break; }
         return new ProxyNodeDisplay(profile, probe).PickerLabel;
     }
+    // Who else uses the node, where a picker says so.
+    public NodeUse? Use { get; init; }
+    public bool Usable => Use?.Usable != false;
+    public string UseNote => Use?.Note ?? "";
     public override string ToString() => Label;
 }

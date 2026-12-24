@@ -35,6 +35,8 @@ public sealed record InstanceBinding
     public bool AutoPaused { get; set; }
     // A launcher left behind by a closed game: still proxied, but it takes no place on the node.
     public bool Idle { get; set; }
+    // Counts towards the ten games and windows managed at once. Browser instances have their own limit of ten.
+    [JsonIgnore] public bool TakesPlace => !Idle && Kind != "Browser";
     // Every remaining child only shows the launcher's page; set by the service with Descendants.
     public bool OnlyWebHelpers { get; set; }
     public string Name { get; set; } = "";

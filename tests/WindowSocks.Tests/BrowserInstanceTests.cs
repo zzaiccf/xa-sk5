@@ -211,7 +211,7 @@ public sealed class BrowserInstanceTests
             var profile = Json.Read<BrowserInstanceProfile>(saved.Data);
             Assert.Equal(BrowserInstances.MirrorFor(local, profile.Id), profile.MirrorDirectory); // derived by the service, not sent by the desktop
             var duplicate = await service.Dispatch(Command.Create("saveBrowser", new BrowserSaveRequest(null, "Chrome B", "Chrome", a.Id)), default);
-            Assert.False(duplicate.Ok); Assert.Contains("節點", duplicate.Error);
+            Assert.False(duplicate.Ok); Assert.Contains("Chrome A", duplicate.Error);
 
             // The desktop builds the folder as the user, then reports it.
             string root = BrowserInstances.MirrorRoot(local);

@@ -124,6 +124,18 @@ public static class ProxyProbe
             tcp.Exit, udp.Exit, tcp.DurationMs, message, DateTimeOffset.UtcNow)
             { ConnectLatencyMs = tcp.ConnectMs, UdpLatencyMs = udp.LatencyMs, TotalDurationMs = timer.ElapsedMilliseconds, TcpFailure = tcp.Failure };
     }
+    // Whether a web page answers through the node. Nothing of it is kept.
+    public static async Task<bool> PageOpensAsync(ProxyProfile profile, string url, TimeSpan limit, CancellationToken ct = default)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(limit);
+        try {
+            using var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false,
+                ConnectCallback = async (context, token) => await SocksClient.ConnectAsync(profile, context.DnsEndPoint.Host, context.DnsEndPoint.Port, token) };
+            using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            return (int)response.StatusCode < 400;
+        } catch (Exception ex) when (NetworkFailure(ex)) { ct.ThrowIfCancellationRequested(); return false; }
+    }
     private sealed record TcpCheck(bool Reachable, bool Success, bool SocksConnected, ProbeFailureKind Failure, string? Exit, long? ConnectMs, long DurationMs, string Message);
     private sealed record UdpCheck(bool Authenticated, bool Success, string? Exit, long? LatencyMs, string Message);
     private static bool NetworkFailure(Exception ex) => ex is IOException or SocketException or HttpRequestException or OperationCanceledException or ObjectDisposedException;

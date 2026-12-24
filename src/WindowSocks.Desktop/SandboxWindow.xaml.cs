@@ -29,7 +29,7 @@ public partial class SandboxWindow : Window
     private bool launching;
     private Guid? launchingId;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(3) };
-    public sealed record LineOption(Guid Id, string Label) { public override string ToString() => Label; }
+    public sealed record LineOption(Guid Id, string Label, bool Usable = true, bool Free = true) { public override string ToString() => Label; }
     // "跟隨全局代理" is the empty id: no node of its own, so the instance follows the global proxy.
     public const string FollowGlobalLabel = "跟隨全局代理（不指定節點）";
     public sealed class LineAssignment(string name, Guid proxyId, LineOption[] options, Guid? instanceId = null) : INotifyPropertyChanged
@@ -56,6 +56,7 @@ public partial class SandboxWindow : Window
     {
         public string? Color { get; init; }
         public bool Running => Members > 0;
+        public string StateTip => string.IsNullOrWhiteSpace(Detail) ? State : State + "\n" + Detail;
         public bool CanStart { get; init; }
         public bool CanStop { get; init; }
     }
@@ -76,35 +77,33 @@ public partial class SandboxWindow : Window
             if (CurrentProfiles().Length > 0) InstancesCard.BringIntoView();
             await CheckEnvironmentState(); await RefreshState(); await InspectSource();
         };
+        Closing += (_, e) => {
+            string? lost = busy ? "還有工作在進行，關閉視窗會取消它；已完成的副本與已啟動的實例會保留。"
+                : NetworkChanges().Length is > 0 and var count ? $"有 {count} 個實例換了節點但還沒保存，關閉會放棄這些變更。" : null;
+            if (lost is not null && MessageBox.Show(this, lost + "\n\n確定關閉？", "沙盒多開", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) e.Cancel = true;
+        };
         Closed += (_, _) => { lifetime.Cancel(); sourceInspection?.Cancel(); operation?.Cancel(); timer.Stop(); };
     }
     private SandboxInstanceProfile[] CurrentProfiles() => state.SandboxInstances.Where(p => p.SourceLauncherPath.Equals(ProgramRuleInput.Normalize(SourcePath.Text), StringComparison.OrdinalIgnoreCase)).OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Id).ToArray();
     private LineOption[] Lines()
     {
-        var holders = Holders();
-        return [new(Guid.Empty, FollowGlobalLabel), .. state.Proxies.Select(p => new LineOption(p.Id, NodeLabel(p) + (holders.TryGetValue(p.Id, out var who) ? " · 已被" + who + "使用" : "")))];
+        var holders = NodeUse.Holders(state); var mine = Mine();
+        return [new(Guid.Empty, FollowGlobalLabel), .. state.Proxies.Select(p => {
+            var use = NodeUse.For(holders, p.Id, "Sandbox", mine);
+            return new LineOption(p.Id, ProxyNodeDisplay.PickerLabelFor(p, state.Probes) + use.Note, use.Usable, use.Usable && use.SharedWith.Length == 0);
+        })];
     }
     private static string NodeLabel(ProxyProfile p) => string.IsNullOrWhiteSpace(p.Name) || p.Name.Trim() == p.Endpoint ? p.Endpoint : p.Name + " · " + p.Endpoint;
-    // Nodes held by anything outside this game's instances (they are edited here).
-    private Dictionary<Guid, string> Holders()
-    {
-        var mine = CurrentProfiles().Select(p => p.TargetKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var holders = new Dictionary<Guid, string>();
-        void Add(Guid id, string who) { if (id != Guid.Empty) holders.TryAdd(id, who); }
-        if (state.GlobalProxy.Enabled) Add(state.GlobalProxy.ProxyId, "全局代理");
-        foreach (var p in state.SandboxInstances.Where(p => !mine.Contains(p.TargetKey) && !p.UseLocalNetwork)) Add(p.ProxyId, $"沙盒「{p.Name}」");
-        foreach (var b in state.BrowserInstances) Add(b.ProxyId, $"瀏覽器「{b.Name}」");
-        foreach (var b in state.Bindings.Where(b => b.Kind is not ("Sandbox" or "Browser") && !mine.Contains(b.TargetKey))) Add(b.ProxyId, b.Name.Length > 0 ? $"「{b.Name}」" : "其他窗口");
-        return holders;
-    }
+    // This game's instances: they are edited here, so they are compared with each other row by row instead.
+    private HashSet<string> Mine() => CurrentProfiles().Select(p => p.TargetKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
     // Problems shown under each row and checked before saving; null when every row is usable.
     private string? Validate()
     {
-        var holders = Holders(); string? first = null;
+        var holders = NodeUse.Holders(state); var mine = Mine(); string? first = null;
         foreach (var row in assignments) {
             string problem = "";
             if (row.ProxyId != Guid.Empty && !state.Proxies.Any(p => p.Id == row.ProxyId)) problem = "這個節點已被刪除，請重新選擇。";
-            else if (row.ProxyId != Guid.Empty && holders.TryGetValue(row.ProxyId, out var who)) problem = $"這個節點已被{who}使用；請改選其他節點，或選「跟隨全局代理」。";
+            else if (row.ProxyId != Guid.Empty && NodeUse.For(holders, row.ProxyId, "Sandbox", mine) is { Usable: false } use) problem = $"這個節點已被{use.BlockedBy}使用；請改選其他節點，或選「跟隨全局代理」。";
             else if (row.ProxyId != Guid.Empty && assignments.Any(other => other != row && other.ProxyId == row.ProxyId))
                 problem = "和" + string.Join("、", assignments.Where(other => other != row && other.ProxyId == row.ProxyId).Select(other => other.Name)) + "選了同一個節點；每個實例要用不同節點。";
             row.Problem = problem;
@@ -112,7 +111,8 @@ public partial class SandboxWindow : Window
         }
         return first;
     }
-    private int SlotCount() => state.Bindings.Select(b => b.TargetKey).Concat(state.SandboxInstances.Select(p => p.TargetKey)).Distinct(StringComparer.OrdinalIgnoreCase).Count() + Math.Max(0, assignments.Count - CurrentProfiles().Length);
+    // Browser instances have their own ten places.
+    private int SlotCount() => state.Bindings.Where(b => b.Kind != "Browser").Select(b => b.TargetKey).Concat(state.SandboxInstances.Select(p => p.TargetKey)).Distinct(StringComparer.OrdinalIgnoreCase).Count() + Math.Max(0, assignments.Count - CurrentProfiles().Length);
     private void UpdateAssignmentButtons()
     {
         InstanceCountText.Text = $"此遊戲 {assignments.Count} 個 · 已用名額 {SlotCount()}/10";
@@ -122,8 +122,8 @@ public partial class SandboxWindow : Window
     private void AppendAssignment()
     {
         var lines = Lines();
-        var used = assignments.Select(p => p.ProxyId).Concat(Holders().Keys).ToHashSet();
-        Guid proxy = lines.FirstOrDefault(p => p.Id != Guid.Empty && !used.Contains(p.Id))?.Id ?? Guid.Empty;
+        var used = assignments.Select(p => p.ProxyId).ToHashSet();
+        Guid proxy = lines.FirstOrDefault(p => p.Id != Guid.Empty && p.Free && !used.Contains(p.Id))?.Id ?? Guid.Empty;
         string source = Path.IsPathFullyQualified(assignmentSource) ? assignmentSource : @"C:\遊戲\Launcher.exe";
         var row = new LineAssignment(SandboxPreparation.NextName(source, assignments.Select(p => p.Name)), proxy, lines);
         row.PropertyChanged += AssignmentChanged; assignments.Add(row);
@@ -173,7 +173,7 @@ public partial class SandboxWindow : Window
     private void Render()
     {
         Guid? selected = (Instances.SelectedItem as InstanceRow)?.Profile.Id;
-        var colors = InstanceColors.ForSandboxes(state.SandboxInstances.Concat(CurrentProfiles()).DistinctBy(p => p.Id));
+        var colors = InstanceColors.For(state.SandboxInstances, state.BrowserInstances);
         var rows = CurrentProfiles().Select(p => {
             var status = state.SandboxStatuses.FirstOrDefault(s => s.Id == p.Id); var line = state.Proxies.FirstOrDefault(n => n.Id == p.ProxyId);
             string exit = status?.Network?.TcpExit ?? "待沙盒內驗證";
@@ -238,6 +238,7 @@ public partial class SandboxWindow : Window
         if (!source.Equals(assignmentSource, StringComparison.OrdinalIgnoreCase)) LoadAssignments();
         if (Validate() is { } problem) throw new InvalidOperationException(problem);
         var existing = CurrentProfiles();
+        if (existing.Length == 0 && SandboxCompatibility.OwnBrowser(source) is { } browser) throw new InvalidOperationException(BrowserHint(browser));
         bool compatibilityNow = YongCompatibility.IsChecked == true, adminNow = compatibilityNow || SimulateAdmin.IsChecked == true;
         if (existing.Length > 0 && assignments.Count == existing.Length && assignments.All(row => row.InstanceId.HasValue) &&
             existing.All(p => p.SimulateAdmin == adminNow && (p.IsolateDeviceIdentity == true) == compatibilityNow)) {
@@ -260,14 +261,15 @@ public partial class SandboxWindow : Window
         await RefreshState(); LoadAssignments();
         completionText = $"{pair.Length} 個實例已準備好。請在下方「實例」清單按「啟動」，或按「依序啟動全部」。";
     });
+    private static string BrowserHint(string browser) => $"{browser} 請改用「瀏覽器多開」：放進沙盒後，平常用的 {browser} 也會被擋住連線。";
     private SandboxInstanceProfile[] NetworkChanges()
     {
         var saved = CurrentProfiles();
         return assignments.Where(row => row.InstanceId.HasValue).Select(row => {
-                var p = saved.Single(old => old.Id == row.InstanceId);
-                return p with { UseLocalNetwork = row.UseLocalNetwork, ProxyId = row.Choice.ProxyId };
+                var p = saved.FirstOrDefault(old => old.Id == row.InstanceId);
+                return p is null ? null : p with { UseLocalNetwork = row.UseLocalNetwork, ProxyId = row.Choice.ProxyId };
             })
-            .Where(p => saved.Any(old => old.Id == p.Id && (old.UseLocalNetwork != p.UseLocalNetwork || old.ProxyId != p.ProxyId))).ToArray();
+            .OfType<SandboxInstanceProfile>().Where(p => saved.Any(old => old.Id == p.Id && (old.UseLocalNetwork != p.UseLocalNetwork || old.ProxyId != p.ProxyId))).ToArray();
     }
     private async Task LaunchProfiles(SandboxInstanceProfile[] profiles, CancellationToken ct) {
         if (ReadInterval() is not { } seconds) throw new InvalidOperationException("批量啟動間隔請輸入 1–300 秒。");
@@ -345,7 +347,7 @@ public partial class SandboxWindow : Window
                 SimulateAdmin.IsChecked = YongCompatibility.IsChecked == true || pair.Any(p => p.SimulateAdmin);
                 applyingSource = false;
             }
-            CompatibilityHint.Text = yong ? "已辨識 YongOrigin：建議套用相容設定，請使用原始 Launcher.exe。" : "一般遊戲可保留預設；YongOrigin 請選原始 Launcher.exe 並套用相容設定。";
+            CompatibilityHint.Text = pair.Length == 0 && SandboxCompatibility.OwnBrowser(path) is { } browser ? BrowserHint(browser) : yong ? "已辨識 YongOrigin：建議套用相容設定，請使用原始 Launcher.exe。" : "一般遊戲可保留預設；YongOrigin 請選原始 Launcher.exe 並套用相容設定。";
             Render();
         } catch (OperationCanceledException) { }
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) CompatibilityHint.Text = "遊戲辨識未完成：" + ex.Message; }

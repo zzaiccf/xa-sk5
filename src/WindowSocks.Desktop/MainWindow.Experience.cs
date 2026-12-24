@@ -386,7 +386,8 @@ public partial class MainWindow
     // ---- Import dialog: validate in place, keep pasted text, import valid rows ----
     private ImportInspection? ShowImportDialog()
     {
-        var dialog = new Window { Owner = this, Title = "匯入節點", Width = 660, Height = 500, MinHeight = 360, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Owner = this, Title = "匯入節點", Width = 660, Height = 500, MinWidth = 480, MinHeight = 360, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        WindowFit.Attach(dialog);
         var panel = new Grid { Margin = new Thickness(28) };
         panel.RowDefinitions.Add(new() { Height = GridLength.Auto }); panel.RowDefinitions.Add(new()); panel.RowDefinitions.Add(new() { Height = GridLength.Auto }); panel.RowDefinitions.Add(new() { Height = GridLength.Auto });
         var header = new StackPanel { Margin = new Thickness(0, 0, 0, 16) };
@@ -396,6 +397,7 @@ public partial class MainWindow
         panel.Children.Add(header);
         var box = new TextBox { AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 13, Padding = new Thickness(14), Tag = "貼上代理資料…" };
+        System.Windows.Automation.AutomationProperties.SetName(box, "代理資料，每行一個節點");
         Grid.SetRow(box, 1); panel.Children.Add(box);
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
         Grid.SetRow(feedback, 2); panel.Children.Add(feedback);
@@ -436,15 +438,17 @@ public partial class MainWindow
     // ---- Process picker: searchable, double-click to add, then assign a node right away ----
     private TargetInstance? PickProcess()
     {
-        var dialog = new Window { Owner = this, Title = "加入一般程序", Width = 820, Height = 560, MinHeight = 380, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Owner = this, Title = "加入一般程序", Width = 820, Height = 560, MinWidth = 520, MinHeight = 380, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        WindowFit.Attach(dialog);
         using var query = new CancellationTokenSource();
         var root = new Grid { Margin = new Thickness(18) };
         root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new()); root.RowDefinitions.Add(new() { Height = GridLength.Auto });
         root.Children.Add(new TextBlock { Text = "選取要代理的程式。加入後會接著分配節點；未分配的程序在重新開啟 xa sk5 後不會保留。", TextWrapping = TextWrapping.Wrap, Foreground = (System.Windows.Media.Brush)FindResource("Muted"), FontSize = 12, Margin = new Thickness(0, 0, 0, 10) });
-        var search = new TextBox { Tag = "搜尋程式名稱或路徑", Margin = new Thickness(0, 0, 0, 10) }; Grid.SetRow(search, 1); root.Children.Add(search);
-        var grid = new DataGrid { AutoGenerateColumns = false, SelectionMode = DataGridSelectionMode.Single, CanUserSortColumns = true };
-        grid.Columns.Add(new DataGridTextColumn { Header = "窗口／程序", Binding = new Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star), SortMemberPath = "Name" });
-        grid.Columns.Add(new DataGridTextColumn { Header = "路徑", Binding = new Binding("Path"), Width = 320 });
+        var search = new TextBox { Tag = "搜尋程式名稱或路徑", Margin = new Thickness(0, 0, 0, 10) }; Grid.SetRow(search, 1); System.Windows.Automation.AutomationProperties.SetName(search, "搜尋程式名稱或路徑"); root.Children.Add(search);
+        var grid = new DataGrid { AutoGenerateColumns = false, SelectionMode = DataGridSelectionMode.Single, CanUserSortColumns = true, RowHeight = 44 };
+        System.Windows.Automation.AutomationProperties.SetName(grid, "執行中的程式"); var cell = (Style)FindResource("CellText");
+        grid.Columns.Add(new DataGridTextColumn { Header = "窗口／程序", Binding = new Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star), MinWidth = 140, SortMemberPath = "Name", ElementStyle = cell });
+        grid.Columns.Add(new DataGridTextColumn { Header = "路徑", Binding = new Binding("Path"), Width = new DataGridLength(1.6, DataGridLengthUnitType.Star), MinWidth = 180, ElementStyle = cell });
         Grid.SetRow(grid, 2); root.Children.Add(grid);
         var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
         footer.Children.Add(new Button { Content = "取消", IsCancel = true });
