@@ -16,6 +16,7 @@ public partial class Backend
     private readonly ConfigStore store;
     private readonly SavedConfig config;
     private readonly Func<Command, CancellationToken, Task<Reply>>? serviceTransport;
+    private readonly Func<bool> serviceCrashed;
     private readonly Dictionary<Guid, ProbeResult> probes = new();
     private bool supportsTcpFirst;
     private CloseProxyProcessesPlan? sandboxClosePlan;
@@ -31,9 +32,10 @@ public partial class Backend
     public string ConsolePath { get => config.LdConsole; set { config.LdConsole = value; store.Save(config); } }
     public string MuMuConsolePath { get => config.MuMuConsole; set { config.MuMuConsole = value; store.Save(config); } }
     public Backend() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WindowSocks")) { }
-    public Backend(string configurationDirectory, Func<Command, CancellationToken, Task<Reply>>? serviceTransport = null)
+    public Backend(string configurationDirectory, Func<Command, CancellationToken, Task<Reply>>? serviceTransport = null, Func<bool>? serviceCrashed = null)
     {
         this.serviceTransport = serviceTransport;
+        this.serviceCrashed = serviceCrashed ?? (serviceTransport is null ? WindowsProxyService.Crashed : () => false);
         store = new(configurationDirectory, DataProtectionScope.CurrentUser);
         config = store.Load(); foreach (var b in config.Bindings) b.Enabled = false; foreach (var p in config.LastProbes) probes[p.ProxyId] = p;
     }
@@ -74,8 +76,9 @@ public partial class Backend
         catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException) {
             // One slow pipe connect (busy service, brief CPU spike) must not flip the whole UI to
             // offline mode, reset probe scheduling and re-probe everything. Keep the last service
-            // view for a couple of refreshes and only then fall back to offline mode.
-            if (Online && lastServiceSnapshot is { } last && ++snapshotFailures < OfflineAfterFailures)
+            // view for a couple of refreshes and only then fall back to offline mode. A service that Windows
+            // reports as crashed is not slow: a proxy that is gone must not be shown as working.
+            if (Online && lastServiceSnapshot is { } last && ++snapshotFailures < OfflineAfterFailures && !serviceCrashed())
                 return last with { Targets = targets.Concat(last.Targets).DistinctBy(t => t.Key).ToArray() };
             Online = false; snapshotFailures = 0; lastServiceSnapshot = null;
         }

@@ -949,6 +949,20 @@ static void launcherRelayChecks(){
         for(int i:{1,2,0})require(openRelayed(dials[i].first)==911+dials[i].second-'a',"games that connect together must not swap nodes");}
     clear();
 }
+// The error Windows sends when a relayed reply finds its socket closed names the real address to the server.
+static void errorAnswerChecks(uint32_t pid,uint64_t birth){
+    reset();RouteRule rule{pid,910,birth,0,0};Core_SetProxy(910,"127.0.0.1",1080,"","");Core_ReplacePolicy(&rule,1,L"\0");
+    auto udp=packet(true);const Key key{word(udp.data()+12),word(udp.data()+16),41001,443,17};auto f=std::make_shared<Flow>();f->key=key;f->alias=42200;f->rule=rule;flows[key]=f;
+    auto answer=[&](uint8_t type,uint16_t localPort){std::vector<uint8_t> p(56);p[0]=0x45;put16(p.data()+2,56);p[8]=64;p[9]=1;memcpy(p.data()+12,&key.src,4);memcpy(p.data()+16,&key.dst,4);p[20]=type;p[21]=3;
+        p[28]=0x45;put16(p.data()+30,40);p[36]=64;p[37]=17;memcpy(p.data()+40,&key.dst,4);memcpy(p.data()+44,&key.src,4);put16(p.data()+48,443);put16(p.data()+50,localPort);return p;};
+    auto direct=[&](std::vector<uint8_t> p){WINDIVERT_ADDRESS a{};a.Outbound=1;OwnerBatch owners;PassThroughBatch out;require(processPacket(p,a,owners,&out),"an ICMP packet needs no owner");return out.addresses.size()==1;};
+    require(!direct(answer(3,41001)),"an error about a relayed conversation must not leave from the real address");
+    require(direct(answer(3,41002)),"an error about a direct conversation still leaves without the global proxy");
+    require(direct(answer(8,41001)),"ping stays direct");
+    require(Core_ReplacePolicyEx(nullptr,0,L"\0\0",910,1,1)==1&&!direct(answer(3,41002)),"under the global proxy no error answer leaves for an outside address");
+    require(direct(answer(8,41002)),"ping stays direct under the global proxy");
+    flows.clear();reset();
+}
 static void exitWhileBlockingChecks(){
     char self[MAX_PATH];GetModuleFileNameA(nullptr,self,MAX_PATH);std::string command="\""+std::string(self)+"\" --exit-while-blocking";STARTUPINFOA si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
     require(CreateProcessA(self,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=0,"exit fixture must launch");
@@ -968,7 +982,7 @@ int main(int argc,char** argv){
         uint32_t pid=parentPid();uint64_t birth=created(pid);require(pid&&birth,"live parent identity required");
         auto relayChecks=[&]{appIdChecks();acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
         if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else if(!strcmp(argv[2],"FILTER"))captureFilterChecks(dll);else if(!strcmp(argv[2],"LEFTOVER"))leftoverCopyChecks();else if(!strcmp(argv[2],"LAUNCHER"))launcherRelayChecks();else if(!strcmp(argv[2],"EXIT"))exitWhileBlockingChecks();else throw std::runtime_error("Unknown check");}
-        else {captureFilterChecks(dll);exitWhileBlockingChecks();launcherRelayChecks();localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);leftoverCopyChecks();retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
+        else {captureFilterChecks(dll);errorAnswerChecks(pid,birth);exitWhileBlockingChecks();launcherRelayChecks();localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);leftoverCopyChecks();retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
         printf("PASS: %u packet-path assertions; no capture handle opened.\n",checks);WSACleanup();return 0;
     }catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

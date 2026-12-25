@@ -27,7 +27,7 @@ public static class SandboxCompatibility
             ["OpenPipePath"] = [@"WindowSocks.Tools.exe,\Device\NamedPipe\WindowSocks.Sandbox.v1"],
             ["FakeAdminRights"] = [p.SimulateAdmin ? "y" : "n"], ["BoxNameTitle"] = ["y"], ["BoxAlias"] = [p.Name],
             // Same colour as the instance's dot in the lists (older unassigned profiles fall back to their letter suffix).
-            ["BorderColor"] = [InstanceColors.Hex(p.ColorIndex >= 0 ? p.ColorIndex : p.Name.Length >= 2 && p.Name[^2] == ' ' && p.Name[^1] is >= 'A' and <= 'J' ? p.Name[^1] - 'A' : 0) + ",on,3"]
+            ["BorderColor"] = [InstanceColors.Sandboxie(p.ColorIndex >= 0 ? p.ColorIndex : p.Name.Length >= 2 && p.Name[^2] == ' ' && p.Name[^1] is >= 'A' and <= 'J' ? p.Name[^1] - 'A' : 0) + ",on,3"]
         };
         // Null preserves older manually configured boxes until the user saves a preset.
         if (p.IsolateDeviceIdentity == true) {

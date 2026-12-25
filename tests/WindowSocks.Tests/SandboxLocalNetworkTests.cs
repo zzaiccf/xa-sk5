@@ -56,6 +56,15 @@ public sealed class SandboxLocalNetworkTests : IDisposable
             Assert.Equal(2, NativeEngine.Core_RouteForTest((uint)id.Pid, (ulong)id.CreatedFileTime, 0, out _)); // global node unhealthy: blocked, never direct
         } finally { NativeEngine.Core_ReplacePolicyEx([], 0, "\0\0", 0, 0, 1); if (!child.HasExited) child.Kill(); child.WaitForExit(); }
     }
+    [Fact] public void TheWindowListNamesTheGlobalNodeOnlyWhileTheSandboxFollowsIt()
+    {
+        var node = new ProxyProfile { Name = "全局", Host = "192.0.2.10", Port = 1080 }; var profile = Local();
+        var state = new Snapshot([node], [], [new(profile.TargetKey, "A", "Sandbox", profile.LauncherPath, -1, true, [])], [], [], new(true, true, true, true, "", "", [])) { SandboxInstances = [profile], GlobalProxy = new() { Enabled = true, ProxyId = node.Id } };
+        var row = Assert.Single(WindowInventory.List(state));
+        Assert.False(row.UseLocalNetwork); Assert.Equal(node.Id, row.ProxyId); Assert.Equal("沙盒跟隨全局代理", row.Rule);
+        row = Assert.Single(WindowInventory.List(state with { GlobalProxy = new() { ProxyId = node.Id } }));
+        Assert.True(row.UseLocalNetwork); Assert.Equal(Guid.Empty, row.ProxyId); Assert.Equal("沙盒本地網路", row.Rule);
+    }
     [Fact] public void ProxyFailureNeverFallsBackToLocal()
     {
         var proxy = Local() with { UseLocalNetwork = false, ProxyId = Guid.NewGuid() };

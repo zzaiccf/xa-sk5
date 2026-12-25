@@ -72,6 +72,7 @@ public static class NativeEngine
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] public static extern int Core_SetOwner(string sid);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_RouteForTest(uint pid, ulong birth, int ipv6, out uint proxy);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_RoutePacketForTest(uint pid, ulong birth, int ipv6, ushort localPort, out uint proxy);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_RelayErrorForTest([In] byte[] packet, uint length);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_LocalCommunicationForTest([In] byte[] packet, uint length);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_ClearGuards();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] public static extern void Core_AddGuard(string path);

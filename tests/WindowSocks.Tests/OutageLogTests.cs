@@ -160,6 +160,14 @@ public sealed class OutageLogTests : IDisposable
         File.WriteAllText(Path.Combine(root, "service-alive.json"), JsonSerializer.Serialize(new { at = now, tickCount = Environment.TickCount64 + 86_400_000, clean = false, games = Array.Empty<string>() }));
         now += TimeSpan.FromMinutes(1); Start((started[0], "遊戲一", a)); await Watch(0); Assert.Contains("未正常關機", (await State()).Outages[^1].Detail);
     }
+    [Fact] public async Task ACrashIsDatedToTheLastLookAndEndsWithTheNextStart()
+    {
+        Start((Game(), "遊戲一", a)); await Watch(0); await Watch(5, 7); var crashed = now;
+        string alive = File.ReadAllText(Path.Combine(root, "service-alive.json")); service!.Dispose(); File.WriteAllText(Path.Combine(root, "service-alive.json"), alive);
+        now += TimeSpan.FromSeconds(6); var back = now; Start((started[0], "遊戲一", a)); await Watch(5);
+        var record = Assert.Single((await State()).Outages);
+        Assert.Equal((OutageKind.Stopped, crashed, (DateTimeOffset?)back), (record.Kind, record.Start, record.End));
+    }
     public void Dispose()
     {
         service?.Dispose(); NativeEngine.Core_ReplacePolicy([], 0, "\0\0");

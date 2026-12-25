@@ -26,6 +26,19 @@ public sealed class GlobalProxyDisplayTests
         var grace = State() with { Probes = [new(profile.Id, true, true, true, false, "203.0.113.20", null, 20, "補測中", DateTimeOffset.UtcNow) { UdpPending = true }] };
         Assert.Equal("全局代理中", GlobalProxyDisplay.From(grace, true).Title);
     }
+    [Fact] public void ANodeThatWasNotCheckedSinceTheStartIsNotReportedAsFailed()
+    {
+        var tracker = new ProxyHealthTracker(); var now = DateTimeOffset.UtcNow;
+        Snapshot Now() => State(routing: false) with { ProxyHealthStatuses = [tracker.Status(profile.Id, now)] };
+        var waiting = GlobalProxyDisplay.From(Now(), true);
+        Assert.Equal("正在檢測節點", waiting.Title); Assert.DoesNotContain("未通過", waiting.Hint); Assert.True(waiting.CanStop);
+        tracker.Record(profile.Id, new(profile.Id, false, false, false, false, null, null, 0, "timeout", now), ProbeSource.Scheduled, now);
+        Assert.Equal("全局外網已封鎖", GlobalProxyDisplay.From(Now(), true).Title);
+        // A line that carries TCP but no UDP stays blocked and never counts a failure: it must not seem to be checked forever.
+        tracker.Forget(profile.Id); Assert.Equal("正在檢測節點", GlobalProxyDisplay.From(Now(), true).Title);
+        tracker.Record(profile.Id, new(profile.Id, true, true, true, false, "203.0.113.20", null, 20, "UDP", now), ProbeSource.Scheduled, now);
+        Assert.Equal(0, tracker.CountedFailures(profile.Id)); Assert.Equal("全局外網已封鎖", GlobalProxyDisplay.From(Now(), true).Title);
+    }
     [Fact] public void ALineThatIsAwayAndAComputerWithoutNetworkAreToldApart()
     {
         ProxyHealthStatus health = new(profile.Id, true, "", 0, null, null, null, false);

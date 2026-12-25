@@ -94,6 +94,7 @@ public sealed record GlobalProxyDisplay
             else if (current.GlobalProxyStatus.StartsWith(prefix + "代理未通過檢測，外網保持封鎖 · ", StringComparison.Ordinal)) routing = false;
         }
         if (routing is null) return Warning(result with { Title = "全局狀態未確認", Hint = "已開啟全局設定，尚未確認節點狀態。" });
+        if (!routing.Value && current.ProxyHealthStatuses.Any(h => h.ProxyId == profile.Id && h.Unchecked)) return Warning(result with { Title = "正在檢測節點", Hint = "通過後自動接續，完成前其餘外網暫停連線。" });
         if (!routing.Value) return result with {
             Title = "全局外網已封鎖", Hint = "節點檢測未通過，其餘外網保持封鎖。",
             Foreground = "#B5473C", Background = "#FFF3F1", Border = "#F3CCC6"

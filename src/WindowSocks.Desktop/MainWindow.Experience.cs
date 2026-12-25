@@ -213,7 +213,7 @@ public partial class MainWindow
         if (FocusOpenDialog() || busy) return;
         if (snapshot?.GlobalProxy.Enabled == true && StopGlobal.IsEnabled) {
             Restore(); // the confirmation needs a visible owner
-            if (confirmBulkAction("停用全局代理？其餘程式會改用原本網路連線；指定窗口的代理規則不受影響。", "停用全局代理")) StopGlobalClick(this, new RoutedEventArgs());
+            StopGlobalClick(this, new RoutedEventArgs());
         }
         else { Restore(); GlobalProxyClick(this, new RoutedEventArgs()); }
     }

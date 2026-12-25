@@ -74,6 +74,23 @@ public sealed class GlobalProxyTests : IDisposable
         Assert.Equal(1, NativeEngine.Core_ReplacePolicyEx([], 0, "\0\0", Proxy, 1, 0));
         Assert.Equal(0, NativeEngine.Core_GlobalBypassForTest(packet, 28));
     }
+    // Windows answers a datagram for a closed socket from the real address; under the global proxy that never leaves.
+    [Theory]
+    [InlineData("203.0.113.5", 3, 1)]
+    [InlineData("203.0.113.5", 11, 1)]
+    [InlineData("203.0.113.5", 8, 0)]
+    [InlineData("203.0.113.5", 0, 0)]
+    [InlineData("192.168.1.1", 3, 0)]
+    public void ErrorAnswersToOutsideAddressesStayInsideWhileTheGlobalProxyIsOn(string address, int type, int expected)
+    {
+        byte[] packet = new byte[56]; packet[0] = packet[28] = 0x45; packet[9] = 1; packet[37] = 17; packet[20] = (byte)type;
+        System.Net.IPAddress.Parse(address).GetAddressBytes().CopyTo(packet, 16);
+        Assert.Equal(1, NativeEngine.Core_ReplacePolicyEx([], 0, "\0\0", Proxy, 1, 1));
+        Assert.Equal(expected, NativeEngine.Core_RelayErrorForTest(packet, 56)); Assert.Equal(expected, NativeEngine.Core_RelayErrorForTest(packet, 28));
+        Assert.Equal(0, NativeEngine.Core_RelayErrorForTest(packet, 27));
+        Assert.Equal(1, NativeEngine.Core_ReplacePolicyEx([], 0, "\0\0", 0, 0, 1));
+        Assert.Equal(0, NativeEngine.Core_RelayErrorForTest(packet, 56));
+    }
     [Fact] public async Task GlobalCannotBeEnabledWithoutDriverAndPersistedGlobalCanAlwaysBeDisabled()
     {
         string directory = TempDirectory();

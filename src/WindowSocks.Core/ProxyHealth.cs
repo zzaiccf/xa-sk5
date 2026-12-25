@@ -13,6 +13,9 @@ public sealed record ProxyHealthStatus(Guid ProxyId, bool Routing, string State,
 {
     // In use, but the line does not answer. Its games stay on it and continue when it is back.
     public bool LineDown { get; init; }
+    // No check has passed or failed yet, as right after the service started: nothing is known against the node.
+    // A node that answered without passing (UDP away, exit not verified) has been checked.
+    [System.Text.Json.Serialization.JsonIgnore] public bool Unchecked => !Routing && LastVerified is null && LastAnswered is null && CountedFailures == 0;
 }
 
 public static class ProxyHealth

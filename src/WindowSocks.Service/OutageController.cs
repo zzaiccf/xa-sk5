@@ -7,7 +7,9 @@ namespace WindowSocks.Service;
 // that something other than the game ended. Observes only; nothing here changes a route.
 public sealed partial class Controller
 {
-    internal static readonly TimeSpan QuietLine = TimeSpan.FromSeconds(10), LineCheckInterval = TimeSpan.FromSeconds(20), HeartbeatInterval = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan QuietLine = TimeSpan.FromSeconds(10), LineCheckInterval = TimeSpan.FromSeconds(20);
+    // After a crash the last heartbeat is all that tells when it happened, so there is one with every look (5 s apart).
+    internal static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(4);
     private const int KeptOutages = 60;
     private sealed record Heartbeat(DateTimeOffset At, long TickCount, bool Clean, string[] Games);
     private sealed class LineLook { public DateTimeOffset At = DateTimeOffset.MinValue; public string? Problem; }
@@ -21,6 +23,7 @@ public sealed partial class Controller
     private readonly Func<bool> hasGateway;
     private DateTimeOffset? lastWatch, lastHeartbeat;
     private DateTimeOffset lastWatchWall;
+    private readonly DateTimeOffset startedAt;
     // Some networks refuse the public addresses. Without one success, silence there does not prove the computer is offline.
     private bool internetSeen;
     private string OutageFile => Path.Combine(directory, "outages.jsonl");
@@ -180,7 +183,8 @@ public sealed partial class Controller
         bool rebooted = ticks < last.TickCount || bootShift > TimeSpan.FromMinutes(10);
         // A normal stop with nothing connected cost nobody anything.
         if (last.Clean && last.Games.Length == 0) return;
-        AddOutage(new(Guid.NewGuid(), OutageKind.Stopped, "這台電腦", last.At, now, last.Clean ? rebooted ? "電腦關機或重新開機" : "電腦關機，或背景服務停止（更新、退出）"
+        // The interruption ends with the start of this run, not with its first look some seconds later.
+        AddOutage(new(Guid.NewGuid(), OutageKind.Stopped, "這台電腦", last.At, startedAt > last.At ? startedAt : now, last.Clean ? rebooted ? "電腦關機或重新開機" : "電腦關機，或背景服務停止（更新、退出）"
             : rebooted ? "電腦未正常關機（當機、斷電或強制重新開機）" : "背景服務意外結束，已重新啟動" + (blockedWhileDown ? "；期間已擋住外網，沒有改走直連" : ""), last.Games));
     }
     private void WriteHeartbeat(bool clean)

@@ -145,7 +145,7 @@ internal static partial class Program
     {
         public readonly TaskCompletionSource<VmwareDiscovered[]> Discovery = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource<VmwareAdapter[]> Adapters = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public int DiscoverEntered, AdapterEntered, Saves, VmwareWrites;
+        public int DiscoverEntered, AdapterEntered, Saves, VmwareWrites, GlobalWrites;
         public bool DiscoverOnWorker;
         public Snapshot State = new([], [], [], [], [], new(true, false, false, false, "0.1.20 預覽版", "synthetic", [])) {
             AutoProxy = new() { Kind = "Process", Pattern = "Login.exe", IncludeChildren = true }, SupportsProcessHandoffs = true,
@@ -163,6 +163,7 @@ internal static partial class Program
                 case "vmwareAdapters": Interlocked.Increment(ref AdapterEntered); return Reply.Success(await Adapters.Task.WaitAsync(ct));
                 case "snapshot": return Reply.Success(State);
                 case "setAutoProxy": State = State with { AutoProxy = Json.Read<AutoProxyRule>(command.Data) }; Saves++; return Reply.Success(true);
+                case "setGlobalProxy": GlobalWrites++; return Reply.Success(true);
                 case "setupVmware": VmwareWrites++; return Reply.Success(true);
                 default: return Reply.Success(true);
             }

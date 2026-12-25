@@ -351,6 +351,7 @@ public partial class MainWindow : Window
         targets = result.Targets; vmwareDiscovered = result.Vmware; lastDiscovery = DateTimeOffset.Now;
         if (result.Message.Length > 0 && !ruleDialogOpen) StatusText.Text = result.Message;
     }
+    private bool NodesOutOfReach => !backend.Online && snapshot?.Proxies.Length == 0 && lastConnectedSnapshot?.Proxies.Length > 0;
     private void RenderSnapshot()
     {
         if (snapshot is null) return;
@@ -361,9 +362,11 @@ public partial class MainWindow : Window
         windowRows = BuildWindowRows(snapshot);
         RenderWindowList();
         RenderProxyList();
-        ProxyCount.Text = snapshot.Proxies.Length.ToString();
-        ReadyCount.Text = snapshot.Probes.Count(p => p.Ready && !ProbeTiming.IsStale(p.At, DateTimeOffset.UtcNow) && snapshot.Proxies.Any(profile => profile.Id == p.ProxyId)).ToString();
-        ReadyCount.ToolTip = "最近 30 分鐘內 TCP 與 UDP 皆實測通過的節點數。";
+        // The nodes are kept by the service: while it is away they are not gone, and the last known numbers stay.
+        var counted = NodesOutOfReach ? lastConnectedSnapshot! : snapshot;
+        ProxyCount.Text = counted.Proxies.Length.ToString();
+        ReadyCount.Text = counted.Probes.Count(p => p.Ready && !ProbeTiming.IsStale(p.At, DateTimeOffset.UtcNow) && counted.Proxies.Any(profile => profile.Id == p.ProxyId)).ToString();
+        ReadyCount.ToolTip = "最近 30 分鐘內 TCP 與 UDP 皆實測通過的節點數。" + (NodesOutOfReach ? "背景服務未連線，目前顯示上次的結果。" : "");
         ModeText.Text = !backend.Online ? "離線模式" : "服務已連線";
         ModeBadge.ToolTip = !backend.Online ? (lastConnectedSnapshot?.SandboxInstances.Length > 0 ? "背景服務未連線：沙盒遊戲副本目前無法連網（防直連保護）。請到「設定」啟動背景服務。" : "可匯入與檢測節點；安裝背景服務後才能代理窗口。") : snapshot.Diagnostics.EngineRunning ? "代理規則已啟用，實際出口請從目標程式內確認。" : snapshot.Diagnostics.Detail;
         ModeIndicator.Fill = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(!backend.Online ? "#D89A38" : snapshot.Diagnostics.EngineRunning ? "#218552" : "#3563E9"));
@@ -412,8 +415,8 @@ public partial class MainWindow : Window
         foreach (ProxyRow row in proxyItems) if (selectedProxy.Contains(row.Profile.Id) && !ProxyGrid.SelectedItems.Contains(row)) ProxyGrid.SelectedItems.Add(row);
         UpdateProxyDetails();
         ProxyEmpty.Visibility = ProxyGrid.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        ProxyEmptyTitle.Text = query.Length > 0 ? "找不到符合的節點" : "匯入你的第一個節點";
-        ProxyEmptyHint.Text = query.Length > 0 ? "試試其他 IP、帳號或名稱。" : "貼上代理資料，實際 IP 會自動檢測。";
+        ProxyEmptyTitle.Text = NodesOutOfReach ? "背景服務未連線" : query.Length > 0 ? "找不到符合的節點" : "匯入你的第一個節點";
+        ProxyEmptyHint.Text = NodesOutOfReach ? $"{lastConnectedSnapshot!.Proxies.Length} 個節點仍保存在背景服務，恢復連線後會再列出。" : query.Length > 0 ? "試試其他 IP、帳號或名稱。" : "貼上代理資料，實際 IP 會自動檢測。";
         ProxyListSummary.Text = query.Length > 0 ? $"{ProxyGrid.Items.Count} / {rows.Length} 個節點" : $"{rows.Length} 個節點";
         remainingSummary = ProxyAllocation.TotalRemaining(snapshot, rows.Select(r => r.Allocation)) is { } free ? $" · 還可分配 {free} 個窗口" : "";
         ProxyListSummary.Text += remainingSummary;
@@ -921,6 +924,7 @@ public partial class MainWindow : Window
     private async void StopGlobalClick(object sender, RoutedEventArgs e)
     {
         if (!canReleaseNetwork) {
+            if (!confirmBulkAction("停用全局代理？其餘程式會改用這台電腦的真實 IP，請先關閉遊戲。\n\n指定窗口的代理規則不受影響。", "切換本地網路")) return;
             await Run("正在停用全局代理…", async () => {
                 if (snapshot is null) return;
                 await backend.Act("setGlobalProxy", snapshot.GlobalProxy with { Enabled = false }); await Refresh(false);

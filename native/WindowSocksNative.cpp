@@ -1128,6 +1128,25 @@ static bool localCommunication(const uint8_t* packet,size_t length) {
     }else return false;
     return (protocol==6||protocol==17)&&offset+8<=length&&be16(packet+offset+2)!=53;
 }
+// Windows answers a datagram for a closed socket with an ICMP error to its sender. What the relay delivers carries the
+// address of the server it speaks for, so that answer would leave from the real address, to a server that knows only the
+// line. An error about a relayed conversation is dropped; under the global proxy so is every one to an outside address
+// (a direct program loses nothing: its peer only learns a little later that the port is closed).
+static bool relayErrorAnswer(const uint8_t* packet,size_t length) {
+    if(!packet||length<20||(packet[0]>>4)!=4||packet[9]!=1)return false;
+    const size_t ip=(packet[0]&15)*4;if(ip<20||ip+8>length)return false;
+    const uint8_t type=packet[ip];if(type!=3&&type!=11&&type!=12)return false; // unreachable, time exceeded, parameter problem
+    if(ip+8+20<=length) {
+        const uint8_t* about=packet+ip+8;const size_t inner=(about[0]&15)*4;
+        if((about[0]>>4)==4&&inner>=20&&ip+8+inner+4<=length&&(about[9]==6||about[9]==17)) {
+            const Key key{word(about+16),word(about+12),be16(about+inner+2),be16(about+inner),about[9]};
+            std::lock_guard lk(flowMutex);if(flows.count(key))return true;
+        }
+    }
+    if(lan4(word(packet+16)))return false;
+    std::shared_lock lk(stateMutex);return globalState!=0;
+}
+API int Core_RelayErrorForTest(const uint8_t* packet,uint32_t length){return relayErrorAnswer(packet,length)?1:0;}
 API int Core_LocalCommunicationForTest(const uint8_t* packet,uint32_t length){return localCommunication(packet,length)?1:0;}
 API int Core_GlobalBypassForTest(const uint8_t* packet,uint32_t length){return globalLanBypass(packet,length)?1:0;}
 static void reverseTcp(Flow& f,std::span<uint8_t> p,WINDIVERT_ADDRESS& addr) {
@@ -1211,7 +1230,7 @@ static bool processPacket(std::span<uint8_t> p,WINDIVERT_ADDRESS addr,OwnerBatch
         pass();return true;
     }
     int ipLength=(p[0]&15)*4;if(ipLength<20||ipLength+8>(int)length)return true;
-    uint8_t protocol=p[9];if(protocol!=6&&protocol!=17){pass();return true;}
+    uint8_t protocol=p[9];if(protocol!=6&&protocol!=17){if(!relayErrorAnswer(p.data(),p.size()))pass();return true;}
     // WinDivert normally reassembles at NETWORK; never forward unclassified fragments in managed mode.
     if(be16(p.data()+6)&0x3fff){std::shared_lock lk(stateMutex);if(!globalState&&rules.empty()&&guards.empty()){lk.unlock();pass();}return true;}
     Key key{word(p.data()+12),word(p.data()+16),be16(p.data()+ipLength),be16(p.data()+ipLength+2),protocol};

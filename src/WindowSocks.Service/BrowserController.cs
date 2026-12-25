@@ -214,7 +214,7 @@ public sealed partial class Controller
         browserErrors.TryGetValue(profile.Id, out var error);
         bool bound = binding is { Processes.Length: > 0 };
         string state = error is not null ? "需要處理"
-            : running ? (!bound ? "正在綁定節點" : conflicts.Contains(profile.TargetKey) ? "與其他規則共用程序，已封鎖" : binding!.Enabled && BindingNetworkReady(binding) ? "代理執行中" : ExitTwinName(profile.TargetKey, profile.ProxyId) is { } twin ? $"出口 IP 和{twin}相同，已封鎖" : "節點未通過檢測，已封鎖")
+            : running ? (!bound ? "正在綁定節點" : conflicts.Contains(profile.TargetKey) ? "與其他規則共用程序，已封鎖" : binding!.Enabled && BindingNetworkReady(binding) ? "代理執行中" : ExitTwinName(profile.TargetKey, profile.ProxyId) is { } twin ? $"出口 IP 和{twin}相同，已封鎖" : NodeUnchecked(profile.ProxyId) ? CheckingNode : "節點未通過檢測，已封鎖")
             : profile.MirroredVersion.Length == 0 ? "尚未建立"
             : !protectedImages ? "等待防火牆保護"
             : "未啟動";

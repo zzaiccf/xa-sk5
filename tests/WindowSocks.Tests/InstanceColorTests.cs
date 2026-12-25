@@ -35,7 +35,8 @@ public sealed class InstanceColorTests : IDisposable
         Assert.Equal([2, 3, 4], first.Select(p => p.ColorIndex));
         var again = SandboxPreparation.ResumeNetwork(@"C:\SyntheticGame\Launcher.exe", lines.Select(id => new SandboxNetworkChoice(id)).ToArray(), first, drafts, otherGame.Concat(first));
         Assert.Equal(first.Select(p => p.ColorIndex), again.Select(p => p.ColorIndex));
-        Assert.Equal(InstanceColors.Hex(2) + ",on,3", SandboxCompatibility.Settings(first[0])["BorderColor"][0]);
+        Assert.Equal("#4D48E5", InstanceColors.Sandboxie(Array.IndexOf(InstanceColors.Palette, "#E5484D"))); // Sandboxie reads #BBGGRR
+        Assert.Equal(InstanceColors.Sandboxie(2) + ",on,3", SandboxCompatibility.Settings(first[0])["BorderColor"][0]);
     }
     [Fact] public void RuleListCarriesInstanceColours()
     {

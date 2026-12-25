@@ -49,6 +49,8 @@ public static class InstanceColors
         uint rgb = Convert.ToUInt32(hex.TrimStart('#'), 16);
         return ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
     }
+    // Sandboxie writes its border colour the other way round: #BBGGRR.
+    public static string Sandboxie(int index) => "#" + ColorRef(Hex(index)).ToString("X6");
     // Readable caption text on the colour.
     public static bool PrefersDarkText(string hex)
     {

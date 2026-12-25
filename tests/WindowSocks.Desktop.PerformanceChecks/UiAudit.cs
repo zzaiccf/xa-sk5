@@ -38,6 +38,7 @@ internal static partial class Program
             Bindings = [new() { TargetKey = "pid:1", Name = process.Name, Kind = "Process", ProxyId = nodes[10].Id, Processes = process.Processes, Enabled = true }],
             Vmware = new(new() { Machines = machines }, [], false, false, "合成狀態")
         };
+        await VerifyCrashIsNotShownAsRunning(fixture.State);
         var backend = new FakeBackend(fixture); await backend.Snapshot([]);
         backend.StorageEntries = games.Select(g => new SandboxStorageEntry(g, Path.GetDirectoryName(g.WorkingDirectory)!, 8L << 30, true, "")).ToArray();
         T Place<T>(T window) where T : Window { window.ShowInTaskbar = false; window.WindowStartupLocation = WindowStartupLocation.Manual; window.Left = -5000; window.Top = -5000; return window; }
@@ -114,13 +115,23 @@ internal static partial class Program
             var release = (Button)main.FindName("StopGlobalBanner");
             Check(release is { IsEnabled: true, Content: "恢復本地網路" } && ((TextBlock)main.FindName("GlobalHeading")).Text.Contains("外網已擋住"), "A crashed service does not say that the network is held.");
             await Inspect(main, "主畫面-服務中斷");
+            // The nodes are kept by the service; an empty local list must not look as if they were gone.
+            var shown = typeof(MainWindow).GetField("snapshot", Private)!; var last = (Snapshot)shown.GetValue(main)!;
+            shown.SetValue(main, last with { Proxies = [], Probes = [] }); typeof(MainWindow).GetMethod("RenderSnapshot", Private)!.Invoke(main, []);
+            Check(((TextBlock)main.FindName("ProxyCount")).Text == "14" && ((TextBlock)main.FindName("ProxyEmptyTitle")).Text == "背景服務未連線", "The nodes look deleted while the service is away.");
+            Page(2); await Inspect(main, "主畫面-服務中斷節點"); Page(0);
+            shown.SetValue(main, last); typeof(MainWindow).GetMethod("RenderSnapshot", Private)!.Invoke(main, []);
             var confirm = typeof(MainWindow).GetField("confirmBulkAction", Private)!; var ask = confirm.GetValue(main); bool agree = false;
             confirm.SetValue(main, new Func<string, string, bool>((_, _) => agree));
             release.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Check(startup.Releases == 0, "The block was lifted without the user's consent.");
             agree = true; release.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await Until(() => startup.Releases == 1);
-            confirm.SetValue(main, ask); startup.Crashed = false; online.SetValue(backend, true);
+            startup.Crashed = false; online.SetValue(backend, true);
             await Task.Delay(200); await (Task)typeof(MainWindow).GetMethod("Refresh", Private)!.Invoke(main, [false, true])!;
             Check((string)release.Content == "切換本地網路", "The banner keeps the crash state after the service is back.");
+            // Turning the global proxy off shows the real address to every program: never with one stray click.
+            agree = false; release.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await Task.Delay(100); Check(fixture.GlobalWrites == 0, "The global proxy was turned off without the user's consent.");
+            agree = true; release.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await Until(() => fixture.GlobalWrites == 1);
+            confirm.SetValue(main, ask);
             foreach (var (method, title) in new[] { ("ShowImportDialog", "匯入節點"), ("PickProcess", "加入一般程序") }) {
                 _ = main.Dispatcher.BeginInvoke(new Action(() => typeof(MainWindow).GetMethod(method, Private)!.Invoke(main, [])));
                 Window? dialog = null; await Until(() => (dialog = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w != main && w.IsVisible && w.Title.StartsWith(title))) is not null);
@@ -135,6 +146,17 @@ internal static partial class Program
         Check(wheeled > 100 && found.Length == 0, $"{found.Length} UI problems, listed above.");
     }
 
+    // A service that Windows reports as crashed is shown at once; one that only answers late keeps its last view for two refreshes.
+    private static async Task VerifyCrashIsNotShownAsRunning(Snapshot state)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "xa-backend-" + Guid.NewGuid().ToString("N")); bool away = false, crashed = false;
+        try {
+            var backend = new Backend(directory, (command, _) => away ? throw new TimeoutException() : Task.FromResult(command.Action == "snapshot" ? Reply.Success(state) : Reply.Success(true)), () => crashed);
+            await backend.Snapshot([]); away = true; await backend.Snapshot([]); await backend.Snapshot([]); Check(backend.Online, "A slow service is shown as gone.");
+            await backend.Snapshot([]); Check(!backend.Online, "A missing service stays shown as connected.");
+            away = false; await backend.Snapshot([]); away = crashed = true; await backend.Snapshot([]); Check(!backend.Online, "A crashed service is still shown as connected.");
+        } finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
     private sealed class CrashingStartup : IDesktopStartupController
     {
         public bool Crashed; public int Releases;

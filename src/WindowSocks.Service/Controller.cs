@@ -128,7 +128,7 @@ public sealed partial class Controller : IDisposable
         OwnerSid = File.ReadAllText(sidFile).Trim(); _ = new SecurityIdentifier(OwnerSid);
         ownerLocalAppData = ResolveOwnerLocalAppData;
         store = new(directory); config = store.Load(); vmwareRuntime = config.VmwareSessions;
-        AssignInstanceColors();
+        AssignInstanceColors(); startedAt = this.handoffClock();
         blockedWhileDown = config.GlobalProxy.Enabled && sandboxFirewall?.GlobalGuardPresent() == true;
         sandboxFirewallReady=sandboxFirewall is null || config.SandboxInstances.Count==0 && config.BrowserInstances.Count==0;
         if(!sandboxFirewallReady)foreach(var binding in config.Bindings.Where(b=>b.Kind=="Sandbox"))binding.Enabled=false;
@@ -846,6 +846,9 @@ public sealed partial class Controller : IDisposable
     private readonly Dictionary<string, bool> bindingHealth = [];
     // A node opens only after it has passed its checks. Once it carries a game, failed checks never close it again: the
     // traffic still goes to the node only, so nothing falls back to a direct connection, and it continues with the line.
+    // Right after the service started nothing is known yet: the node is being checked, which is no failure.
+    private const string CheckingNode = "正在檢測節點 · 已封鎖";
+    private bool NodeUnchecked(Guid proxyId) => health.Status(proxyId, healthClock()).Unchecked;
     private bool Healthy(Guid proxyId) => health.CanRoute(proxyId, healthClock());
     private bool LineDown(Guid proxyId) => outages.LineDown(proxyId) || health.LineDown(proxyId);
     private string RoutingNote(Guid proxyId) => outages.ComputerDown ? " · 電腦網路中斷，自動重試中" : LineDown(proxyId) ? " · 線路中斷，自動重試中" : health.RecoveryUntil(healthClock()) is not null && probes.TryGetValue(proxyId, out var latest) && !ProxyHealth.ProxyAnswered(latest)
@@ -1281,7 +1284,7 @@ public sealed partial class Controller : IDisposable
             var live = new Dictionary<ProcessIdentity, (long Sent, long Received)>(); uint tcp = 0, udp = 0;
             foreach (var p in members) if (NativeEngine.Present && !live.ContainsKey(p)) { NativeEngine.Core_GetProcessStats((uint)p.Pid, (ulong)p.CreatedFileTime, out var t, out uint pt, out uint pu); live[p] = ((long)t.Sent, (long)t.Received); tcp += pt; udp += pu; }
             var (sent, received) = BindingTraffic(b.TargetKey, live);
-            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : ExitTaken(b.TargetKey, b.ProxyId) ? "出口重複，已封鎖" : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
+            string state = !running ? "核心未啟用" : conflicts.Contains(b.TargetKey) ? "共用程序，不支援分流" : !b.Enabled ? "已封鎖" : pids.Length == 0 ? b.Kind == "Process" && b.IncludeChildren ? "接續遊戲中 · 保留 IP" : "等待實例" : b.Kind == "Sandbox" && config.SandboxInstances.Any(p => p.TargetKey == b.TargetKey && p.UseLocalNetwork && p.ProxyId == Guid.Empty) ? config.GlobalProxy.Enabled ? SandboxLauncherState.FollowGlobalRunning : SandboxLauncherState.LocalRunning : ExitTaken(b.TargetKey, b.ProxyId) ? "出口重複，已封鎖" : NodeUnchecked(b.ProxyId) ? CheckingNode : !Healthy(b.ProxyId) ? "代理異常，已封鎖" : "代理執行中" + RoutingNote(b.ProxyId);
             return new RuntimeStatus(b.TargetKey, state, running ? "TCP／UDP 規則已下達；實際 IP 仍須從目標內驗證。連入時長為本次代理啟用時長；連線數為核心已建立的 TCP／UDP 關聯。" : engineError, sent, received) { TcpConnections = tcp, UdpAssociations = udp, ConnectedAt = sessions.ConnectedAt(b.TargetKey), UdpDegraded = state.StartsWith("代理執行中", StringComparison.Ordinal) && health.UdpDegraded(b.ProxyId) };
         }).Concat(WithoutPlace().Select(OverflowStatus)).ToArray();
         ForgetTraffic();
@@ -1309,7 +1312,7 @@ public sealed partial class Controller : IDisposable
         var g = config.GlobalProxy;
         if (!g.Enabled) return g.ExpiryFallbackOn is { } day ? $"全局線路已於 {day:yyyy-MM-dd} 到期，已切換本地網路。" : "全局代理未啟用";
         string name = config.Proxies.FirstOrDefault(p => p.Id == g.ProxyId)?.Name ?? "未知節點";
-        string state = !started || NativeEngine.Core_IsRunning() == 0 ? "核心未啟用" : Healthy(g.ProxyId) ? "代理執行中" + RoutingNote(g.ProxyId) : "代理未通過檢測，外網保持封鎖";
+        string state = !started || NativeEngine.Core_IsRunning() == 0 ? "核心未啟用" : Healthy(g.ProxyId) ? "代理執行中" + RoutingNote(g.ProxyId) : NodeUnchecked(g.ProxyId) ? "正在檢測節點，外網保持封鎖" : "代理未通過檢測，外網保持封鎖";
         string remote = !g.BypassRemoteControl ? "" : NativeEngine.SupportsRemoteControlBypass ? "遠端控制直連 · 其餘" : "遠端直連待更新核心 · ";
         return $"全局：{name} · {state} · IPv4 TCP／UDP · {(g.BypassLan ? "區網直連" : "區網也走代理")} · {remote}外網 IPv6 封鎖";
     }
