@@ -14,6 +14,8 @@ public sealed record GlobalProxyDisplay
     public bool ShowBanner { get; init; }
     public bool ShowNode { get; init; }
     public bool CanStop { get; init; }
+    // The service died and Windows holds the block it left behind; the user may lift it.
+    public bool CanRelease { get; init; }
     public string NodeName { get; init; } = "";
     public string ExitLabel { get; init; } = "實際 IP";
     public string ExitIp { get; init; } = "未驗證";
@@ -24,8 +26,8 @@ public sealed record GlobalProxyDisplay
     public string LanPolicy { get; init; } = "";
     public string Detail { get; init; } = "";
 
-    public static GlobalProxyDisplay From(Snapshot current, bool online, Snapshot? lastConnected = null) =>
-        Themed(Compose(current, online, lastConnected), System.Windows.Forms.SystemInformation.HighContrast);
+    public static GlobalProxyDisplay From(Snapshot current, bool online, Snapshot? lastConnected = null, bool heldBlock = false) =>
+        Themed(Compose(current, online, lastConnected, heldBlock), System.Windows.Forms.SystemInformation.HighContrast);
 
     // Under Windows High Contrast the banner uses the system text/background colours instead of
     // the brand tints, which would otherwise ignore the user's theme. The normal look is unchanged.
@@ -36,7 +38,7 @@ public sealed record GlobalProxyDisplay
         return display with { Foreground = Hex(System.Drawing.SystemColors.WindowText), Background = Hex(System.Drawing.SystemColors.Window), Border = Hex(System.Drawing.SystemColors.WindowFrame) };
     }
 
-    private static GlobalProxyDisplay Compose(Snapshot current, bool online, Snapshot? lastConnected)
+    private static GlobalProxyDisplay Compose(Snapshot current, bool online, Snapshot? lastConnected, bool heldBlock)
     {
         bool connected = online && current.Diagnostics.ServiceOnline;
         var source = connected ? current : lastConnected;
@@ -56,6 +58,13 @@ public sealed record GlobalProxyDisplay
             AccountPort = profile is null ? "—" : $"{(string.IsNullOrEmpty(profile.Username) ? "免帳號" : profile.Username)}／{profile.Port}",
             EntryIp = profile?.Host ?? "—",
             Detail = connected ? current.GlobalProxyStatus : "背景服務未連線，無法確認目前代理與封鎖狀態。" + (enabled ? "顯示上次連線取得的節點資料。" : "")
+        };
+        if (!connected && enabled && heldBlock && source!.GlobalGuarded) return result with {
+            Title = "服務中斷，外網已擋住", CanRelease = true,
+            Hint = "為避免露出真實 IP，已暫停連外網。背景服務會自動重新啟動並接續；若一直沒有恢復，可按「恢復本地網路」，或重新啟動電腦。",
+            Detail = "背景服務意外中斷，Windows 正擋住其餘程式的外網連線。",
+            RemotePolicy = $"遠控直連：{(settings!.BypassRemoteControl ? "維持" : "關閉")}", LanPolicy = $"區網直連：{(settings.BypassLan ? "維持" : "關閉")}",
+            Foreground = "#B5473C", Background = "#FFF3F1", Border = "#F3CCC6"
         };
         if (!connected) return Warning(result with {
             Title = "全局狀態未確認", Hint = enabled ? "背景服務未連線；以下為上次節點資料，當前狀態未確認。" : "背景服務未連線，請重新連線後確認。",

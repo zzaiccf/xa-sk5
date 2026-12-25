@@ -1059,7 +1059,7 @@ static bool replaceListener() { // lifecycleMutex is held, no accept loop is run
     sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=INADDR_ANY;int size=sizeof(local);u_long nonblocking=1;
     if(bind(next,(sockaddr*)&local,sizeof(local))||listen(next,SOMAXCONN)||ioctlsocket(next,FIONBIO,&nonblocking)||getsockname(next,(sockaddr*)&local,&size)){lastError=WSAGetLastError();closesocket(next);return false;}
     {std::lock_guard lk(listenerPortMutex);if(const uint16_t old=listenPort)retiredListenerPorts[old]=GetTickCount64();}
-    listener=next;listenPort=ntohs(local.sin_port);lifecycleEvent("listener-replaced");return true;
+    listener=next;sandboxFirewall::guardRelay(ntohs(local.sin_port));listenPort=ntohs(local.sin_port);lifecycleEvent("listener-replaced");return true;
 }
 // Restart a failed accept loop; established relays are unaffected.
 static bool restartAccept() { // lifecycleMutex is held
@@ -1498,7 +1498,7 @@ API int Core_Start(const wchar_t* libraryPath) {
     listener=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=INADDR_ANY;
     if(bind(listener,(sockaddr*)&local,sizeof(local))||listen(listener,SOMAXCONN)){lastError=WSAGetLastError();return failed();}
     u_long nonblocking=1;if(ioctlsocket(listener,FIONBIO,&nonblocking)){lastError=WSAGetLastError();return failed();}
-    int len=sizeof(local);getsockname(listener,(sockaddr*)&local,&len);listenPort=ntohs(local.sin_port);
+    int len=sizeof(local);getsockname(listener,(sockaddr*)&local,&len);sandboxFirewall::guardRelay(ntohs(local.sin_port));listenPort=ntohs(local.sin_port);
     divert=wdOpen(captureFilter,WINDIVERT_LAYER_NETWORK,100,0);
     capturePriority=100;
     if(divert==INVALID_HANDLE_VALUE){lastError=GetLastError();return failed();}
@@ -1532,6 +1532,7 @@ API void Core_Stop() {
     saveTelemetry();telemetryPath.clear();
     {std::lock_guard lk(retryMutex);deferredPackets.clear();}
     while(workers)Sleep(10);
+    sandboxFirewall::guardWithdraw(); // normally cleared before; from here on nothing holds direct packets
     {std::lock_guard lk(sendMutex);wdClose(divert);divert=INVALID_HANDLE_VALUE;}
     // Preserve closed tuple/alias quarantine across an in-process restart.
     if(driverLibrary){FreeLibrary(driverLibrary);driverLibrary=nullptr;}WSACleanup();

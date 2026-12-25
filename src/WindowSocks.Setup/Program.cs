@@ -22,7 +22,7 @@ internal static partial class Program
         {
             if (args.Contains("--verify-payload")) { VerifyEmbeddedPayload(); return 0; }
             bool maintenance = Assembly.GetExecutingAssembly().GetName().Name == "WindowSocks.Maintenance";
-            if (!maintenance && !args.Any(a => a is "--setup-worker" or "--uninstall" or "--set-startup" or "--start-service" or "--install-components")) {
+            if (!maintenance && !args.Any(a => a is "--setup-worker" or "--uninstall" or "--set-startup" or "--start-service" or "--release-network" or "--install-components")) {
                 using var wizard = new SetupWizardForm(args.Contains("--update"));
                 wizard.Shown += (_, _) => { wizard.Refresh(); NotifyBootstrapReady(); };
                 Application.Run(wizard); return wizard.Result;
@@ -37,7 +37,7 @@ internal static partial class Program
             int ownerIndex = Array.IndexOf(args, "--owner-sid");
             if (ownerIndex >= 0) { if (ownerIndex + 1 >= args.Length) throw new ArgumentException("缺少安裝使用者。"); var owner = new SecurityIdentifier(args[ownerIndex + 1]); if (!owner.IsAccountSid()) throw new ArgumentException("無效安裝使用者。"); _ = owner.Translate(typeof(NTAccount)); installOwnerSid = owner.Value; }
             if (args.Contains("--setup-worker")) return RunSetupWorker(args);
-            if (args.Contains("--set-startup") || args.Contains("--start-service")) {
+            if (args.Any(a => a is "--set-startup" or "--start-service" or "--release-network")) {
                 RunStartupCommand(args); return 0;
             }
             if (args.Contains("--uninstall")) { Uninstall(); return 0; }
@@ -45,7 +45,7 @@ internal static partial class Program
             throw new ArgumentException("無效的安裝指令。");
         }
         catch (Exception ex) {
-            if (args.Contains("--set-startup") || args.Contains("--start-service")) { Console.Error.WriteLine(ex.Message); return ex is AggregateException ? 6 : 5; }
+            if (args.Any(a => a is "--set-startup" or "--start-service" or "--release-network")) { Console.Error.WriteLine(ex.Message); return ex is AggregateException ? 6 : 5; }
             if (args.Contains("--verify-payload") || args.Contains("--setup-worker")) Console.Error.WriteLine(ex.Message); else MessageBox.Show(ex.Message, args.Contains("--uninstall") ? "xa sk5 解除安裝未完成" : "xa sk5 安裝未完成", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1;
         }
     }
@@ -62,6 +62,8 @@ internal static partial class Program
     {
         string ownerFile = Path.Combine(DataDirectory, "owner.sid");
         if (File.Exists(ownerFile) && File.ReadAllText(ownerFile).Trim() != installOwnerSid) throw new IOException("請由安裝使用者變更開機設定。");
+        // Lifts the block a dead service left behind (global proxy on). The next service start decides anew.
+        if (args.Length == 3 && args[0] == "--release-network" && args[1] == "--owner-sid") { using var firewall = new NativeSandboxFirewall(); firewall.ReleaseGlobal(); return; }
         var service = new WindowsStartupService();
         if (args.Length == 3 && args[0] == "--start-service" && args[1] == "--owner-sid") { service.Start(); return; }
         if (args.Length != 4 || args[0] != "--set-startup" || args[2] != "--owner-sid" || !bool.TryParse(args[1], out bool enabled)) throw new ArgumentException("開機設定參數無效。");
@@ -172,7 +174,7 @@ internal static partial class Program
             report("正在卸載 WinDivert 驅動…");
             if (WinDivertDriver.Release(Path.Combine(InstallDirectory, "WinDivert64.sys")) == WinDivertDriver.Released) WinDivertDriver.WaitUntilStopped(TimeSpan.FromSeconds(10));
             report("正在移除網路保護規則與背景服務…");
-            using (var firewall = new NativeSandboxFirewall()) firewall.Clear();
+            using (var firewall = new NativeSandboxFirewall()) { firewall.Clear(); firewall.ReleaseGlobal(); }
             Run("sc.exe", ["delete", "WindowSocks"], false);
             Run("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=WindowSocks relay"], false);
             foreach (string name in new[] { "xa sk5.lnk", "窗流 WindowSocks.lnk" }) {

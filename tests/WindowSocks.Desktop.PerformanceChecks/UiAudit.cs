@@ -91,7 +91,7 @@ internal static partial class Program
         var update = new UpdateWindow(new ReleaseClient(), Path.Combine(output, "update-preferences.json")); typeof(UpdateWindow).GetField("initialCheckStarted", Private)!.SetValue(update, true);
         await Open(update, "檢查更新", () => { var notes = (TextBox)update.FindName("ReleaseNotes"); notes.Text = string.Join("\n", Enumerable.Range(1, 30).Select(i => "更新內容第 " + i + " 行")); notes.Visibility = Visibility.Visible; return Task.CompletedTask; });
 
-        var main = Place(new MainWindow(backend)); ((System.Windows.Forms.NotifyIcon)typeof(MainWindow).GetField("tray", Private)!.GetValue(main)!).Visible = false;
+        var startup = new CrashingStartup(); var main = Place(new MainWindow(backend, startup)); ((System.Windows.Forms.NotifyIcon)typeof(MainWindow).GetField("tray", Private)!.GetValue(main)!).Visible = false;
         try {
             main.Show(); await Until(() => typeof(MainWindow).GetField("snapshot", Private)!.GetValue(main) is not null); await Task.Delay(300);
             ((DispatcherTimer)typeof(MainWindow).GetField("timer", Private)!.GetValue(main)!).Stop();
@@ -106,6 +106,21 @@ internal static partial class Program
             fixture.State = fixture.State with { GlobalProxy = new() { Enabled = true, ProxyId = nodes[12].Id }, GlobalProxyRouting = true, GlobalProxyStatus = "全局：代理執行中", Targets = [] };
             Page(0); ((ComboBox)main.FindName("WindowFilter")).SelectedIndex = 0; await (Task)typeof(MainWindow).GetMethod("Refresh", Private)!.Invoke(main, [false, true])!;
             await Inspect(main, "主畫面-全局開啟");
+            // The service dies: the banner says that the network is held, and only the user may lift the block.
+            fixture.State = fixture.State with { GlobalGuarded = true }; await (Task)typeof(MainWindow).GetMethod("Refresh", Private)!.Invoke(main, [false, true])!;
+            startup.Crashed = true;
+            var online = typeof(Backend).GetProperty(nameof(Backend.Online))!; online.SetValue(backend, false);
+            typeof(MainWindow).GetMethod("RenderGlobalProxy", Private)!.Invoke(main, []);
+            var release = (Button)main.FindName("StopGlobalBanner");
+            Check(release is { IsEnabled: true, Content: "恢復本地網路" } && ((TextBlock)main.FindName("GlobalHeading")).Text.Contains("外網已擋住"), "A crashed service does not say that the network is held.");
+            await Inspect(main, "主畫面-服務中斷");
+            var confirm = typeof(MainWindow).GetField("confirmBulkAction", Private)!; var ask = confirm.GetValue(main); bool agree = false;
+            confirm.SetValue(main, new Func<string, string, bool>((_, _) => agree));
+            release.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Check(startup.Releases == 0, "The block was lifted without the user's consent.");
+            agree = true; release.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await Until(() => startup.Releases == 1);
+            confirm.SetValue(main, ask); startup.Crashed = false; online.SetValue(backend, true);
+            await Task.Delay(200); await (Task)typeof(MainWindow).GetMethod("Refresh", Private)!.Invoke(main, [false, true])!;
+            Check((string)release.Content == "切換本地網路", "The banner keeps the crash state after the service is back.");
             foreach (var (method, title) in new[] { ("ShowImportDialog", "匯入節點"), ("PickProcess", "加入一般程序") }) {
                 _ = main.Dispatcher.BeginInvoke(new Action(() => typeof(MainWindow).GetMethod(method, Private)!.Invoke(main, [])));
                 Window? dialog = null; await Until(() => (dialog = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w != main && w.IsVisible && w.Title.StartsWith(title))) is not null);
@@ -120,6 +135,15 @@ internal static partial class Program
         Check(wheeled > 100 && found.Length == 0, $"{found.Length} UI problems, listed above.");
     }
 
+    private sealed class CrashingStartup : IDesktopStartupController
+    {
+        public bool Crashed; public int Releases;
+        public DesktopStartupState Read() => new(true, false, "Windows 登入時開啟主程式；關閉主程式會同步停止代理服務。");
+        public Task SetEnabledAsync(bool enabled) => Task.CompletedTask;
+        public Task StartServiceAsync() => Task.CompletedTask;
+        public bool ServiceCrashed() => Crashed;
+        public Task ReleaseNetworkAsync() { Releases++; return Task.CompletedTask; }
+    }
     private static IEnumerable<T> All<T>(DependencyObject root) where T : DependencyObject
     {
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++) {

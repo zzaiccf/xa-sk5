@@ -89,6 +89,11 @@ public static class ProcessCatalog
         var result = new Dictionary<int, int>(); Each(e => result[(int)e.Pid] = (int)e.Parent);
         return result;
     }
+    public static (int Pid, string Name)[] Names()
+    {
+        var result = new List<(int, string)>(); Each(e => result.Add(((int)e.Pid, e.Exe)));
+        return [.. result];
+    }
     private static void Each(Action<Entry> visit)
     {
         var handle = CreateToolhelp32Snapshot(2, 0);

@@ -12,5 +12,10 @@ public interface ISandboxFirewall : IDisposable
     void WithdrawPermit();
     void AllowWhileHealthy();
     SandboxFirewallStatus Inspect();
+    // Global proxy: Windows refuses every direct TCP/UDP connection while capture is not healthy or this process is
+    // gone, except for the local network (lanDirect) and the given programs. A restart of the computer removes it.
+    void GuardGlobal(bool lanDirect, string[] directImages) { }
+    void ReleaseGlobal() { }
+    bool GlobalGuardPresent() => false;
     void Clear();
 }

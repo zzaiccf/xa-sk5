@@ -129,6 +129,7 @@ public sealed partial class Controller : IDisposable
         ownerLocalAppData = ResolveOwnerLocalAppData;
         store = new(directory); config = store.Load(); vmwareRuntime = config.VmwareSessions;
         AssignInstanceColors();
+        blockedWhileDown = config.GlobalProxy.Enabled && sandboxFirewall?.GlobalGuardPresent() == true;
         sandboxFirewallReady=sandboxFirewall is null || config.SandboxInstances.Count==0 && config.BrowserInstances.Count==0;
         if(!sandboxFirewallReady)foreach(var binding in config.Bindings.Where(b=>b.Kind=="Sandbox"))binding.Enabled=false;
         if (NativeEngine.Present && NativeEngine.Core_SetOwner(OwnerSid) == 0) throw new InvalidDataException("安裝使用者識別無效。");
@@ -404,6 +405,7 @@ public sealed partial class Controller : IDisposable
         if (!engineLifecycle.Start(Path.Combine(AppContext.BaseDirectory, "WinDivert.dll"))) { engineError = $"驅動啟動失敗，Windows 錯誤 {engineLifecycle.Error}。"; throw new InvalidOperationException(engineError); }
         started = true;engineFailureSince=null; engineError = "核心執行中（實機相容性須驗收）";
         sandboxFirewall?.AllowWhileHealthy();
+        SyncGlobalGuard(); // takes over a block left by a crashed run at once
     }
     // Anything configured keeps the capture: enabled rules proxy, paused rules block, and instance and
     // game guards hold new processes until they are bound. With nothing configured, no packet is intercepted.
@@ -968,6 +970,7 @@ public sealed partial class Controller : IDisposable
             .Concat(config.Bindings.Where(b => b.Kind == "MuMu").Select(b => (b.TargetKey, (string?)b.EmulatorProcessPath)))
             .Concat(config.GameGroups.Where(g => config.Bindings.Any(b => b.TargetKey == g.Key)).SelectMany(g => new[] { (g.Key, (string?)g.LauncherPath), (g.Key, (string?)g.ClientPath) })));
         if(started&&engineLifecycle.Healthy)sandboxFirewall?.AllowWhileHealthy();
+        SyncGlobalGuard();
         ApplyVmwareRules(); UpdateSessions();
     }
     private void RefreshBindingChildren()
@@ -1287,7 +1290,7 @@ public sealed partial class Controller : IDisposable
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), visibleTargets, visibleProbes, statuses,
             new(true, NativeEngine.DriverPresent, NativeEngine.Present, running, AppReleasePackage.CurrentVersion + " 預覽版", NativeEngine.DriverPresent ? engineError : "缺少 WinDivert 驅動，未啟用攔截。", logs.ToArray()))
-            { SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(), SupportsOutageLog = true, Outages = outageLog.ToArray(), ComputerOffline = outages.ComputerDown, Unreachable = unreachable.Current(handoffClock(), WorkingNode),
+            { GlobalGuarded = GlobalGuarded, SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(), SupportsOutageLog = true, Outages = outageLog.ToArray(), ComputerOffline = outages.ComputerDown, Unreachable = unreachable.Current(handoffClock(), WorkingNode),
               ProxyHealthStatuses = HealthStatuses(), NetworkRecoveryUntil = health.RecoveryUntil(healthClock()) + HealthToWall() };
     }
     // Health timestamps live on the monotonic clock; the window shows wall-clock times.
@@ -1418,7 +1421,7 @@ public sealed partial class Controller : IDisposable
         bool sandboxesStopped=true;
         try { StopManagedSandboxes(); } catch (Exception ex) { sandboxesStopped=false;Log("停止沙盒未完成；保留核心封鎖：" + ex.Message); }
         gameObserver.Dispose(); sandboxRuntime?.Dispose(); startTrace?.Dispose();
-        ReleaseBindingFirewall();
+        ReleaseBindingFirewall(); ReleaseGlobalGuard();
         sandboxFirewall?.Dispose();
         try { SuspendVmwareNetwork(); } catch (Exception ex) { Log("暫停 VMware 轉送未完成：" + ex.Message); }
         if (NativeEngine.Present && started && sandboxesStopped) {

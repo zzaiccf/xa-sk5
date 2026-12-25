@@ -21,15 +21,23 @@ public static class WindowsProxyService
             return service;
         } finally { CloseServiceHandle(manager); }
     }
-    public static uint State()
+    public static uint State() => Read()?.State ?? 1;
+    private static ServiceStatus? Read()
     {
-        nint service = Open(4, true); if (service == 0) return 1;
+        nint service = Open(4, true); if (service == 0) return null;
         try {
             if (!QueryServiceStatusEx(service, 0, out var status, Marshal.SizeOf<ServiceStatus>(), out _)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            return status.State;
+            return status;
         } finally { CloseServiceHandle(service); }
     }
     public static bool Running() => State() != 1;
+    // Stopped by a crash or a kill, not by a request: Windows then reports that the process ended unexpectedly.
+    public static bool Crashed()
+    {
+        const uint processAborted = 1067;
+        try { return Read() is { State: 1, ExitCode: processAborted }; }
+        catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException) { return false; }
+    }
     public static Task StopGracefullyAsync(CancellationToken ct=default, Func<Exception, Task>? explicitRecovery = null) => ServiceExit.StopAsync(async token => {
         if(!await PipeTransport.CallAsync<bool>(Command.Create("stopService",new{}),token))throw new IOException("服務尚未同意停止，保留代理保護。");
     },Running,ct,TimeSpan.FromSeconds(115), explicitRecovery);

@@ -16,6 +16,9 @@ public interface IDesktopStartupController
     DesktopStartupState Read();
     Task SetEnabledAsync(bool enabled);
     Task StartServiceAsync();
+    // The service died with the global proxy on, so Windows still refuses direct connections.
+    bool ServiceCrashed();
+    Task ReleaseNetworkAsync();
 }
 
 public sealed class DesktopStartupController : IDesktopStartupController
@@ -52,7 +55,9 @@ public sealed class DesktopStartupController : IDesktopStartupController
         if (state.Enabled != enabled) throw new IOException("開機設定尚未同步，請重新套用。");
     }
     public Task StartServiceAsync() => RunHelper("--start-service", null);
-    private static async Task RunHelper(string operation, string? value)
+    public bool ServiceCrashed() => WindowsProxyService.Crashed();
+    public Task ReleaseNetworkAsync() => RunHelper("--release-network", null, "你已取消 Windows 管理員授權，外網仍然擋住。");
+    private static async Task RunHelper(string operation, string? value, string cancelled = "你已取消 Windows 管理員授權，開機設定維持原狀。")
     {
         await Task.Run(() => ComponentPackage.VerifyManifest(AppContext.BaseDirectory));
         var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "WindowSocks.Maintenance.exe")) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
@@ -62,7 +67,7 @@ public sealed class DesktopStartupController : IDesktopStartupController
             using var process = Process.Start(start) ?? throw new IOException("無法啟動開機設定工具。");
             await process.WaitForExitAsync();
             if (process.ExitCode != 0) throw new IOException(process.ExitCode == 6 ? "開機設定未完成回復，請重新套用設定。" : $"設定未完成（代碼 {process.ExitCode}）；請確認安裝使用者、完整程式目錄與 Windows 服務權限。");
-        } catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { throw new IOException("你已取消 Windows 管理員授權，開機設定維持原狀。", ex); }
+        } catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { throw new IOException(cancelled, ex); }
     }
 }
 
@@ -73,4 +78,6 @@ internal sealed class PreviewStartupController : IDesktopStartupController
     public DesktopStartupState Read() => new(enabled, false, enabled ? "Windows 登入時開啟主程式；關閉主程式會同步停止代理服務。" : "已取消下次開機自動啟動，目前的代理連線維持執行。");
     public Task SetEnabledAsync(bool value) { enabled = value; return Task.CompletedTask; }
     public Task StartServiceAsync() => Task.CompletedTask;
+    public bool ServiceCrashed() => false;
+    public Task ReleaseNetworkAsync() => Task.CompletedTask;
 }

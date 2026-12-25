@@ -473,7 +473,8 @@ public partial class MainWindow : Window
     private void RenderGlobalProxy()
     {
         if (snapshot is null) return;
-        var state = GlobalProxyDisplay.From(snapshot, backend.Online, lastConnectedSnapshot);
+        if (backend.Online) networkReleased = false;
+        var state = GlobalProxyDisplay.From(snapshot, backend.Online, lastConnectedSnapshot, !backend.Online && !networkReleased && lastConnectedSnapshot?.GlobalGuarded == true && startup.ServiceCrashed());
         if (backend.Online && snapshot.Diagnostics.ServiceOnline) lastConnectedSnapshot = snapshot;
         static System.Windows.Media.Brush Brush(string color) => new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
         var foreground = Brush(state.Foreground); var background = Brush(state.Background); var border = Brush(state.Border);
@@ -493,7 +494,9 @@ public partial class MainWindow : Window
         UpdateGlobalDuration();
         GlobalRemotePolicy.Foreground = state.RemotePolicy.Contains("待", StringComparison.Ordinal) ? Brush("#A36D14") : foreground;
         GlobalPolicies.Visibility = state.RemotePolicy.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        StopGlobal.IsEnabled = StopGlobalBanner.IsEnabled = state.CanStop;
+        StopGlobal.IsEnabled = state.CanStop; StopGlobalBanner.IsEnabled = state.CanStop || state.CanRelease; canReleaseNetwork = state.CanRelease;
+        StopGlobalBanner.Content = state.CanRelease ? "恢復本地網路" : "切換本地網路";
+        StopGlobalBanner.ToolTip = state.CanRelease ? "解除背景服務中斷時的外網封鎖，需要管理員授權。" : "停用全局代理，指定窗口代理規則仍繼續運作。";
         ManageGlobal.IsEnabled = backend.Online && snapshot.Proxies.Length > 0;
         GlobalProxyButton.Content = snapshot.GlobalProxy.Enabled && backend.Online ? "全局設定" : "全局代理";
         TargetEmptyTitle.Text = WindowFilter.SelectedIndex == 0 ? "目前沒有執行中的窗口" : "尚無管理中的窗口";
@@ -913,10 +916,20 @@ public partial class MainWindow : Window
             finally { await Refresh(false, skipDiscovery: true); }
         });
     }
-    private async void StopGlobalClick(object sender, RoutedEventArgs e) => await Run("正在停用全局代理…", async () => {
-        if (snapshot is null) return;
-        await backend.Act("setGlobalProxy", snapshot.GlobalProxy with { Enabled = false }); await Refresh(false);
-    });
+    // The block a dead service left behind was lifted here; the banner says so until the service is back.
+    private bool networkReleased, canReleaseNetwork;
+    private async void StopGlobalClick(object sender, RoutedEventArgs e)
+    {
+        if (!canReleaseNetwork) {
+            await Run("正在停用全局代理…", async () => {
+                if (snapshot is null) return;
+                await backend.Act("setGlobalProxy", snapshot.GlobalProxy with { Enabled = false }); await Refresh(false);
+            });
+            return;
+        }
+        if (!confirmBulkAction("恢復本地網路？所有程式會改用這台電腦的真實 IP，請先關閉遊戲。\n\n背景服務重新啟動後，全局代理會再次生效。", "恢復本地網路")) return;
+        await Run("正在恢復本地網路…", async () => { await startup.ReleaseNetworkAsync(); networkReleased = true; await Refresh(false, skipDiscovery: true); });
+    }
     // Programs of the rule with a window that were running before it applied; a rule that already covered them changes nothing.
     private static int OpenBeforeRule(AutoProxyRule rule, Snapshot state)
     {

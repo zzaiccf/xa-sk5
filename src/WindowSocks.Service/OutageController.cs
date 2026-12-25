@@ -181,7 +181,7 @@ public sealed partial class Controller
         // A normal stop with nothing connected cost nobody anything.
         if (last.Clean && last.Games.Length == 0) return;
         AddOutage(new(Guid.NewGuid(), OutageKind.Stopped, "這台電腦", last.At, now, last.Clean ? rebooted ? "電腦關機或重新開機" : "電腦關機，或背景服務停止（更新、退出）"
-            : rebooted ? "電腦未正常關機（當機、斷電或強制重新開機）" : "背景服務意外結束，已重新啟動", last.Games));
+            : rebooted ? "電腦未正常關機（當機、斷電或強制重新開機）" : "背景服務意外結束，已重新啟動" + (blockedWhileDown ? "；期間已擋住外網，沒有改走直連" : ""), last.Games));
     }
     private void WriteHeartbeat(bool clean)
     {

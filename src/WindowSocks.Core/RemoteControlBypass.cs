@@ -36,7 +36,16 @@ public static class RemoteControlBypass
     public static string NativeImages(IEnumerable<string> customPaths) =>
         PolicyImages(new() { RemoteControlExecutables = customPaths.ToArray() });
 
-    public static string PolicyImages(GlobalProxySettings settings)
+    public static string PolicyImages(GlobalProxySettings settings) => string.Join('\0', PolicyEntries(settings)) + "\0\0";
+    // Full paths of the direct programs: the configured ones and every running copy of the known ones.
+    public static string[] RunningImages(GlobalProxySettings settings, IEnumerable<(int Pid, string Name)> processes, Func<int, string> imagePath)
+    {
+        var entries = PolicyEntries(settings);
+        var names = entries.Where(e => !Path.IsPathFullyQualified(e)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return entries.Where(Path.IsPathFullyQualified).Concat(processes.Where(p => names.Contains(p.Name)).Select(p => imagePath(p.Pid)))
+            .Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+    private static HashSet<string> PolicyEntries(GlobalProxySettings settings)
     {
         var paths = NormalizeCustom(settings.RemoteControlExecutables);
         var images = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -50,7 +59,7 @@ public static class RemoteControlBypass
                 .Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RDxaomaoHost"));
             foreach (string dir in installs) images.Add(Path.Combine(dir, "RuntimeBroker_rustdesk.exe"));
         }
-        return string.Join('\0', images) + "\0\0";
+        return images;
     }
     public static string? PinnedAddressForPolicyChange(GlobalProxySettings previous, GlobalProxySettings next)
     {

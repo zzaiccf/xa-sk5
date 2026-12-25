@@ -269,7 +269,7 @@ public partial class MainWindow
         var newlyUnreachable = unreachable.Where(u => !notifiedUnreachable.Contains(u.Key)).ToArray();
         string? title = null, message = null;
         if (sandboxesCut) { title = "背景服務中斷"; message = "沙盒遊戲副本目前無法連網（防直連保護）。請開啟 xa sk5 到「設定」啟動背景服務。"; }
-        else if (serviceLost) { title = "背景服務中斷"; message = "代理中的窗口暫停連網，正在自動重新連線；可開啟 xa sk5 查看。"; }
+        else if (serviceLost) { title = "背景服務中斷"; message = state.CanRelease ? "為避免露出真實 IP，已暫停連外網，正在自動恢復；可開啟 xa sk5 查看。" : "代理中的窗口暫停連網，正在自動重新連線；可開啟 xa sk5 查看。"; }
         else if (snapshot.ComputerOffline && (newGlobalProblem || newlyBlocked.Any(r => WaitsForLine(r.State)))) { title = "電腦網路中斷"; message = "這台電腦目前無法連上網路，不是單一線路的問題。網路恢復後會自動接續。"; }
         else if (newGlobalProblem) { title = WaitsForLine(state.Title) ? state.Title : "全局代理受阻"; message = state.Hint.Length > 0 ? state.Hint : "全局代理節點目前無法使用，其餘外網保持封鎖。"; }
         else if (online && newlyBlocked.Length > 0) {

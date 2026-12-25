@@ -1,6 +1,7 @@
 // Exact-image ALE safety policy. Production and explicit integration tests have
 // different providers; the integration build can never select the production GUID.
 #include <fwpmu.h>
+#include <memory>
 #include <stdexcept>
 #pragma comment(lib,"fwpuclnt.lib")
 #pragma comment(lib,"rpcrt4.lib")
@@ -9,9 +10,13 @@ namespace sandboxFirewall {
 #ifdef XA_WFP_INTEGRATION
 static GUID provider={0xeb758a61,0x7b8d,0x46d7,{0xa4,0xef,0x91,0x87,0x59,0x81,0x81,0x71}};
 static GUID sublayer={0xeb758a62,0x7b8d,0x46d7,{0xa4,0xef,0x91,0x87,0x59,0x81,0x81,0x71}};
+static GUID guardProvider={0xeb758a63,0x7b8d,0x46d7,{0xa4,0xef,0x91,0x87,0x59,0x81,0x81,0x71}};
+static GUID guardSublayer={0xeb758a64,0x7b8d,0x46d7,{0xa4,0xef,0x91,0x87,0x59,0x81,0x81,0x71}};
 #else
 static GUID provider={0x783a5e91,0x5835,0x43ad,{0x86,0x9e,0x6f,0xcd,0x5a,0x31,0x02,0x01}};
 static GUID sublayer={0x783a5e92,0x5835,0x43ad,{0x86,0x9e,0x6f,0xcd,0x5a,0x31,0x02,0x01}};
+static GUID guardProvider={0x783a5e93,0x5835,0x43ad,{0x86,0x9e,0x6f,0xcd,0x5a,0x31,0x02,0x01}};
+static GUID guardSublayer={0x783a5e94,0x5835,0x43ad,{0x86,0x9e,0x6f,0xcd,0x5a,0x31,0x02,0x01}};
 #endif
 static std::mutex mutex;
 static HANDLE permitSession=nullptr;
@@ -21,6 +26,11 @@ static std::vector<std::wstring> images;
 static std::vector<std::wstring> independentImages;
 static std::vector<std::wstring> permitImages;
 static std::vector<HANDLE> retiredPermitSessions;
+// The global guard (see guardSet): installed by this process, its lease, and what it was installed with.
+static bool guardInstalled=false,guardLanDirect=false;
+static HANDLE guardLease=nullptr;
+static std::vector<std::wstring> guardExempt;
+static std::vector<UINT16> relayPorts;
 static const GUID* layers[]={&FWPM_LAYER_ALE_AUTH_CONNECT_V4,&FWPM_LAYER_ALE_AUTH_CONNECT_V6,&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
 struct Error{DWORD code;};
 static void check(DWORD result){if(result!=ERROR_SUCCESS)throw Error{result};}
@@ -76,12 +86,12 @@ static void closeRetiredLocked(){
     }
     check(error);
 }
-static void revokeLocked(){
+static void revokeImagesLocked(){
     if(permitSession){retiredPermitSessions.push_back(permitSession);permitSession=nullptr;permitImages.clear();}
     closeRetiredLocked();
 }
 static DWORD withdraw() noexcept {
-    try {std::lock_guard lk(mutex);revokeLocked();return 0;}catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+    try {std::lock_guard lk(mutex);revokeImagesLocked();return 0;}catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 static void ensureProvider(HANDLE handle){
     FWPM_PROVIDER0 p{};p.providerKey=provider;p.flags=FWPM_PROVIDER_FLAG_PERSISTENT;p.displayData.name=const_cast<wchar_t*>(L"xa sk5 sandbox protection");
@@ -90,16 +100,16 @@ static void ensureProvider(HANDLE handle){
     FWPM_SUBLAYER0 s{};s.subLayerKey=sublayer;s.flags=FWPM_SUBLAYER_FLAG_PERSISTENT;s.providerKey=&provider;s.weight=0x7000;s.displayData.name=p.displayData.name;
     error=FwpmSubLayerAdd0(handle,&s,nullptr);if(error!=FWP_E_ALREADY_EXISTS)check(error);
 }
-struct OwnedFilter{UINT64 id;bool persistent;FWP_ACTION_TYPE action;};
-static std::vector<OwnedFilter> owned(HANDLE handle){
+struct OwnedFilter{UINT64 id;bool persistent;FWP_ACTION_TYPE action;UINT32 conditions;};
+static std::vector<OwnedFilter> owned(HANDLE handle,GUID& owner=provider,const GUID& place=sublayer,const std::vector<const GUID*>& where={layers,layers+4}){
     std::vector<OwnedFilter> result;
-    for(auto layer:layers){
-    FWPM_FILTER_ENUM_TEMPLATE0 scope{};scope.providerKey=&provider;scope.layerKey=*layer;
+    for(auto layer:where){
+    FWPM_FILTER_ENUM_TEMPLATE0 scope{};scope.providerKey=&owner;scope.layerKey=*layer;
     scope.enumType=FWP_FILTER_ENUM_FULLY_CONTAINED;scope.actionMask=0xFFFFFFFF;
     scope.flags=FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
     HANDLE enumeration=nullptr;check(FwpmFilterCreateEnumHandle0(handle,&scope,&enumeration));
     try {for(;;){FWPM_FILTER0** page=nullptr;UINT32 count=0;check(FwpmFilterEnum0(handle,enumeration,256,&page,&count));
-        try {for(UINT32 i=0;i<count;i++){auto f=page[i];if(f->providerKey&&IsEqualGUID(*f->providerKey,provider)&&IsEqualGUID(f->subLayerKey,sublayer))result.push_back({f->filterId,(f->flags&FWPM_FILTER_FLAG_PERSISTENT)!=0,f->action.type});}}
+        try {for(UINT32 i=0;i<count;i++){auto f=page[i];if(f->providerKey&&IsEqualGUID(*f->providerKey,owner)&&IsEqualGUID(f->subLayerKey,place))result.push_back({f->filterId,(f->flags&FWPM_FILTER_FLAG_PERSISTENT)!=0,f->action.type,f->numFilterConditions});}}
         catch(...){FwpmFreeMemory0((void**)&page);throw;}
         FwpmFreeMemory0((void**)&page);if(count<256)break;
     }}catch(...){FwpmFilterDestroyEnumHandle0(handle,enumeration);throw;}
@@ -118,18 +128,57 @@ static void add(HANDLE handle,const std::wstring& path,bool permit){
         filter.numFilterConditions=2;filter.filterCondition=conditions;check(FwpmFilterAdd0(handle,&filter,nullptr,nullptr));
     }
 }
+// ---- Global guard ----
+// While the global proxy is on, Windows refuses every TCP/UDP connection that would leave this computer directly.
+// One lease permits everything; it belongs to this process, so when the service dies the programs lose the network
+// instead of showing the real address. A failed capture does not end the lease: the driver holds every packet until
+// its handle closes, and Windows aborts the TCP connections it refuses, which would cut off games for nothing.
+// Exempt without the lease: loopback, the local network (when the user lets it connect directly), DHCP, the service
+// itself and the remote-control programs the user excluded. DNS is refused even to a local router, as it would tell
+// the outside which servers are used. The filters are not persistent: a restart of the computer always removes them.
+struct Conditions {
+    std::vector<FWPM_FILTER_CONDITION0> list;std::vector<FWP_V4_ADDR_AND_MASK> v4;std::vector<FWP_V6_ADDR_AND_MASK> v6;
+    Conditions(){v4.reserve(8);v6.reserve(8);} // conditions point into these
+    FWPM_FILTER_CONDITION0& next(const GUID& field,FWP_MATCH_TYPE match,FWP_DATA_TYPE type){list.push_back({});auto& c=list.back();c.fieldKey=field;c.matchType=match;c.conditionValue.type=type;return c;}
+    Conditions& outside(){next(FWPM_CONDITION_FLAGS,FWP_MATCH_FLAGS_NONE_SET,FWP_UINT32).conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;return *this;}
+    Conditions& protocol(UINT8 value){next(FWPM_CONDITION_IP_PROTOCOL,FWP_MATCH_EQUAL,FWP_UINT8).conditionValue.uint8=value;return *this;}
+    Conditions& port(UINT16 value){next(FWPM_CONDITION_IP_REMOTE_PORT,FWP_MATCH_EQUAL,FWP_UINT16).conditionValue.uint16=value;return *this;}
+    Conditions& localPort(UINT16 value){next(FWPM_CONDITION_IP_LOCAL_PORT,FWP_MATCH_EQUAL,FWP_UINT16).conditionValue.uint16=value;return *this;}
+    Conditions& app(Blob& value){next(FWPM_CONDITION_ALE_APP_ID,FWP_MATCH_EQUAL,FWP_BYTE_BLOB_TYPE).conditionValue.byteBlob=value.value;return *this;}
+    Conditions& net4(UINT32 address,UINT32 mask){v4.push_back({address,mask});next(FWPM_CONDITION_IP_REMOTE_ADDRESS,FWP_MATCH_EQUAL,FWP_V4_ADDR_MASK).conditionValue.v4AddrMask=&v4.back();return *this;}
+    Conditions& net6(UINT8 first,UINT8 second,UINT8 prefix){FWP_V6_ADDR_AND_MASK net{};net.addr[0]=first;net.addr[1]=second;net.prefixLength=prefix;v6.push_back(net);next(FWPM_CONDITION_IP_REMOTE_ADDRESS,FWP_MATCH_EQUAL,FWP_V6_ADDR_MASK).conditionValue.v6AddrMask=&v6.back();return *this;}
+    // The same ranges the core lets through as local network (lan4); IPv6 only on the link itself.
+    Conditions& local(bool six){if(six)return net6(0xfe,0x80,10).net6(0xff,0,8);
+        return net4(0x0a000000,0xff000000).net4(0xac100000,0xfff00000).net4(0xc0a80000,0xffff0000).net4(0xa9fe0000,0xffff0000).net4(0xe0000000,0xf0000000).net4(0xffffffff,0xffffffff);}
+};
+static const std::vector<const GUID*> guardLayers{&FWPM_LAYER_ALE_AUTH_CONNECT_V4,&FWPM_LAYER_ALE_AUTH_CONNECT_V6,&FWPM_LAYER_OUTBOUND_TRANSPORT_V4};
+static void addGuard(HANDLE handle,const GUID& layer,FWP_ACTION_TYPE action,UINT64 weight,Conditions& conditions,const wchar_t* name){
+    FWPM_FILTER0 filter{};filter.displayData.name=const_cast<wchar_t*>(name);filter.providerKey=&guardProvider;
+    filter.layerKey=layer;filter.subLayerKey=guardSublayer;
+    filter.weight.type=FWP_UINT64;filter.weight.uint64=&weight;filter.action.type=action;
+    filter.numFilterConditions=(UINT32)conditions.list.size();filter.filterCondition=conditions.list.empty()?nullptr:conditions.list.data();
+    check(FwpmFilterAdd0(handle,&filter,nullptr,nullptr));
+}
+static void leaseGuardLocked(){
+    if(!guardInstalled||guardLease)return;
+    Session session(true);Transaction transaction(session.handle);
+    for(auto layer:guardLayers){Conditions all;addGuard(session.handle,*layer,FWP_ACTION_PERMIT,8,all,L"xa sk5 global proxy running");}
+    transaction.commit();
+    guardLease=session.handle;session.handle=nullptr;
+}
 static void allowLocked(bool identityAllowed=true){
-    if(!active||captureFailed){revokeLocked();throw Error{ERROR_INVALID_STATE};}
+    if(!active||captureFailed){revokeImagesLocked();throw Error{ERROR_INVALID_STATE};}
+    leaseGuardLocked();
     const bool identity=identityAllowed&&sandboxIdentityState==1;
     const std::vector<std::wstring>& wanted=identity?images:independentImages;
     closeRetiredLocked();
     if(permitSession&&wanted==permitImages)return;
-    if(wanted.empty()){revokeLocked();return;}
+    if(wanted.empty()){revokeImagesLocked();return;}
     const auto lease=wanted;
     Session session(true);Transaction transaction(session.handle);
     for(const auto& path:lease)add(session.handle,path,true);
     transaction.commit();
-    if(!active||captureFailed||(identity&&sandboxIdentityState!=1)){revokeLocked();throw Error{ERROR_INVALID_STATE};}
+    if(!active||captureFailed||(identity&&sandboxIdentityState!=1)){revokeImagesLocked();throw Error{ERROR_INVALID_STATE};}
     // Commit the complete replacement lease before retiring the old one. Keep
     // failed close handles so later allow/withdraw can retry without leaking them.
     if(permitSession)retiredPermitSessions.push_back(permitSession);
@@ -152,7 +201,7 @@ static DWORD replace(const wchar_t* paths,const wchar_t* independentPaths=nullpt
         for(const auto& path:next)add(session.handle,path,false);
         transaction.commit();images=std::move(next);independentImages=std::move(independent);
         if(active&&!captureFailed)allowLocked();
-        else revokeLocked();
+        else revokeImagesLocked();
         return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
@@ -160,12 +209,83 @@ static DWORD allow(bool identityAllowed=true) noexcept {
     try {std::lock_guard lk(mutex);allowLocked(identityAllowed);return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
+// Under the mutex. The lease is committed first, so running connections never meet the block.
+static void installGuardLocked(bool lanDirect,const std::vector<std::wstring>& exempt){
+        {Session session;Transaction transaction(session.handle);
+            FWPM_PROVIDER0 p{};p.providerKey=guardProvider;p.displayData.name=const_cast<wchar_t*>(L"xa sk5 global proxy protection");
+            DWORD error=FwpmProviderAdd0(session.handle,&p,nullptr);if(error!=FWP_E_ALREADY_EXISTS)check(error);
+            FWPM_SUBLAYER0 s{};s.subLayerKey=guardSublayer;s.providerKey=&guardProvider;s.weight=0x7001;s.displayData.name=p.displayData.name;
+            error=FwpmSubLayerAdd0(session.handle,&s,nullptr);if(error!=FWP_E_ALREADY_EXISTS)check(error);
+            transaction.commit();}
+        const bool before=guardInstalled;guardInstalled=true;
+        try {
+            leaseGuardLocked();
+            Session session;Transaction transaction(session.handle);
+            // The lease is the only filter without conditions; it stays.
+            for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))if(f.conditions)check(FwpmFilterDeleteById0(session.handle,f.id));
+            // The relay answers programs under the address of the server they talk to. When it dies, Windows still sends
+            // the last packets of those connections, which no program owns any more.
+            if(!relayPorts.empty()){Conditions relay;relay.outside().protocol(IPPROTO_TCP);for(auto port:relayPorts)relay.localPort(port);addGuard(session.handle,FWPM_LAYER_OUTBOUND_TRANSPORT_V4,FWP_ACTION_BLOCK,1,relay,L"xa sk5 global proxy not running: relay leftovers");}
+            for(bool v6:{false,true}){
+                const GUID& six=v6?FWPM_LAYER_ALE_AUTH_CONNECT_V6:FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+                Conditions all;all.outside().protocol(IPPROTO_TCP).protocol(IPPROTO_UDP);addGuard(session.handle,six,FWP_ACTION_BLOCK,1,all,L"xa sk5 global proxy not running: no direct connection");
+                if(lanDirect){Conditions lan;lan.outside().local(v6);addGuard(session.handle,six,FWP_ACTION_PERMIT,3,lan,L"xa sk5 local network");}
+                Conditions dns;dns.outside().protocol(IPPROTO_TCP).protocol(IPPROTO_UDP).port(53);addGuard(session.handle,six,FWP_ACTION_BLOCK,4,dns,L"xa sk5 global proxy not running: no direct DNS");
+                Conditions dhcp;dhcp.outside().protocol(IPPROTO_UDP).port(v6?547:67).local(v6);addGuard(session.handle,six,FWP_ACTION_PERMIT,5,dhcp,L"xa sk5 DHCP");
+            }
+            for(const auto& path:exempt){
+                std::unique_ptr<Blob> app;try{app=std::make_unique<Blob>(path);}catch(const Error&){continue;} // not a local path: it simply stays blocked
+                for(auto layer:{&FWPM_LAYER_ALE_AUTH_CONNECT_V4,&FWPM_LAYER_ALE_AUTH_CONNECT_V6}){Conditions own;own.app(*app);addGuard(session.handle,*layer,FWP_ACTION_PERMIT,6,own,L"xa sk5 direct program");}
+            }
+            transaction.commit();
+        }catch(...){guardInstalled=before;if(!before&&guardLease){retiredPermitSessions.push_back(guardLease);guardLease=nullptr;closeRetiredLocked();}throw;}
+}
+// Only with running capture: a guard without a lease would cut the network of a proxy that never started.
+static DWORD guardSet(bool lanDirect,const wchar_t* exemptPaths) noexcept {
+    try {std::lock_guard lk(mutex);
+        if(!active||captureFailed)throw Error{ERROR_INVALID_STATE};
+        auto exempt=parseImages(exemptPaths);installGuardLocked(lanDirect,exempt);
+        guardLanDirect=lanDirect;guardExempt=std::move(exempt);return 0;
+    }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+}
+// A new listener port of the relay; connections through earlier ones may still be open.
+[[maybe_unused]] static DWORD guardRelay(UINT16 port) noexcept {
+    try {std::lock_guard lk(mutex);
+        if(std::find(relayPorts.begin(),relayPorts.end(),port)!=relayPorts.end())return 0;
+        if(relayPorts.size()>=16)relayPorts.erase(relayPorts.begin());
+        relayPorts.push_back(port);
+        if(guardInstalled)installGuardLocked(guardLanDirect,guardExempt);
+        return 0;
+    }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+}
+// Capture is about to close while the guard is still wanted (it was not cleared first).
+[[maybe_unused]] static DWORD guardWithdraw() noexcept {
+    try {std::lock_guard lk(mutex);if(guardLease){retiredPermitSessions.push_back(guardLease);guardLease=nullptr;}closeRetiredLocked();return 0;
+    }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+}
+// The user's own decision (global proxy off, program closed, uninstall): the block goes first, then the lease.
+static DWORD guardClear() noexcept {
+    try {std::lock_guard lk(mutex);
+        {Session session;Transaction transaction(session.handle);
+            for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))if(f.conditions)check(FwpmFilterDeleteById0(session.handle,f.id));
+            transaction.commit();}
+        guardInstalled=false;
+        if(guardLease){retiredPermitSessions.push_back(guardLease);guardLease=nullptr;}
+        closeRetiredLocked();
+        Session session;FwpmSubLayerDeleteByKey0(session.handle,&guardSublayer);FwpmProviderDeleteByKey0(session.handle,&guardProvider); // empty shells; harmless if they stay
+        return 0;
+    }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+}
+static DWORD guardInspect(UINT32* rules,UINT32* leases) noexcept {
+    try {std::lock_guard lk(mutex);Session session;UINT32 r=0,l=0;for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))(f.conditions?r:l)++;if(rules)*rules=r;if(leases)*leases=l;return 0;}
+    catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+}
 static DWORD inspect(UINT32* blocks,UINT32* permits) noexcept {
     try {std::lock_guard lk(mutex);Session session;UINT32 b=0,p=0;for(const auto& f:owned(session.handle)){if(f.action==FWP_ACTION_BLOCK)b++;if(f.action==FWP_ACTION_PERMIT)p++;}if(blocks)*blocks=b;if(permits)*permits=p;return 0;}
     catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 static DWORD clear() noexcept {
-    try {std::lock_guard lk(mutex);revokeLocked();Session session;Transaction transaction(session.handle);
+    try {std::lock_guard lk(mutex);revokeImagesLocked();Session session;Transaction transaction(session.handle);
         for(const auto& f:owned(session.handle))check(FwpmFilterDeleteById0(session.handle,f.id));
         DWORD error=FwpmSubLayerDeleteByKey0(session.handle,&sublayer);if(error!=FWP_E_SUBLAYER_NOT_FOUND)check(error);
         error=FwpmProviderDeleteByKey0(session.handle,&provider);if(error!=FWP_E_PROVIDER_NOT_FOUND)check(error);
@@ -182,3 +302,7 @@ API DWORD Core_FirewallWithdraw(){return sandboxFirewall::withdraw();}
 API DWORD Core_FirewallAllow(){return sandboxFirewall::allow();}
 API DWORD Core_FirewallInspect(UINT32* blocks,UINT32* permits){return sandboxFirewall::inspect(blocks,permits);}
 API DWORD Core_FirewallClear(){return sandboxFirewall::clear();}
+// Global proxy: no direct connection while capture is not running (exempt paths separated by NUL, ended by two).
+API DWORD Core_GlobalGuardSet(int lanDirect,const wchar_t* exemptPaths){return sandboxFirewall::guardSet(lanDirect!=0,exemptPaths);}
+API DWORD Core_GlobalGuardClear(){return sandboxFirewall::guardClear();}
+API DWORD Core_GlobalGuardInspect(UINT32* rules,UINT32* leases){return sandboxFirewall::guardInspect(rules,leases);}
