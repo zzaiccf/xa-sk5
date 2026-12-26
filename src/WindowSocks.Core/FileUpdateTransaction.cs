@@ -14,7 +14,9 @@ public sealed class FileUpdateTransaction
     private UpdateJournal journal;
     private string JournalPath => Path.Combine(BackupDirectory, "update-journal.json");
     private FileUpdateTransaction(string backup, UpdateJournal journal) { BackupDirectory = backup; this.journal = journal; }
-    public static FileUpdateTransaction Prepare(string source, string target, string version)
+    // beforeFile runs before every attempt to open a file for itself or to replace it: the service that uses the files must
+    // not run then, whoever started it.
+    public static FileUpdateTransaction Prepare(string source, string target, string version, Action? beforeFile = null)
     {
         target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target)); AppReleasePackage.RejectLinks(target);
         if (!Directory.Exists(target)) Directory.CreateDirectory(target);
@@ -41,7 +43,7 @@ public sealed class FileUpdateTransaction
             string originalHash = existed ? AppReleasePackage.Hash(destination) : "";
             if (existed && expectedHashes.TryGetValue(path, out var expected) && originalHash.Equals(expected, StringComparison.OrdinalIgnoreCase)) continue;
             // Detect occupied files before changing any file; never kill another program to release a handle.
-            if (existed) { using var handle = File.Open(destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+            if (existed) AtomicFile.Retry(() => { beforeFile?.Invoke(); using var handle = File.Open(destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }, beforeFile is null ? TimeSpan.Zero : null);
             states.Add(new(path, existed, originalHash));
         }
         string backup = Path.Combine(target, ".xa-sk5-backup-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(backup);
@@ -75,7 +77,6 @@ public sealed class FileUpdateTransaction
         AppReleasePackage.VerifyPayload(source, journal.Version); SetPhase("applying");
         int count = 0; object callbackGate = new();
         try { Parallel.ForEach(journal.Files, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 4) }, file => {
-            beforeFile?.Invoke();
             string input = AppReleasePackage.SafePath(source, file.Path), target = AppReleasePackage.SafePath(journal.Target, file.Path);
             AppReleasePackage.RejectLinks(target); Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             if (File.Exists(input)) {
@@ -86,15 +87,15 @@ public sealed class FileUpdateTransaction
                 using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024)) {
                     using var stream = File.OpenRead(input); stream.CopyTo(output); output.Flush(true);
                 }
-                AtomicFile.Replace(temporary, target);
-            } else if (File.Exists(target)) AtomicFile.Retry(() => File.Delete(target));
+                AtomicFile.Retry(() => { beforeFile?.Invoke(); File.Move(temporary, target, true); });
+            } else if (File.Exists(target)) AtomicFile.Retry(() => { beforeFile?.Invoke(); File.Delete(target); });
             lock (callbackGate) { afterFile?.Invoke(++count); }
         }); }
         catch (AggregateException ex) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.Flatten().InnerExceptions[0]).Throw(); throw; }
         AppReleasePackage.VerifyPayload(journal.Target, journal.Version, installed: true); SetPhase("applied");
     }
     public void Commit() { if (journal.Phase != "applied") throw new IOException("更新尚未完成，無法提交。"); SetPhase("committed"); }
-    public void Rollback()
+    public void Rollback(Action? beforeFile = null)
     {
         if (journal.Phase == "rolledBack") return;
         // Validate every backup before restoring any file.
@@ -105,8 +106,8 @@ public sealed class FileUpdateTransaction
         SetPhase("rollingBack");
         foreach (var file in journal.Files.Reverse()) {
             string target = AppReleasePackage.SafePath(journal.Target, file.Path); AppReleasePackage.RejectLinks(target);
-            if (file.Existed) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); AtomicFile.Retry(() => File.Copy(AppReleasePackage.SafePath(Path.Combine(BackupDirectory, "files"), file.Path), target, true)); }
-            else if (File.Exists(target)) AtomicFile.Retry(() => File.Delete(target));
+            if (file.Existed) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); AtomicFile.Retry(() => { beforeFile?.Invoke(); File.Copy(AppReleasePackage.SafePath(Path.Combine(BackupDirectory, "files"), file.Path), target, true); }); }
+            else if (File.Exists(target)) AtomicFile.Retry(() => { beforeFile?.Invoke(); File.Delete(target); });
             string temporary = target + ".xa-update-tmp"; AppReleasePackage.RejectLinks(temporary); if (File.Exists(temporary)) AtomicFile.Retry(() => File.Delete(temporary));
         }
         SetPhase("rolledBack");

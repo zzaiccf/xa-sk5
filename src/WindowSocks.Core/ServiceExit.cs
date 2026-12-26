@@ -2,6 +2,13 @@ namespace WindowSocks.Core;
 
 public static class ServiceExit
 {
+    // True while the instance seen first still runs. Windows may start the next one as soon as that one has stopped, and
+    // the next one was never asked to stop: waiting for it would only end with the offer to force it.
+    internal static Func<bool> SameInstance(Func<(bool Running, uint Process)> read)
+    {
+        uint asked = 0;
+        return () => { var now = read(); if (asked == 0) asked = now.Process; return now.Running && (now.Process == asked || now.Process == 0); };
+    }
     public static async Task StopAsync(Func<CancellationToken, Task> requestStop, Func<bool> isRunning, CancellationToken ct = default, TimeSpan? timeout = null, Func<Exception, Task>? explicitRecovery = null)
     {
         if (explicitRecovery is not null) {

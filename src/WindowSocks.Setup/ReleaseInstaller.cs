@@ -57,20 +57,21 @@ internal static partial class Program
             Directory.CreateDirectory(InstallDirectory); Protect(InstallDirectory, true);
             var deadline = DateTime.UtcNow.AddSeconds(30);
             while (true) {
-                try { transaction = FileUpdateTransaction.Prepare(payload, InstallDirectory, ProductVersion); break; }
+                try { transaction = FileUpdateTransaction.Prepare(payload, InstallDirectory, ProductVersion, HoldService); break; }
                 catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && DateTime.UtcNow < deadline) { Thread.Sleep(700); }
             }
             File.WriteAllText(Path.Combine(transaction.BackupDirectory, "service-recovery.json"), JsonSerializer.Serialize(new { directory = stage, wasRunning = true, files = settings.Select(s => new InstallFile(Path.GetFileName(s.Original), AppReleasePackage.Hash(s.Backup))).ToArray() }, Json.Options));
             int total = transaction.FileCount;
             report(40, "正在安裝程式檔案…");
-            transaction.Apply(payload, count => { if (count % 20 == 0 || count == total) report(40 + count * 40 / total, $"正在安裝程式檔案（{count}/{total}）…"); });
+            transaction.Apply(payload, count => { if (count % 20 == 0 || count == total) report(40 + count * 40 / total, $"正在安裝程式檔案（{count}/{total}）…"); }, HoldService);
+            HoldService(); // The service starts anew from the complete set of files.
             string sidFile = Path.Combine(DataDirectory, "owner.sid"); if (!File.Exists(sidFile)) File.WriteAllText(sidFile, installOwnerSid);
             string uninstall = Path.Combine(InstallDirectory, "WindowSocks-Uninstall.exe");
             // A maintenance apphost resolves the versioned Maintenance.dll in the installation.
             File.Copy(Path.Combine(InstallDirectory, "WindowSocks.Maintenance.exe"), uninstall, true);
             RegisterServiceAndShell(uninstall, message => report(85, message));
             report(90, "正在啟動背景代理服務…");
-            Run("sc.exe", ["start", "WindowSocks"]);
+            WindowsProxyService.StartAsync().GetAwaiter().GetResult();
             report(95, "正在驗證背景服務連線與版本…");
             WaitForInstalledServiceAsync(report).GetAwaiter().GetResult();
             transaction.Commit(); RemoveOwnFolders("", "uninstall-");
@@ -80,7 +81,7 @@ internal static partial class Program
             if (stopped) {
                 report(95, $"正在回復原程式與設定（原因：{ex.Message}）…");
                 WindowSocks.Recovery.ForceStopDialog.Stop(); WaitForServiceStop();
-                transaction?.Rollback(); foreach (var (original, backup) in settings) File.Copy(backup, original, true);
+                transaction?.Rollback(HoldService); foreach (var (original, backup) in settings) AtomicFile.Retry(() => { HoldService(); File.Copy(backup, original, true); });
                 Run("sc.exe", ["start", "WindowSocks"], false);
                 if (transaction is not null) File.WriteAllText(Path.Combine(transaction.BackupDirectory, "service-recovery-complete"), "complete");
             }

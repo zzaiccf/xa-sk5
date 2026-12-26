@@ -136,6 +136,10 @@ internal static partial class Program
         if (!process.WaitForExit(30000)) { process.Kill(); throw new IOException("系統服務操作逾時。"); }
         if (required && process.ExitCode != 0) throw new IOException($"{file} 執行失敗：{output.GetAwaiter().GetResult()} {error.GetAwaiter().GetResult()}");
     }
+    // Windows starts the service by itself about two minutes after the computer was switched on (delayed start) and after a
+    // crash, also while its files are being replaced: stop it again then.
+    private static readonly object holdGate = new();
+    private static void HoldService() { lock (holdGate) if (WindowsProxyService.Running()) { WindowSocks.Recovery.ForceStopDialog.Stop(); WaitForServiceStop(); } }
     private static void WaitForServiceStop()
     {
         for (int i = 0; i < 60; i++) {
@@ -143,9 +147,10 @@ internal static partial class Program
             foreach (var process in Process.GetProcessesByName("WindowSocks.Service")) using (process) {
                 try { alive |= !process.HasExited && string.Equals(process.MainModule?.FileName, Path.Combine(InstallDirectory, "WindowSocks.Service.exe"), StringComparison.OrdinalIgnoreCase); }
                 catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { alive = true; } // Just starting or ending: look again.
             }
             if (!alive) return;
-            Thread.Sleep(250);
+            if (WindowsProxyService.Running()) WindowSocks.Recovery.ForceStopDialog.Stop(); else Thread.Sleep(250); // Running: Windows has already started the next one.
         }
         throw new IOException("背景服務尚未停止，沒有覆寫執行中的檔案。");
     }

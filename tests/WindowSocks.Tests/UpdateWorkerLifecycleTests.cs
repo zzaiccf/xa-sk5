@@ -50,6 +50,24 @@ public sealed class UpdateWorkerLifecycleTests : IDisposable
         Assert.Equal(2, open.Count); Assert.Equal("new", File.ReadAllText(Path.Combine(job.Target, "WindowSocks.exe")));
         Assert.True(JsonSerializer.Deserialize<UpdateResult>(File.ReadAllText(Path.Combine(work, "result.json")), Json.Options)!.Success);
     }
+    // Windows starts the service by itself about two minutes after the computer was switched on, also in the middle of an
+    // update. Up to 0.1.54 the update then ended: "... because it is being used by another process."
+    [Theory, InlineData(true), InlineData(false)] public void AServiceThatWindowsStartsDuringTheUpdateIsStoppedAgain(bool wasRunning)
+    {
+        var (job, work) = Prepare(); string exe = Path.Combine(job.Target, "WindowSocks.exe"); FileStream? used = null; FakeService service = null!;
+        service = new(work, wasRunning) { Stopping = () => { used?.Dispose(); used = null; if (service.Stops == 1) { service.Running = true; used = new(exe, FileMode.Open, FileAccess.Read, FileShare.Read); } } };
+        Assert.Equal(0, Worker.Execute(job, Path.Combine(work, "job.json"), service)); Assert.Null(used);
+        Assert.Equal("new", File.ReadAllText(exe)); Assert.Equal(2, service.Stops); Assert.Equal(1, service.Starts); Assert.True(service.Running);
+    }
+    [Fact] public void FilesAreReplacedAndRestoredWhenTheirServiceComesBackBetweenTwoOfThem()
+    {
+        var (job, _) = Prepare(); string payload = Path.Combine(root, "source"), exe = Path.Combine(job.Target, "WindowSocks.exe"); object gate = new(); FileStream? used = null; int looks = 0;
+        // The first look finds no service, right after it one is there; the next look ends it.
+        void Hold() { lock (gate) { if (++looks == 1) used = new(exe, FileMode.Open, FileAccess.Read, FileShare.Read); else { used?.Dispose(); used = null; } } }
+        var update = FileUpdateTransaction.Prepare(payload, job.Target, job.Version);
+        update.Apply(payload, beforeFile: Hold); Assert.Equal("new", File.ReadAllText(exe)); Assert.True(looks > 1);
+        looks = 0; update.Rollback(Hold); Assert.Equal("old", File.ReadAllText(exe)); Assert.True(looks > 1); Assert.Null(used);
+    }
     [Fact] public async Task FilesAnotherProgramHasOpenForAMomentAreStillReplaced()
     {
         var (job, work) = Prepare(); string payload = Path.Combine(root, "source"), exe = Path.Combine(job.Target, "WindowSocks.exe");

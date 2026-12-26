@@ -88,6 +88,16 @@ internal static class Program
             }
         }
         void Report(string value) => ReportProgress(new(value));
+        // Windows starts the service by itself about two minutes after the computer was switched on (delayed start) and after
+        // a crash, also in the middle of an update. Its files are in use then: up to 0.1.54 that ended the update.
+        object holdGate = new();
+        void HoldService() {
+            if (!stopped) return;
+            lock (holdGate) {
+                if (!serviceControl.IsRunning) return;
+                wasRunning = true; Report("Windows 自動啟動了背景服務，再次停止後繼續…"); serviceControl.Stop();
+            }
+        }
         // The worker is elevated and has no window: before a force-stop prompt appears, point the
         // updater window at it, and keep the complete process list in update.log.
         WindowSocks.Recovery.ForceStopDialog.StatusSink = Report;
@@ -108,7 +118,8 @@ internal static class Program
                 }
             }
             void InterruptProxy() {
-                if (stopped || !(job.IncludeService || job.PauseService)) return;
+                if (stopped) { HoldService(); return; }
+                if (!(job.IncludeService || job.PauseService)) return;
                 wasRunning = serviceControl.IsRunning; originalServiceVersion = serviceControl.Version;
                 Report("正在中斷代理連線，完成後才下載更新…"); stopped = true; serviceControl.Stop();
             }
@@ -142,7 +153,7 @@ internal static class Program
                     }
                     source = Path.Combine(secureStage, "payload"); AppReleasePackage.VerifyPayload(source, job.Version);
                 }
-                if (!stopped) InterruptProxy();
+                InterruptProxy();
                 foreach (string name in new[] { "settings.dpapi", "settings.dpapi.bak", "owner.sid" }) {
                     string original = Path.Combine(UpdatePaths.ServiceData, name);
                     if (!File.Exists(original)) continue; AppReleasePackage.RejectLinks(original);
@@ -164,7 +175,7 @@ internal static class Program
                 foreach (string pending in pendingBackups) {
                     string record = Path.Combine(pending, "service-recovery.json");
                     if (job.IncludeService && File.Exists(record)) recovery = JsonSerializer.Deserialize<ServiceRecovery>(File.ReadAllText(record), Json.Options);
-                    var transaction = FileUpdateTransaction.Open(pending); transactions.Add(transaction); backups.Add(pending); transaction.Rollback();
+                    var transaction = FileUpdateTransaction.Open(pending); transactions.Add(transaction); backups.Add(pending); transaction.Rollback(HoldService);
                 }
                 if (transactions.Count == 0) throw new IOException("沒有找到可回復的未完成更新。");
                 if (recovery is not null) {
@@ -184,7 +195,7 @@ internal static class Program
                 foreach (string target in targets) {
                     var deadline = DateTime.UtcNow.AddSeconds(30);
                     while (true) {
-                        try { var transaction = FileUpdateTransaction.Prepare(source, target, job.Version); transactions.Add(transaction); backups.Add(transaction.BackupDirectory); break; }
+                        try { var transaction = FileUpdateTransaction.Prepare(source, target, job.Version, HoldService); transactions.Add(transaction); backups.Add(transaction.BackupDirectory); break; }
                         catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && DateTime.UtcNow < deadline) { Thread.Sleep(700); }
                     }
                 }
@@ -195,9 +206,10 @@ internal static class Program
                 foreach (var transaction in transactions) AtomicJson(Path.Combine(transaction.BackupDirectory, "group-recovery.json"), transactions.Select(t => t.BackupDirectory).ToArray());
                 foreach (var transaction in transactions) {
                     Report("安裝已驗證的程式檔案…");
-                    transaction.Apply(source, beforeFile: () => { if (job.IncludeService) { using var service = new ServiceController("WindowSocks"); if (service.Status != ServiceControllerStatus.Stopped) throw new IOException("檔案替換期間服務重新啟動，已中止並準備回復。"); } });
+                    transaction.Apply(source, beforeFile: HoldService);
                 }
             }
+            HoldService(); // The service starts anew from the complete set of files.
             if ((job.IncludeService || job.PauseService) && wasRunning) {
                 Report("重新啟動並驗證背景服務…"); serviceControl.Start();
                 string expectedVersion = !job.IncludeService ? originalServiceVersion! : job.Recover ? System.Reflection.AssemblyName.GetAssemblyName(Path.Combine(UpdatePaths.Installed, "WindowSocks.Core.dll")).Version!.ToString(3) : job.Version;
@@ -219,8 +231,8 @@ internal static class Program
             try {
                 if (stopped) serviceControl.Stop();
                 if (!job.Recover) {
-                    foreach (var transaction in transactions.AsEnumerable().Reverse()) transaction.Rollback();
-                    foreach (var (original, backup) in settings) AtomicFile.Retry(() => File.Copy(backup, original, true));
+                    foreach (var transaction in transactions.AsEnumerable().Reverse()) transaction.Rollback(HoldService);
+                    foreach (var (original, backup) in settings) AtomicFile.Retry(() => { HoldService(); File.Copy(backup, original, true); });
                 }
                 if (stopped && wasRunning) { serviceControl.Start(); message += " 原代理服務已恢復。"; }
                 if (!job.Recover) foreach (var transaction in transactions) File.WriteAllText(Path.Combine(transaction.BackupDirectory, "service-recovery-complete"), "complete");
@@ -249,14 +261,16 @@ internal static class Program
             foreach (var p in Process.GetProcessesByName("WindowSocks.Service")) using (p) {
                 try { alive |= !p.HasExited && string.Equals(p.MainModule?.FileName, Path.Combine(UpdatePaths.Installed, "WindowSocks.Service.exe"), StringComparison.OrdinalIgnoreCase); }
                 catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { alive = true; } // Just starting or ending: look again.
             }
-            if (!alive) return; Thread.Sleep(250);
+            if (!alive) return;
+            if (WindowsProxyService.Running()) WindowSocks.Recovery.ForceStopDialog.Stop(); else Thread.Sleep(250); // Running: Windows has already started the next one.
         }
         throw new IOException("背景服務程序仍在結束中，尚未覆寫程式。");
     }
     private static void StartService()
     {
-        using var service = new ServiceController("WindowSocks"); if (service.Status != ServiceControllerStatus.Running) service.Start(); service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(40));
+        WindowsProxyService.StartAsync().GetAwaiter().GetResult(); // Also when Windows is just starting it.
     }
 
     private sealed class UpdateForm : Form

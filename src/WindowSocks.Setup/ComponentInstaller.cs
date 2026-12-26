@@ -82,7 +82,7 @@ internal static partial class Program
                     // Driver files are handled below after signature checks; an unchanged loaded driver cannot be overwritten.
                     if (ComponentPackage.DriverFiles.Contains(Path.GetRelativePath(stagedApp, file), StringComparer.OrdinalIgnoreCase)) continue;
                     string destination = ComponentPackage.ContainedPath(InstallDirectory, Path.GetRelativePath(stagedApp, file));
-                    RejectLinkedPath(destination); Directory.CreateDirectory(Path.GetDirectoryName(destination)!); File.Copy(file, destination, overwrite: true);
+                    RejectLinkedPath(destination); Directory.CreateDirectory(Path.GetDirectoryName(destination)!); AtomicFile.Retry(() => { HoldService(); File.Copy(file, destination, overwrite: true); });
                 }
             }
             foreach (string name in ComponentPackage.DriverFiles) {
@@ -98,7 +98,7 @@ internal static partial class Program
             string uninstall = Path.Combine(InstallDirectory, "WindowSocks-Uninstall.exe");
             // The renamed apphost still uses WindowSocks.Maintenance.dll, which is included in the payload.
             if (!File.Exists(uninstall)) File.Copy(Path.Combine(InstallDirectory, "WindowSocks.Maintenance.exe"), uninstall);
-            RegisterServiceAndShell(uninstall); Run("sc.exe", ["start", "WindowSocks"]); serviceStopped = false;
+            HoldService(); RegisterServiceAndShell(uninstall); await WindowsProxyService.StartAsync(); serviceStopped = false;
             Report("服務已啟動，驅動載入測試已通過。窗口分流仍須另行綁定並驗收。");
         }
         catch (Exception ex) {

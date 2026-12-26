@@ -29,13 +29,22 @@ public static class UpdatePreparation
                 await input.CopyToAsync(output, 256 * 1024, ct);
             AppReleasePackage.VerifyArchive(archive, download.Release.Portable);
         } else {
-            progress?.Report(new("下載更新…") { CanCancel = true });
             bool ownsClient = client is null; client ??= new ReleaseClient();
-            try { await client.DownloadAsync(ReleaseClient.SourceUri(download.Source!), download.Release, archive, progress, ct); }
+            try {
+                for (int attempt = 1; ; attempt++) {
+                    progress?.Report(new("下載更新…") { CanCancel = true });
+                    try { await client.DownloadAsync(ReleaseClient.SourceUri(download.Source!), download.Release, archive, progress, ct); break; }
+                    // The connection is also lost when Windows starts the proxy service again in the middle of the download.
+                    catch (Exception ex) when (attempt < 3 && !ct.IsCancellationRequested && LostConnection(ex)) {
+                        progress?.Report(new("下載中斷，準備重新下載…") { CanCancel = true }); await Task.Delay(1000, ct); await interruptProxy(ct);
+                    }
+                }
+            }
             finally { if (ownsClient) client.Dispose(); }
         }
         ct.ThrowIfCancellationRequested();
         await Task.Run(() => AppReleasePackage.ExtractVerified(archive,download.Release.Portable,payload,version,ct,progress), ct);
         return payload;
     }
+    private static bool LostConnection(Exception ex) => ex is HttpRequestException { StatusCode: null } or HttpIOException or IOException { InnerException: System.Net.Sockets.SocketException };
 }

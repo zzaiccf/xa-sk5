@@ -31,6 +31,13 @@ public sealed class ServiceExitTests : IDisposable
         bool running = true;
         await ServiceExit.StopAsync(_ => { running = false; throw new IOException("reply lost"); }, () => running);
     }
+    // Windows starts the service again by itself right after it stopped: only the instance that was asked is waited for.
+    [Fact] public async Task TheNextInstanceIsNotWaitedFor()
+    {
+        var states = new Queue<(bool, uint)>([(true, 0), (true, 5), (true, 5), (true, 0), (true, 9), (true, 9)]);
+        await ServiceExit.StopAsync(_ => Task.CompletedTask, ServiceExit.SameInstance(states.Dequeue), timeout: TimeSpan.FromSeconds(10)); Assert.Single(states);
+        Assert.False(ServiceExit.SameInstance(() => (false, 0))());
+    }
     [Fact] public async Task UnstoppedServiceTimesOutInsteadOfPretendingToExit()
     {
         await Assert.ThrowsAsync<IOException>(() => ServiceExit.StopAsync(_ => Task.CompletedTask, () => true, timeout: TimeSpan.FromMilliseconds(20)));
