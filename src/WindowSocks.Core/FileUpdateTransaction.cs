@@ -86,8 +86,8 @@ public sealed class FileUpdateTransaction
                 using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024)) {
                     using var stream = File.OpenRead(input); stream.CopyTo(output); output.Flush(true);
                 }
-                File.Move(temporary, target, true);
-            } else if (File.Exists(target)) File.Delete(target);
+                AtomicFile.Replace(temporary, target);
+            } else if (File.Exists(target)) AtomicFile.Retry(() => File.Delete(target));
             lock (callbackGate) { afterFile?.Invoke(++count); }
         }); }
         catch (AggregateException ex) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.Flatten().InnerExceptions[0]).Throw(); throw; }
@@ -105,9 +105,9 @@ public sealed class FileUpdateTransaction
         SetPhase("rollingBack");
         foreach (var file in journal.Files.Reverse()) {
             string target = AppReleasePackage.SafePath(journal.Target, file.Path); AppReleasePackage.RejectLinks(target);
-            if (file.Existed) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); File.Copy(AppReleasePackage.SafePath(Path.Combine(BackupDirectory, "files"), file.Path), target, true); }
-            else if (File.Exists(target)) File.Delete(target);
-            string temporary = target + ".xa-update-tmp"; AppReleasePackage.RejectLinks(temporary); if (File.Exists(temporary)) File.Delete(temporary);
+            if (file.Existed) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); AtomicFile.Retry(() => File.Copy(AppReleasePackage.SafePath(Path.Combine(BackupDirectory, "files"), file.Path), target, true)); }
+            else if (File.Exists(target)) AtomicFile.Retry(() => File.Delete(target));
+            string temporary = target + ".xa-update-tmp"; AppReleasePackage.RejectLinks(temporary); if (File.Exists(temporary)) AtomicFile.Retry(() => File.Delete(temporary));
         }
         SetPhase("rolledBack");
     }
@@ -116,6 +116,6 @@ public sealed class FileUpdateTransaction
         journal = journal with { Phase = phase }; string temporary = JournalPath + ".tmp";
         AppReleasePackage.RejectLinks(temporary);
         using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough)) { JsonSerializer.Serialize(stream, journal, Json.Options); stream.Flush(true); }
-        File.Move(temporary, JournalPath, true);
+        AtomicFile.Replace(temporary, JournalPath);
     }
 }

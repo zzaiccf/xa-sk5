@@ -43,7 +43,9 @@ internal static class Program
         if (target.Equals(UpdatePaths.Installed, StringComparison.OrdinalIgnoreCase) && !job.IncludeService) throw new IOException("已安裝版本必須一併更新背景服務。");
     }
     private static bool Administrator => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
-    private static void AtomicJson<T>(string path, T data) { File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(data, Json.Options)); File.Move(path + ".tmp", path, true); }
+    private static void AtomicJson<T>(string path, T data, TimeSpan? patience = null) => AtomicFile.WriteAllText(path, JsonSerializer.Serialize(data, Json.Options), patience);
+    // For what is only shown: the update window or an antivirus program having the file open must never decide over the update.
+    private static void Tell(Action write) { try { write(); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
     internal interface IUpdateServiceControl
     {
         void Validate(); bool IsRunning { get; } string Version { get; }
@@ -78,16 +80,18 @@ internal static class Program
         void ReportProgress(UpdateProgress value) {
             lock (reportGate) {
                 if (value.Total > 0 && value.Received < value.Total && elapsed.ElapsedMilliseconds - lastReport < 100) return;
+                bool stage = value.Message != lastMessage; lastMessage = value.Message;
+                // A new stage may wait a moment for the file; the next byte count comes by itself.
+                Tell(() => AtomicJson(Path.Combine(work, "status.json"), value, TimeSpan.FromMilliseconds(stage ? 300 : 0)));
                 lastReport = elapsed.ElapsedMilliseconds;
-                AtomicJson(Path.Combine(work, "status.json"), value);
-                if (value.Message != lastMessage) { lastMessage = value.Message; File.AppendAllText(Path.Combine(work, "update.log"), $"{DateTimeOffset.Now:O} {value.Message}\n"); }
+                if (stage) Tell(() => File.AppendAllText(Path.Combine(work, "update.log"), $"{DateTimeOffset.Now:O} {value.Message}\n"));
             }
         }
         void Report(string value) => ReportProgress(new(value));
         // The worker is elevated and has no window: before a force-stop prompt appears, point the
         // updater window at it, and keep the complete process list in update.log.
         WindowSocks.Recovery.ForceStopDialog.StatusSink = Report;
-        WindowSocks.Recovery.ForceStopDialog.LogSink = line => { lock (reportGate) File.AppendAllText(Path.Combine(work, "update.log"), $"{DateTimeOffset.Now:O} {line}\n"); };
+        WindowSocks.Recovery.ForceStopDialog.LogSink = line => { lock (reportGate) Tell(() => File.AppendAllText(Path.Combine(work, "update.log"), $"{DateTimeOffset.Now:O} {line}\n")); };
         using var cancellation = new CancellationTokenSource();
         using var cancelWatch = new System.Threading.Timer(_ => { try { string file=Path.Combine(work,"cancel");if (File.Exists(file)&&new FileInfo(file).Length>0) cancellation.Cancel(); } catch (ObjectDisposedException) { } catch(IOException){} }, null, 0, 100);
         using var mutex = new Mutex(false, @"Global\WindowSocks.AppUpdate");
@@ -172,7 +176,7 @@ internal static class Program
                         string backup = AppReleasePackage.SafePath(recovery.Directory, file.Path); AppReleasePackage.RejectLinks(backup);
                         if (AppReleasePackage.Hash(backup) != file.Sha256) throw new IOException("服務設定備份完整性失敗。");
                     }
-                    foreach (var file in recovery.Files) File.Copy(Path.Combine(recovery.Directory, file.Path), Path.Combine(UpdatePaths.ServiceData, file.Path), true);
+                    foreach (var file in recovery.Files) AtomicFile.Retry(() => File.Copy(Path.Combine(recovery.Directory, file.Path), Path.Combine(UpdatePaths.ServiceData, file.Path), true));
                     wasRunning = recovery.WasRunning; backups.Add(recovery.Directory);
                 }
             } else {
@@ -216,7 +220,7 @@ internal static class Program
                 if (stopped) serviceControl.Stop();
                 if (!job.Recover) {
                     foreach (var transaction in transactions.AsEnumerable().Reverse()) transaction.Rollback();
-                    foreach (var (original, backup) in settings) File.Copy(backup, original, true);
+                    foreach (var (original, backup) in settings) AtomicFile.Retry(() => File.Copy(backup, original, true));
                 }
                 if (stopped && wasRunning) { serviceControl.Start(); message += " 原代理服務已恢復。"; }
                 if (!job.Recover) foreach (var transaction in transactions) File.WriteAllText(Path.Combine(transaction.BackupDirectory, "service-recovery-complete"), "complete");
@@ -297,7 +301,7 @@ internal static class Program
                     while (!worker.HasExited) {
                         string file = Path.Combine(work, "status.json");
                         if (File.Exists(file)) try {
-                            var progress = JsonSerializer.Deserialize<UpdateProgress>(File.ReadAllText(file), Json.Options);
+                            var progress = JsonSerializer.Deserialize<UpdateProgress>(AtomicFile.ReadShared(file), Json.Options);
                             if (progress is not null) {
                                 canCancel = progress.CanCancel && !cancelRequested; close.Enabled = canCancel; close.Text = cancelRequested ? "正在取消…" : canCancel ? "取消更新" : "更新中…";
                                 progressBar.Visible = true; progressBar.Style = progress.Total > 0 ? ProgressBarStyle.Continuous : ProgressBarStyle.Marquee;
@@ -306,7 +310,7 @@ internal static class Program
                                 double seconds = Math.Max(stageClock.Elapsed.TotalSeconds, 0.1);
                                 status.Text = progress.Total > 0 ? $"{progress.Message} {progress.Received / 1048576d:0.0} / {progress.Total / 1048576d:0.0} MB · {progress.Received / 1048576d / seconds:0.0} MB/s" : progress.Message;
                             }
-                        } catch (IOException) { } catch (JsonException) { }
+                        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { } // Being replaced right now: the next look has it.
                         await Task.Delay(250);
                     }
                     var result = JsonSerializer.Deserialize<UpdateResult>(File.ReadAllText(Path.Combine(work, "result.json")), Json.Options)!;

@@ -39,6 +39,40 @@ public sealed class UpdateWorkerLifecycleTests : IDisposable
         Assert.Equal(0, Worker.Execute(job, Path.Combine(work, "job.json"), service));
         Assert.False(service.Running); Assert.Equal(0, service.Starts); Assert.Equal(0, service.ReadinessChecks);
     }
+    // Up to 0.1.53 the update stopped with "Access to the path is denied." whenever its own window happened to read the
+    // progress at the moment it was written; the longer the download, the likelier.
+    [Fact] public void ProgressThatCannotBeWrittenNeverStopsTheUpdate()
+    {
+        var (job, work) = Prepare(); var open = new List<FileStream>();
+        var service = new FakeService(work, true) { Stopping = () => { foreach (string name in new[] { "status.json", "update.log" }) open.Add(new(Path.Combine(work, name), FileMode.Open, FileAccess.Read, FileShare.Read)); } };
+        try { Assert.Equal(0, Worker.Execute(job, Path.Combine(work, "job.json"), service)); }
+        finally { foreach (var file in open) file.Dispose(); }
+        Assert.Equal(2, open.Count); Assert.Equal("new", File.ReadAllText(Path.Combine(job.Target, "WindowSocks.exe")));
+        Assert.True(JsonSerializer.Deserialize<UpdateResult>(File.ReadAllText(Path.Combine(work, "result.json")), Json.Options)!.Success);
+    }
+    [Fact] public async Task FilesAnotherProgramHasOpenForAMomentAreStillReplaced()
+    {
+        var (job, work) = Prepare(); string payload = Path.Combine(root, "source"), exe = Path.Combine(job.Target, "WindowSocks.exe");
+        var update = FileUpdateTransaction.Prepare(payload, job.Target, job.Version);
+        var open = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read); var closing = Task.Run(async () => { await Task.Delay(400); await open.DisposeAsync(); });
+        update.Apply(payload); await closing; Assert.Equal("new", File.ReadAllText(exe));
+        open = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read); closing = Task.Run(async () => { await Task.Delay(400); await open.DisposeAsync(); });
+        update.Rollback(); await closing; Assert.Equal("old", File.ReadAllText(exe));
+    }
+    [Fact] public async Task AFileReplacedAgainAndAgainIsAlwaysCompleteForItsReader()
+    {
+        string file = Path.Combine(root, "status.json"); using var stop = new CancellationTokenSource(); int seen = 0;
+        var reader = Task.Run(() => { while (!stop.IsCancellationRequested) try { string text = AtomicFile.ReadShared(file); Assert.StartsWith("{", text); Assert.EndsWith("}", text); seen++; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } finally { Thread.Sleep(1); } });
+        for (int i = 0; i < 400; i++) AtomicFile.WriteAllText(file, "{" + new string('x', i) + "}");
+        stop.Cancel(); await reader; Assert.True(seen > 5, $"read {seen} times"); Assert.Equal(401, File.ReadAllText(file).Length);
+    }
+    [Fact] public void WaitingEndsWhenAFileStaysInUse()
+    {
+        string file = Path.Combine(root, "used"); File.WriteAllText(file, "old"); File.WriteAllText(file + ".new", "new");
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) Assert.ThrowsAny<Exception>(() => AtomicFile.Replace(file + ".new", file, TimeSpan.FromMilliseconds(150)));
+        Assert.Equal("old", File.ReadAllText(file)); var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Throws<FileNotFoundException>(() => AtomicFile.Replace(file + ".missing", file)); Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2));
+    }
     private (UpdateJob Job, string Work) Prepare()
     {
         string source = Path.Combine(root, "source"), target = Path.Combine(root, "target"), work = Path.Combine(root, "work");
@@ -54,12 +88,12 @@ public sealed class UpdateWorkerLifecycleTests : IDisposable
     }
     private sealed class FakeService(string work, bool running) : Worker.IUpdateServiceControl
     {
-        public bool Running = running; public int Starts, Stops, ReadinessChecks; public bool CancelAfterStop;
+        public bool Running = running; public int Starts, Stops, ReadinessChecks; public bool CancelAfterStop; public Action? Stopping;
         public void Validate() { }
         public bool IsRunning => Running; public string Version => AppReleasePackage.CurrentVersion;
         public void Stop() {
             if (++Stops == 1) Assert.False(File.Exists(Path.Combine(work, "update.zip")));
-            Running = false;
+            Running = false; Stopping?.Invoke();
             if (CancelAfterStop) { File.WriteAllText(Path.Combine(work, "cancel"), "cancel"); Thread.Sleep(150); }
         }
         public void Start() { Starts++; Running = true; }
