@@ -23,6 +23,10 @@ internal sealed class SocksFixture : IAsyncDisposable
     public TaskCompletionSource UdpRequestReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public ProxyProfile Profile { get; }
     public string? LastUdpDomain { get; private set; }
+    // What a CONNECT gets: null the usual tunnel, 0-255 that reply, -1 a closed connection, -2 no answer.
+    public int? ConnectReply { get; init; }
+    public byte LastConnectType { get; private set; }
+    public int Connects;
     public SocksFixture(string exit = "198.51.100.7", bool udpEnabled = true, bool udpReplies = true, bool downgradeAuth = false, bool closeAfterConnect = false, bool echoTcp = false, bool closeEchoAfterFirst = false, Task? tcpResponseRelease = null)
     {
         this.exit = exit; this.udpEnabled = udpEnabled; this.udpReplies = udpReplies; this.downgradeAuth = downgradeAuth; this.closeAfterConnect = closeAfterConnect; this.echoTcp = echoTcp; this.closeEchoAfterFirst = closeEchoAfterFirst; this.tcpResponseRelease = tcpResponseRelease; listener.Start();
@@ -50,6 +54,11 @@ internal sealed class SocksFixture : IAsyncDisposable
             _ = await Read(stream, addressLength + 2, ct);
             if (request[1] == 1)
             {
+                LastConnectType = request[3]; Interlocked.Increment(ref Connects);
+                if (ConnectReply is { } answer) {
+                    if (answer >= 0) await Fragmented(stream, [5, (byte)answer, 0, 1, 0, 0, 0, 0, 0, 0], ct); else if (answer == -2) await Task.Delay(Timeout.Infinite, ct);
+                    return;
+                }
                 // Domain-form BND reply verifies variable-length and fragmented parsing.
                 await Fragmented(stream, [5, 0, 0, 3, 1, (byte)'x', 0, 0], ct);
                 if (closeAfterConnect) return;

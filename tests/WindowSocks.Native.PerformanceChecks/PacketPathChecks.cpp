@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <future>
+#include <random>
 #include "../../native/WindowSocksNative.cpp"
 #include <tlhelp32.h>
 
@@ -482,6 +483,7 @@ static std::pair<SOCKET,SOCKET> tcpPair(){
     SOCKET c=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);require(!connect(c,(sockaddr*)&a,sizeof(a)),"loopback pair connects");
     SOCKET s=accept(l,nullptr,nullptr);closesocket(l);require(s!=INVALID_SOCKET,"loopback pair accepts");return {c,s};
 }
+static uint32_t eventError(uint64_t flow){std::lock_guard lk(eventMutex);for(auto it=events.rbegin();it!=events.rend();++it)if(it->flow==flow)return it->error;return 0;}
 static uint32_t lastStage(uint64_t flow){std::lock_guard lk(eventMutex);for(auto it=events.rbegin();it!=events.rend();++it)if(it->flow==flow)return it->stage;return 0;}
 static unsigned sentSoFar(){std::lock_guard lk(sendMutex);return sendCalls;}
 // Minimal SOCKS5 server: no-auth, UDP ASSOCIATE onto one loopback relay socket, CONNECT
@@ -616,14 +618,18 @@ static void relayPortChecks(uint32_t pid,uint64_t birth){
     f->close();flows.clear();aliases.clear();{std::lock_guard lk(listenerPortMutex);retiredListenerPorts.clear();}reset();
 }
 static std::atomic<unsigned> workersAtShutdown{0};
-static BOOL recordShutdown(HANDLE,WINDIVERT_SHUTDOWN){workersAtShutdown=workers.load();return TRUE;}
+static bool openAtShutdown=false;
+static BOOL recordShutdown(HANDLE,WINDIVERT_SHUTDOWN){workersAtShutdown=workers.load();openAtShutdown=sandboxFirewall::guardLease!=nullptr;return TRUE;}
 static void stopDrainChecks(){
     reset();WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);auto savedShutdown=wdShutdown;auto savedClose=wdClose;
     wdShutdown=recordShutdown;wdClose=fakeClose;divert=(HANDLE)1;active=true;workersAtShutdown=UINT_MAX;
     require(spawn([]{Sleep(150);}),"stand-in relay worker starts");
+    // A session of its own without any filter stands for the lease that lets packets pass while capture runs.
+    FWPM_SESSION0 own{};own.flags=FWPM_SESSION_FLAG_DYNAMIC;const bool leased=FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,&own,&sandboxFirewall::guardLease)==ERROR_SUCCESS;if(!leased)printf("stop_order: lease check skipped (no access to the filter engine)\n");
     auto f=std::make_shared<Flow>();f->key={inet_addr("192.0.2.71"),inet_addr("198.51.100.71"),41071,443,17};flows[f->key]=f;
     retryThread=std::thread(retryLoop);pruneThread=std::thread(pruneLoop);Core_Stop();
     require(workersAtShutdown==0&&!f->alive&&!stopping&&!active,"Core_Stop lets relay workers release their sockets before capture stops diverting");
+    require(!openAtShutdown&&!sandboxFirewall::guardLease,"what may pass while capture runs ends before capture does, or packets of that moment leave directly");
     wdShutdown=savedShutdown;wdClose=savedClose;flows.clear();divert=(HANDLE)1;reset();
 }
 static void ownershipChecks(){
@@ -691,6 +697,7 @@ static void tcpWorkerChecks(uint32_t pid,uint64_t birth){
         tcpWorker(f,accepted);double took=elapsedMs(start);
         require(socks.connects==2&&packetMetrics.dialRetries==retries+1,"a refused SOCKS CONNECT is retried exactly once");
         require(resetSeen(app)&&took<3000&&lastStage(f->id)==SocksFailed,"a failed proxy handshake resets the application connection at once");
+        require(eventError(f->id)==0x50005,"the event keeps what the line answered");
         require(!f->alive&&f->client==INVALID_SOCKET&&f->upstream==INVALID_SOCKET,"the worker releases both sockets");closesocket(app);}
     {SOCKET probe=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=inet_addr("127.0.0.1");int n=sizeof(a);bind(probe,(sockaddr*)&a,n);getsockname(probe,(sockaddr*)&a,&n);closesocket(probe);
         Core_SetProxy(910,"127.0.0.1",ntohs(a.sin_port),"","");Core_ReplacePolicy(&rule,1,L"\0");
@@ -969,7 +976,9 @@ static void exitWhileBlockingChecks(){
     DWORD waited=WaitForSingleObject(pi.hProcess,30000),code=1;GetExitCodeProcess(pi.hProcess,&code);if(waited)TerminateProcess(pi.hProcess,1);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
     require(!waited&&code==0,"ending the service while the core still blocks must not be a crash");
 }
+#include "VpnChecks.h"
 int main(int argc,char** argv){
+    if(argc>2&&!strcmp(argv[1],"--hold-udp"))return holdFixture(argv);
     if(argc>1&&!strcmp(argv[1],"--exit-while-blocking")){SetErrorMode(SEM_NOGPFAULTERRORBOX);_set_abort_behavior(0,_CALL_REPORTFAULT|_WRITE_ABORT_MSG);captureThread=std::thread([]{Sleep(INFINITE);});retryThread=std::thread([]{Sleep(INFINITE);});return 0;}
     if(argc>2&&!strncmp(argv[1],"--relay",7))return relayFixture(argc,argv);
     try{
@@ -981,8 +990,8 @@ int main(int argc,char** argv){
         WSADATA ws;WSAStartup(MAKEWORD(2,2),&ws);listenPort=18000;
         uint32_t pid=parentPid();uint64_t birth=created(pid);require(pid&&birth,"live parent identity required");
         auto relayChecks=[&]{appIdChecks();acceptChecks();relayPortChecks(pid,birth);stopDrainChecks();resetChecks(pid,birth);ownershipChecks();pumpChecks();tcpWorkerChecks(pid,birth);udpRelayChecks(pid,birth);reapChecks();proxyAddressChecks();boundCacheChecks(pid,birth);};
-        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else if(!strcmp(argv[2],"FILTER"))captureFilterChecks(dll);else if(!strcmp(argv[2],"LEFTOVER"))leftoverCopyChecks();else if(!strcmp(argv[2],"LAUNCHER"))launcherRelayChecks();else if(!strcmp(argv[2],"EXIT"))exitWhileBlockingChecks();else throw std::runtime_error("Unknown check");}
-        else {captureFilterChecks(dll);errorAnswerChecks(pid,birth);exitWhileBlockingChecks();launcherRelayChecks();localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);leftoverCopyChecks();retryChecks();relayChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
+        if(argc>2){if(!strcmp(argv[2],"R6"))r6Checks(parentPid(),created(parentPid()));else if(!strcmp(argv[2],"R4"))r4Checks();else if(!strcmp(argv[2],"R5"))r5Checks();else if(!strcmp(argv[2],"R3"))r3Checks(pid,birth);else if(!strcmp(argv[2],"P0-5"))p05Checks();else if(!strcmp(argv[2],"P0-6"))p06Checks(pid,birth);else if(!strcmp(argv[2],"P0-4"))p04Checks();else if(!strcmp(argv[2],"P0-1"))p01Checks(pid,birth);else if(!strcmp(argv[2],"RELAY"))relayChecks();else if(!strcmp(argv[2],"FILTER"))captureFilterChecks(dll);else if(!strcmp(argv[2],"LEFTOVER"))leftoverCopyChecks();else if(!strcmp(argv[2],"LAUNCHER"))launcherRelayChecks();else if(!strcmp(argv[2],"EXIT"))exitWhileBlockingChecks();else if(!strcmp(argv[2],"VPN"))vpnChecks();else throw std::runtime_error("Unknown check");}
+        else {captureFilterChecks(dll);errorAnswerChecks(pid,birth);exitWhileBlockingChecks();launcherRelayChecks();localSandboxChecks(pid,birth);r6Checks(parentPid(),created(parentPid()));r4Checks();r8Checks();r5Checks();r3Checks(pid,birth);p01Checks(pid,birth);p04Checks();p05Checks();p06Checks(pid,birth);batchLoopChecks();sendFailureChecks();policyChecks(pid,birth);concurrentActivityChecks();socketReuseChecks();followedTreeChecks(pid,birth);leftoverCopyChecks();retryChecks();relayChecks();vpnChecks();reportBenchmark();shutdownChecks();reset();telemetryChecks();}
         printf("PASS: %u packet-path assertions; no capture handle opened.\n",checks);WSACleanup();return 0;
     }catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

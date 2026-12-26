@@ -30,10 +30,27 @@ public sealed class ProcessLineage
     public long? RecordingSince
     { get => Interlocked.Read(ref recordingSince) is > 0 and var since ? since : null; set => Interlocked.Exchange(ref recordingSince, value ?? 0); }
 
+    private bool paused, resumeRecording;
+    /// <summary>Recording a start asks the new program and its starter who they are. While nothing can need the answer (VPN
+    /// mode) no program is asked; programs started meanwhile are then judged by their parent like those before the service.</summary>
+    public bool Paused
+    {
+        get { lock (gate) return paused; }
+        set {
+            lock (gate) {
+                if (paused == value) return;
+                paused = value;
+                if (value) { resumeRecording = RecordingSince is not null; RecordingSince = null; }
+                else if (resumeRecording) RecordingSince = DateTime.UtcNow.ToFileTimeUtc();
+            }
+        }
+    }
+
     /// <param name="recordedImage">File name from the start event; a short-lived program can no longer be asked.</param>
     public void Record(ProcessIdentity child, string recordedImage, params int[] starterPids)
     {
         lock (gate) {
+            if (paused) return;
             var known = starterPids.Where(pid => pid > 4 && pid != child.Pid).Distinct().Select(pid => Starter(pid, child)).OfType<ProcessIdentity>().ToArray();
             string path = image(child.Pid);
             if (Path.GetFileName(recordedImage.Length > 0 ? recordedImage : path).Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)) foreach (var by in known) asked[by] = child.CreatedFileTime;

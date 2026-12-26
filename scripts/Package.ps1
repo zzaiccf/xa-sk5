@@ -9,6 +9,7 @@ try {
     $selfContained = if ($FrameworkDependent) { 'false' } else { 'true' }
     & "$PSScriptRoot/Prepare-Payload.ps1" -PayloadDirectory $payload
     foreach ($name in @('WinDivert.dll','WinDivert64.sys')) { if (!(Test-Path -LiteralPath (Join-Path $payload $name))) { throw "Release requires the signed official driver pair: $name" } }
+    if ((Test-Path -LiteralPath (Join-Path $payload 'wintun.dll')) -and !(Test-Path -LiteralPath (Join-Path $payload 'licenses/Wintun-LICENSE.txt'))) { throw 'wintun.dll may only be distributed with its licence: put LICENSE.txt of the official wintun-0.14.1.zip into third_party/wintun-0.14.1.' }
     & (Join-Path $payload 'WindowSocks.Tools.exe') verify-release $payload $version
     if ($LASTEXITCODE) { throw 'Release version or payload integrity verification failed.' }
     New-Item -ItemType Directory -Path $release -Force | Out-Null

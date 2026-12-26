@@ -4,6 +4,8 @@
   <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0"><Border Style="{StaticResource Card}" Padding="22"><StackPanel>
    <TextBlock Text="節點" Style="{StaticResource FieldLabel}"/>
    <ComboBox x:Name="Proxy" AutomationProperties.Name="全局代理節點" SelectedValuePath="Id" HorizontalContentAlignment="Stretch" Margin="0,0,0,22" ItemContainerStyle="{StaticResource NodeOptionItem}"><ComboBox.ItemTemplate><DataTemplate><StackPanel Margin="0,4" ToolTip="{Binding Label}"><TextBlock FontSize="14" TextTrimming="CharacterEllipsis"><Run Text="{Binding PickerLabel, Mode=OneWay}" FontWeight="SemiBold"/><Run Text="{Binding UseNote, Mode=OneWay}" FontSize="12"/></TextBlock><TextBlock Foreground="{StaticResource Muted}" FontSize="12" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"><TextBlock.Text><MultiBinding StringFormat="{}實際 IP：{0} · 帳號／端口：{1} · 連入 IP：{2}"><Binding Path="ExitIp"/><Binding Path="AccountPort"/><Binding Path="EntryIp"/></MultiBinding></TextBlock.Text></TextBlock></StackPanel></DataTemplate></ComboBox.ItemTemplate></ComboBox>
+   <CheckBox x:Name="VpnMode" Content="VPN 模式（虛擬網卡）" ToolTipService.ShowOnDisabled="True"/>
+   <TextBlock x:Name="VpnNote" Text="像一般 VPN：電腦多一張看得到的「xa sk5」網卡，不攔截、也不打開其他程式。有視窗、沙盒或瀏覽器指定自己的線路時，會暫時改用原本的方式；切換時連線會中斷一次。開啟時 ping 會逾時。" FontSize="12" Foreground="{StaticResource Muted}" Margin="22,6,0,16" TextWrapping="Wrap"/>
    <CheckBox x:Name="BypassLan" Content="區域網路直連" IsChecked="True" ToolTip="保留 IPv4 區網探索、DHCP 與共享；DNS 53 埠仍經代理轉送。"/>
    <CheckBox x:Name="BypassRemoteControl" Content="其他遠端控制程式直連" IsChecked="True" Margin="0,16,0,0" ToolTipService.ShowOnDisabled="True"/>
    <CheckBox x:Name="BypassRdHost" Content="RDxaomaoHost 獨立使用本地網路" Margin="0,12,0,0" ToolTip="個別設定 Host 與安裝目錄內的輔助程式。指定窗口代理或封鎖規則仍優先。"/>

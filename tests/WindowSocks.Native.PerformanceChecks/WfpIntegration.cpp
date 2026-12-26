@@ -9,11 +9,13 @@
 #include <string>
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 #define API extern "C"
 #define XA_WFP_INTEGRATION
 static std::atomic<bool> active{true},captureFailed{false};
 static std::atomic<int> sandboxIdentityState{1}; // This fixture validates WFP, not Sandboxie.
+namespace vpn { static std::atomic<bool> running{false};static std::atomic<uint64_t> adapterLuid{0}; }
 #include "../../native/PersistentFirewall.h"
 static void require(bool ok,const char* text){if(!ok)throw std::runtime_error(text);}
 static bool connectTo(const wchar_t* ip,unsigned port){

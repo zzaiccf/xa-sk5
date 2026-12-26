@@ -66,6 +66,14 @@ public sealed class IdleEngineTests
     [InlineData(@"\??\C:\Other\WinDivert64.sys", @"C:\Program Files\WindowSocks\WinDivert64.sys", false)]
     public void DriverIsReleasedOnlyFromThisInstall(string image, string own, bool same) => Assert.Equal(same, WinDivertDriver.SameFile(image, own));
 
+    [Fact]
+    public void ADriverThatOthersUseStaysAndTheyAreNamed()
+    {
+        Assert.Null(WinDivertDriver.InUse([], _ => throw new InvalidOperationException()));
+        string Path(uint pid) => pid switch { 7 => @"\Device\HarddiskVolume3\Tools\Zeta.exe", 9 => "", _ => @"\Device\HarddiskVolume3\A\accelerator.exe" };
+        Assert.Equal("其他程式（accelerator.exe、PID 9、Zeta.exe）仍在使用 WinDivert，保留驅動。", WinDivertDriver.InUse([7, 8, 9, 10], Path));
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly string root = Path.Combine(Path.GetTempPath(), "xa-idle-engine-" + Guid.NewGuid());

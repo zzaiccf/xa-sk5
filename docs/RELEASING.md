@@ -4,7 +4,7 @@
 
 ## 發布
 
-Windows x64、PowerShell 7、.NET 10 SDK、Visual Studio C++ 工具與 Windows SDK。版本唯一來源為 `Directory.Build.props`，另更新 `release/notes-版本.txt`。全新產物目錄可避免沿用舊檔案。發布前需將官方 WinDivert 2.2.2 x64 的 WinDivert.dll／WinDivert64.sys 放入 third_party/WinDivert-2.2.2-A/x64；建置會重新核對驅動簽章，該二進位快取不納入原始碼。
+Windows x64、PowerShell 7、.NET 10 SDK、Visual Studio C++ 工具與 Windows SDK。版本唯一來源為 `Directory.Build.props`，另更新 `release/notes-版本.txt`。全新產物目錄可避免沿用舊檔案。發布前需將官方 WinDivert 2.2.2 x64 的 WinDivert.dll／WinDivert64.sys 放入 third_party/WinDivert-2.2.2-A/x64，並將官方 wintun-0.14.1.zip（https://www.wintun.net/）的 bin/amd64/wintun.dll 放入 third_party/wintun-0.14.1/amd64、LICENSE.txt 放入 third_party/wintun-0.14.1；建置會重新核對驅動簽章與 wintun.dll 雜湊，這些二進位快取不納入原始碼。
 
 ```powershell
 pwsh -File scripts/Build-Package.ps1 -PayloadDirectory artifacts/release-payload

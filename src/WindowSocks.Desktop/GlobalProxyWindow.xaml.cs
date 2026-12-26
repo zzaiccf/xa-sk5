@@ -24,6 +24,9 @@ public partial class GlobalProxyWindow : Window
         var nodes = profiles.Select(p => new ProxyNodeDisplay(p, probes?.FirstOrDefault(result => result.ProxyId == p.Id)) { Use = NodeUse.For(holders, p.Id, "Global", own) }).ToArray();
         Proxy.ItemsSource = nodes;
         Proxy.SelectedItem = nodes.FirstOrDefault(p => p.Id == settings.ProxyId && (p.Usable || settings.Enabled)) ?? nodes.FirstOrDefault(p => p.Usable);
+        VpnMode.IsChecked = settings.VpnMode; VpnMode.IsEnabled = settings.VpnMode || state?.SupportsVpnMode != false;
+        if (!VpnMode.IsEnabled) VpnMode.ToolTip = "目前的背景服務沒有 VPN 模式，請更新或重新安裝。";
+        if (state?.VpnBlocker is { Length: > 0 } blocker) VpnNote.Text = $"{blocker}，目前暫時使用原本的方式；不再需要時會自動回到 VPN 模式。";
         BypassLan.IsChecked = settings.BypassLan;
         BypassRemoteControl.IsChecked = settings.BypassRemoteControl;
         BypassRdHost.IsChecked = settings.RdHostDirect;
@@ -49,7 +52,7 @@ public partial class GlobalProxyWindow : Window
         if (p.Profile.ExpiresOn is { } day && day <= DateOnly.FromDateTime(DateTime.Today)) {
             Error.Text = $"此節點已於 {day:yyyy-MM-dd} 到期，請選擇有效節點。"; return;
         }
-        Settings = new() { Enabled = true, ProxyId = p.Id, BypassLan = BypassLan.IsChecked == true, BypassRemoteControl = BypassRemoteControl.IsChecked == true,
+        Settings = new() { Enabled = true, ProxyId = p.Id, VpnMode = VpnMode.IsChecked == true, BypassLan = BypassLan.IsChecked == true, BypassRemoteControl = BypassRemoteControl.IsChecked == true,
             BypassRdHost = BypassRdHost.IsChecked == true, RemoteControlExecutables = RemoteControlBypass.NormalizeCustom(remotePrograms.Select(program => program.Path)) };
         DialogResult = true;
     }

@@ -105,7 +105,8 @@ public sealed record GlobalProxyDisplay
             Foreground = "#B5473C", Background = "#FFF3F1", Border = "#F3CCC6"
         };
         return result with {
-            Title = "全局代理中", Hint = "其餘 IPv4 TCP／UDP 使用此節點；指定窗口規則優先。",
+            Title = "全局代理中", Hint = current.VpnActive ? "VPN 模式：所有程式經虛擬網卡「xa sk5」使用此節點，不攔截其他程式。"
+                : "其餘 IPv4 TCP／UDP 使用此節點；指定窗口規則優先。" + (current.VpnBlocker.Length > 0 ? $"VPN 模式暫停：{current.VpnBlocker}。" : ""),
             Foreground = "#218552", Background = "#EDF8F1", Border = "#BFE3CD"
         };
     }

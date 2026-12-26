@@ -4,6 +4,7 @@ artifacts/
 .vs/
 third_party/*.zip
 third_party/WinDivert-2.2.2-A/
+third_party/wintun-0.14.1/
 *.user
 *.log
 *.pfx

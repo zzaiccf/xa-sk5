@@ -118,6 +118,7 @@ struct Flow {
     // Traffic is counted there, so a launcher's children never vanish from the binding's totals when they exit.
     uint32_t ownerPid=0;uint64_t ownerBirth=0;
     bool relayed=false; // opened by a launcher for a game: follows the owner's rule, not the launcher's
+    bool tunnel=false;uint32_t seen=0,syn=0; // VPN mode: came from the adapter; who Windows named for its socket; its first segment
     std::atomic<SOCKET> client{INVALID_SOCKET}, upstream{INVALID_SOCKET}, datagram{INVALID_SOCKET};
     std::atomic<bool> alive{true}, connected{false}; std::atomic<uint64_t> last{0},closedAt{0};
     std::atomic<uint64_t> sent{0},received{0};
@@ -153,7 +154,7 @@ static void trace(const Flow& f,uint32_t stage,uint32_t error) {
     if((stage==ClientEof||stage==UpstreamEof)&&!f.alive)return; // A local policy/socket close is not an upstream EOF.
     FILETIME now;GetSystemTimeAsFileTime(&now);uint64_t at=((uint64_t)now.dwHighDateTime<<32)|now.dwLowDateTime;
     std::lock_guard lk(eventMutex);
-    events.push_back({++nextEvent,f.id,at,f.rule.created,f.sent.load(),f.received.load(),f.rule.pid,f.rule.proxy,
+    events.push_back({++nextEvent,f.id,at,f.rule.created,f.sent.load(),f.received.load(),f.tunnel?f.seen:f.rule.pid,f.rule.proxy,
         f.key.src,f.key.dst,f.key.sp,f.key.dp,f.key.protocol,stage,error,f.ownerPid});
     while(events.size()>1024)events.pop_front();
 }
@@ -211,6 +212,7 @@ static decltype(&WinDivertHelperCalcChecksums) wdChecksums;
 static decltype(&WinDivertShutdown) wdShutdown;
 static std::atomic<uint32_t> lastError{0};
 static std::atomic<bool> captureFailed{false};
+#include "VpnNetwork.h"
 #include "PersistentFirewall.h"
 static void markCaptureFailed(){captureFailed=true;DWORD error=sandboxFirewall::withdraw();if(error)lastError=error;}
 struct PacketMetrics {
@@ -552,6 +554,10 @@ static bool gameStillUses(const Flow& f) {
 }
 static bool stillBound(const Flow& f) {
     if(f.gatewayInterface)return gatewayStillBound(f);
+    if(f.tunnel){ // no program decides here, only the node of the global proxy
+        if(!vpn::running)return false;if(!f.rule.proxy)return true;
+        std::shared_lock lk(stateMutex);return globalState==1&&globalProxy==f.rule.proxy&&profiles.find(globalProxy)!=profiles.end();
+    }
     uint64_t birth=created(f.rule.pid);if(!birth||birth!=f.rule.created)return false;
     if(f.relayed)return gameStillUses(f);
     RouteRule r{};if(policyAction(f.rule.pid,birth,false,r,f.key.sp)!=1||r.proxy!=f.rule.proxy)return false;
@@ -579,7 +585,7 @@ static void closeGoneUdpSockets() {
     {std::lock_guard lk(flowMutex);for(auto& [key,f]:flows)if(key.protocol==17&&f->alive&&!f->gatewayInterface)snapshot.push_back(f);}
     for(auto& f:snapshot){const auto& key=f->key;
         bool found=false;for(DWORD i=0;i<table->dwNumEntries;i++){auto&r=table->table[i];
-            if(r.dwOwningPid==f->rule.pid&&ntohs((u_short)r.dwLocalPort)==key.sp&&(!r.dwLocalAddr||r.dwLocalAddr==key.src)&&
+            if((f->tunnel||r.dwOwningPid==f->rule.pid)&&ntohs((u_short)r.dwLocalPort)==key.sp&&(!r.dwLocalAddr||r.dwLocalAddr==key.src)&&
                 (!f->socketCreated||(uint64_t)r.liCreateTimestamp.QuadPart==f->socketCreated)){found=true;break;}
         }
         if(!found)f->close(SocketGone);
@@ -736,18 +742,21 @@ static bool inject(std::span<uint8_t> p,WINDIVERT_ADDRESS address,bool modified=
 // IPv4 TCP RST from the original remote endpoint to the local application, answering one of
 // the application's outbound segments (RFC 793 reset generation). Used only where the packet is
 // already being dropped fail-closed: nothing reaches the network, the app just stops waiting.
-static bool resetLocalTcp(std::span<const uint8_t> p,WINDIVERT_ADDRESS addr) {
+static bool buildReset(std::span<const uint8_t> p,std::array<uint8_t,40>& r) {
     if(p.size()<40||(p[0]>>4)!=4||p[9]!=6)return false;
     const size_t ip=(p[0]&15)*4,total=(std::min)((size_t)be16(p.data()+2),p.size());
     if(ip<20||ip+20>total)return false;
     const uint8_t flags=p[ip+13];const size_t header=(size_t)(p[ip+12]>>4)*4;
     if((flags&4)||header<20||ip+header>total)return false; // never answer a reset
     const uint32_t payload=(uint32_t)(total-ip-header),seq=ntohl(word(p.data()+ip+4)),ack=ntohl(word(p.data()+ip+8));
-    std::array<uint8_t,40> r{};r[0]=0x45;put16(r.data()+2,40);r[8]=64;r[9]=6;
+    r={};r[0]=0x45;put16(r.data()+2,40);r[8]=64;r[9]=6;
     memcpy(r.data()+12,p.data()+16,4);memcpy(r.data()+16,p.data()+12,4);
     memcpy(r.data()+20,p.data()+ip+2,2);memcpy(r.data()+22,p.data()+ip,2);
     const bool acked=(flags&0x10)!=0;const uint32_t rseq=htonl(acked?ack:0),rack=htonl(seq+payload+((flags&2)?1:0)+((flags&1)?1:0));
-    memcpy(r.data()+24,&rseq,4);memcpy(r.data()+28,&rack,4);r[32]=0x50;r[33]=acked?0x04:0x14;
+    memcpy(r.data()+24,&rseq,4);memcpy(r.data()+28,&rack,4);r[32]=0x50;r[33]=acked?0x04:0x14;return true;
+}
+static bool resetLocalTcp(std::span<const uint8_t> p,WINDIVERT_ADDRESS addr) {
+    std::array<uint8_t,40> r{};if(!buildReset(p,r))return false;
     addr.Outbound=0;addr.Loopback=0;addr.Impostor=0;
     if(!inject(r,addr))return false;
     ++packetMetrics.resets;return true;
@@ -774,7 +783,7 @@ static SOCKET openLocal(uint32_t destination,uint16_t port,bool udp=false) {
     SOCKET s=socket(AF_INET,udp?SOCK_DGRAM:SOCK_STREAM,udp?IPPROTO_UDP:IPPROTO_TCP);if(s==INVALID_SOCKET)return s;
     if(!udp)tcpOptions(s,handshakeTimeoutMs); // bounded only until the relay starts
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=destination;addr.sin_port=htons(port);
-    if(!destination||(udp?connect(s,(sockaddr*)&addr,sizeof(addr)):connect_with_timeout(s,(sockaddr*)&addr,sizeof(addr),dialTimeoutMs))){int error=WSAGetLastError();closesocket(s);WSASetLastError(error);return INVALID_SOCKET;}return s;
+    if(!destination||!vpn::bindOutside(s,destination)||(udp?connect(s,(sockaddr*)&addr,sizeof(addr)):connect_with_timeout(s,(sockaddr*)&addr,sizeof(addr),dialTimeoutMs))){int error=WSAGetLastError();closesocket(s);WSASetLastError(error);return INVALID_SOCKET;}return s;
 }
 // Proxy host names are resolved at most every five minutes. A failed refresh keeps the last good
 // address, so a resolver blip cannot fail every new flow. Numeric hosts never touch DNS.
@@ -807,9 +816,11 @@ static uint32_t dnsResolver(unsigned index){return index%2?inet_addr("8.8.8.8"):
 static std::atomic<unsigned> preferredDns{0};
 static uint32_t alternateDns(uint32_t resolver){return resolver==dnsResolver(0)?dnsResolver(1):dnsResolver(0);}
 static bool dnsResolverAddress(uint32_t address){return address==dnsResolver(0)||address==dnsResolver(1);}
-static bool localGatewayFlow(const Flow& f){return f.gatewayInterface&&f.rule.proxy==0;}
+// Leaves without the node: a virtual machine set to the local network, a remote-control program in VPN mode.
+static bool localGatewayFlow(const Flow& f){return (f.gatewayInterface||f.tunnel)&&f.rule.proxy==0;}
 static uint32_t relayDestination(const Flow& f) {
     if(!localGatewayFlow(f))return f.key.dp==53?dnsResolver(preferredDns.load()):f.key.dst;
+    if(f.tunnel){const uint32_t server=f.key.dp==53?vpn::outsideResolver():f.key.dst;return server?server:dnsResolver(0);}
     if(f.key.dp!=53||f.key.dst!=f.gatewayHost)return f.key.dst;
     // DHCP advertises the dedicated gateway as DNS. Local routes use the host's IPv4 resolver.
     ULONG size=0;GetNetworkParams(nullptr,&size);if(!size||size>65536)return inet_addr("1.1.1.1");std::vector<uint8_t> data(size);
@@ -840,9 +851,38 @@ static void enqueueDatagram(Flow& f,const uint8_t* begin,const uint8_t* end,uint
 struct TrafficBatch {
     Flow& f;uint64_t sent=0,received=0,flushed=GetTickCount64();
     void add(uint64_t up,uint64_t down){sent+=up;received+=down;if(elapsedSince(GetTickCount64(),flushed)>=250)flush();}
-    void flush(){if(sent||received)count(f.ownerPid?f.ownerPid:f.rule.pid,sent,received,0,f.ownerPid?f.ownerBirth:f.rule.created);sent=received=0;flushed=GetTickCount64();}
+    void flush(){if((sent||received)&&!f.tunnel)count(f.ownerPid?f.ownerPid:f.rule.pid,sent,received,0,f.ownerPid?f.ownerBirth:f.rule.created);sent=received=0;flushed=GetTickCount64();}
     ~TrafficBatch(){flush();}
 };
+static bool deliverDatagram(Flow& f,const uint8_t* payload,size_t length); // to the program, from the server it asked
+// In VPN mode every name of the computer is looked up through the node, and some lines carry no datagrams to port 53.
+static std::atomic<uint64_t> tcpDnsUntil{0};
+constexpr uint64_t tcpDnsMs=600000;
+static bool dnsOverTcp(const PROXY_CONFIG& cfg,const std::vector<uint8_t>& query,std::vector<uint8_t>& answer) {
+    if(query.size()<12||query.size()>4096)return false;
+    for(unsigned i=0;i<2&&active;i++) {
+        const SOCKET s=dial(cfg);if(s==INVALID_SOCKET)return false;const unsigned resolver=preferredDns.load()+i;bool ok=false;
+        if(!socks5_connect(s,dnsResolver(resolver),53,&cfg)) {
+            std::vector<uint8_t> message(2+query.size());put16(message.data(),(uint16_t)query.size());memcpy(message.data()+2,query.data(),query.size());uint8_t size[2]{};
+            if(send_all(s,(const char*)message.data(),(int)message.size())==(int)message.size()&&recv_n(s,(char*)size,2)==2&&be16(size)>=12){
+                answer.resize(be16(size));ok=recv_n(s,(char*)answer.data(),(int)answer.size())==(int)answer.size()&&!memcmp(answer.data(),query.data(),2);}
+        }
+        // Datagrams are tried again after a while, however many names are asked: what lost them may have been an outage.
+        closesocket(s);if(ok){const uint64_t now=GetTickCount64();if(now>=tcpDnsUntil.load())tcpDnsUntil=now+tcpDnsMs;preferredDns=resolver%2;++vpn::dnsOverTcpAnswers;return true;}
+    }
+    return false;
+}
+static void dnsTcpFlow(std::shared_ptr<Flow> f,const PROXY_CONFIG& cfg) {
+    f->connected=true;trace(*f,Connected);
+    while(active&&f->alive&&stillBoundCached(*f)) {
+        ResetEvent(f->wake);std::deque<std::vector<uint8_t>> pending;{std::lock_guard lk(f->queueMutex);pending.swap(f->queue);}
+        for(const auto& query:pending){std::vector<uint8_t> answer;f->sent+=query.size();
+            if(dnsOverTcp(cfg,query,answer)){f->heard=f->last=GetTickCount64();if(deliverDatagram(*f,answer.data(),answer.size()))f->received+=answer.size();}}
+        if(elapsedSince(GetTickCount64(),f->last.load())>=(f->received.load()?dnsAnsweredLingerMs:dnsUnansweredIdleMs)){f->close(IdleExpired);return;}
+        WaitForSingleObject(f->wake,200);
+    }
+    f->close(active?PolicyClosed:EngineStopped);
+}
 static void udpWorker(std::shared_ptr<Flow> f) {
     // Release exited application sockets before requesting another association from the same proxy.
     closeGoneUdpSockets();if(!f->alive)return;
@@ -851,6 +891,7 @@ static void udpWorker(std::shared_ptr<Flow> f) {
     struct Owner{Flow& f;~Owner(){f.releaseSockets();}} owner{*f};
     if(events.udp==WSA_INVALID_EVENT||events.control==WSA_INVALID_EVENT){f->close(UdpFailed,WSAGetLastError());return;}
     const bool local=localGatewayFlow(*f),dnsFlow=f->key.dp==53,proxiedDns=dnsFlow&&!local;const auto cfg=config(f->rule.proxy);
+    const bool tcpDns=f->tunnel&&proxiedDns;if(tcpDns&&GetTickCount64()<tcpDnsUntil.load()){dnsTcpFlow(f,cfg);return;}
     uint32_t destination=relayDestination(*f),stage=0,error=0;
     SOCKET control=INVALID_SOCKET,udp=INVALID_SOCKET;
     // Sockets are event-driven (non-blocking): the worker waits on datagrams, the control
@@ -870,12 +911,15 @@ static void udpWorker(std::shared_ptr<Flow> f) {
         udp=local?openLocal(destination,f->key.dp,true):socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
         if(udp==INVALID_SOCKET){stage=UdpFailed;error=WSAGetLastError();return false;}
         if(!f->adopt(f->datagram,udp)){stage=Closed;return false;}
-        if(!local&&connect(udp,(sockaddr*)&relay,sizeof(relay))){stage=UdpFailed;error=WSAGetLastError();return false;}
+        if(!local&&(!vpn::bindOutside(udp,relay.sin_addr.s_addr)||connect(udp,(sockaddr*)&relay,sizeof(relay)))){stage=UdpFailed;error=WSAGetLastError();return false;}
         configure_udp_socket(udp,262144,1000);
         if(WSAEventSelect(udp,events.udp,FD_READ)){stage=UdpFailed;error=WSAGetLastError();return false;}
         stage=0;error=0;return true;
     };
-    if(!establish()){f->close(stage,error);return;}
+    if(!establish()){
+        if(tcpDns&&active&&f->alive){f->releaseSockets();dnsTcpFlow(f,cfg);return;}
+        f->close(stage,error);return;
+    }
     f->connected=true;if(!local)f->heard=GetTickCount64();trace(*f,Connected);
     // A lost control channel ends the proxy's association. Re-associate the same flow (a few times
     // per minute at most) so the application keeps its socket; give up and end the flow otherwise.
@@ -929,7 +973,7 @@ static void udpWorker(std::shared_ptr<Flow> f) {
         if(failed)break;
         HANDLE waits[3];DWORD handles=0;waits[handles++]=events.udp;if(!local)waits[handles++]=events.control;if(f->wake)waits[handles++]=f->wake;
         uint64_t timeout=f->wake?200:20;
-        for(const auto& query:queries)if(!query.retried)timeout=(std::min)(timeout,query.sentAt+1500>now?query.sentAt+1500-now:0);
+        for(const auto& query:queries)if(!query.retried||tcpDns)timeout=(std::min)(timeout,query.sentAt+1500>now?query.sentAt+1500-now:0);
         if(WSAWaitForMultipleEvents(handles,waits,FALSE,(DWORD)timeout,FALSE)==WSA_WAIT_FAILED){reason=SelectFailed;error=WSAGetLastError();break;}
         if(!local) {
             WSANETWORKEVENTS happened{};bool lost=WSAEnumNetworkEvents(control,events.control,&happened)!=0||(happened.lNetworkEvents&FD_CLOSE);
@@ -960,12 +1004,7 @@ static void udpWorker(std::shared_ptr<Flow> f) {
                 queries.erase(std::remove_if(queries.begin(),queries.end(),[&](const PendingQuery& q){return q.id==id;}),queries.end());
                 preferredDns=source==dnsResolver(1)?1u:0u;
             }
-            std::vector<uint8_t> response(28+payloadLength);response[0]=0x45;put16(response.data()+2,(uint16_t)response.size());response[8]=64;response[9]=17;
-            memcpy(response.data()+12,&f->key.dst,4);memcpy(response.data()+16,&f->key.src,4);
-            put16(response.data()+20,f->key.dp);put16(response.data()+22,f->key.sp);put16(response.data()+24,(uint16_t)(8+payloadLength));memcpy(response.data()+28,data.data()+header,payloadLength);
-            auto addr=f->address;addr.Outbound=f->gatewayInterface?1:0;addr.Loopback=0;addr.Impostor=0;
-            if(f->gatewayInterface){addr.Layer=WINDIVERT_LAYER_NETWORK;addr.Network.IfIdx=f->gatewayInterface;addr.Network.SubIfIdx=0;}
-            if(stillBoundCached(*f)&&inject(response,addr)){f->received+=payloadLength;traffic.add(0,payloadLength);}
+            if(stillBoundCached(*f)&&deliverDatagram(*f,data.data()+header,(size_t)payloadLength)){f->received+=payloadLength;traffic.add(0,payloadLength);}
         }
         if(failed)break;
         // Resolver fallback: an unanswered query is re-sent once through the other public resolver.
@@ -976,11 +1015,31 @@ static void udpWorker(std::shared_ptr<Flow> f) {
                 query.retried=true;query.sentAt=at;
                 const int sendError=transmit(query.payload,destination);if(!sendError){f->sent+=query.payload.size();traffic.add(query.payload.size(),0);}
             }
+            // Neither resolver answered a datagram: the same question over a connection.
+            if(tcpDns)for(auto query=queries.begin();query!=queries.end();) {
+                if(!query->retried||elapsedSince(GetTickCount64(),query->sentAt)<1500){++query;continue;}
+                std::vector<uint8_t> answer;const bool answered=dnsOverTcp(cfg,query->payload,answer);query=queries.erase(query);
+                if(answered){f->heard=f->last=GetTickCount64();if(deliverDatagram(*f,answer.data(),answer.size()))f->received+=answer.size();}
+            }
         }
     }
     f->close(reason,error);
 }
 #include "TcpRelay.h"
+// A server that finishes last leaves bytes and the end of the connection in Windows' buffer when the pump is done. They
+// reach the program only while the flow translates them, so it stays until the program has confirmed everything.
+static void drainClient(Flow& f,SOCKET accepted) {
+    uint64_t moved=GetTickCount64(),confirmed=0;
+    for(DWORD wait=0;active&&f.alive&&stillBoundCached(f);) {
+        TCP_INFO_v0 info{};DWORD version=0,bytes=0;
+        if(WSAIoctl(accepted,SIO_TCP_INFO,&version,sizeof(version),&info,sizeof(info),&bytes,nullptr,nullptr))return; // the connection is gone
+        if(info.State==TCPSTATE_CLOSED||info.State==TCPSTATE_TIME_WAIT)return;
+        const uint64_t now=GetTickCount64(),done=info.BytesOut-(std::min<uint64_t>)(info.BytesOut,info.BytesInFlight);
+        if(done!=confirmed){confirmed=done;moved=now;}else if(elapsedSince(now,moved)>=relayStallLimitMs.load(std::memory_order_relaxed))return;
+        f.last=now;Sleep(wait);if(wait<20)++wait;
+    }
+}
+constexpr uint32_t lineReply=0x50000; // event error: this | RFC 1928 REP, clear of every Windows error code
 static void tcpWorker(std::shared_ptr<Flow> f,SOCKET accepted) {
     struct Owner{Flow& f;bool abortive=true;~Owner(){f.releaseSockets(abortive);}} owner{*f};
     const bool local=localGatewayFlow(*f);const auto cfg=config(f->rule.proxy);uint32_t destination=relayDestination(*f);
@@ -993,9 +1052,11 @@ static void tcpWorker(std::shared_ptr<Flow> f,SOCKET accepted) {
         remote=local?openLocal(destination,f->key.dp):dial(cfg);
         if(remote==INVALID_SOCKET){stage=DialFailed;error=WSAGetLastError();continue;}
         if(!f->adopt(f->upstream,remote)){stage=Closed;error=0;break;}
-        WSASetLastError(0);
-        if(local||!socks5_connect(remote,destination,f->key.dp,&cfg)){stage=0;error=0;break;}
-        stage=SocksFailed;error=WSAGetLastError();
+        WSASetLastError(0);int reply=-1;
+        if(local||!socks5_connect_reply(remote,destination,f->key.dp,&cfg,&reply)){stage=0;error=0;break;}
+        // The line's own answer tells a refusal from a server it cannot reach; Windows knows neither.
+        error=WSAGetLastError();if(reply>=0)error=lineReply|(uint32_t)reply;
+        stage=SocksFailed;
     }
     if(!stage&&!local)f->heard=GetTickCount64();
     if(!stage&&!stillBound(*f))stage=PolicyClosed;
@@ -1006,6 +1067,7 @@ static void tcpWorker(std::shared_ptr<Flow> f,SOCKET accepted) {
     // truncated stream as complete. Keep the alias briefly so FIN/RST still reverse-translate.
     owner.abortive=reason!=Closed;
     if(owner.abortive)f->release(f->client,true);
+    else {f->release(f->upstream);drainClient(*f,accepted);}
     f->close(reason,error);
 }
 // Actual common relay pump, exercised with loopback socket pairs without loading WinDivert.
@@ -1042,7 +1104,7 @@ static void acceptLoop() {
         }
         u_long blocking=0;ioctlsocket(s,FIONBIO,&blocking);
         std::shared_ptr<Flow> f;
-        {std::lock_guard lk(flowMutex);auto it=aliases.find(ntohs(peer.sin_port));if(it!=aliases.end()&&(it->second->gatewayInterface?it->second->key.src:it->second->key.dst)==peer.sin_addr.s_addr)f=it->second;}
+        {std::lock_guard lk(flowMutex);auto it=aliases.find(ntohs(peer.sin_port));if(it!=aliases.end()&&(it->second->tunnel?vpn::peer.load():it->second->gatewayInterface?it->second->key.src:it->second->key.dst)==peer.sin_addr.s_addr)f=it->second;}
         if(!f||!f->alive||!f->claim(f->client,s)){resetClose(s);continue;}
         if(!spawn([f,s](){tcpWorker(f,s);})){rareEvent(spawnFailureLogged,"spawn-failed");f->release(f->client,true);f->close(DialFailed,ERROR_NOT_ENOUGH_MEMORY);}
     }
@@ -1056,10 +1118,10 @@ static bool startAcceptThread() { // lifecycleMutex is held
 // usual 240 s afterwards, so their packets are never mistaken for the service's direct traffic.
 static bool replaceListener() { // lifecycleMutex is held, no accept loop is running
     SOCKET next=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(next==INVALID_SOCKET){lastError=WSAGetLastError();return false;}
-    sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=INADDR_ANY;int size=sizeof(local);u_long nonblocking=1;
+    sockaddr_in local{};local.sin_family=AF_INET;local.sin_addr.s_addr=vpn::running?vpn::address.load():INADDR_ANY;int size=sizeof(local);u_long nonblocking=1;
     if(bind(next,(sockaddr*)&local,sizeof(local))||listen(next,SOMAXCONN)||ioctlsocket(next,FIONBIO,&nonblocking)||getsockname(next,(sockaddr*)&local,&size)){lastError=WSAGetLastError();closesocket(next);return false;}
     {std::lock_guard lk(listenerPortMutex);if(const uint16_t old=listenPort)retiredListenerPorts[old]=GetTickCount64();}
-    listener=next;sandboxFirewall::guardRelay(ntohs(local.sin_port));listenPort=ntohs(local.sin_port);lifecycleEvent("listener-replaced");return true;
+    listener=next;if(!vpn::running)sandboxFirewall::guardRelay(ntohs(local.sin_port));listenPort=ntohs(local.sin_port);lifecycleEvent("listener-replaced");return true;
 }
 // Restart a failed accept loop; established relays are unaffected.
 static bool restartAccept() { // lifecycleMutex is held
@@ -1316,10 +1378,18 @@ static void retryLoop() {
         }
     }
 }
+// Also a connection that no program owns any more.
+static bool connectionOnPort(uint16_t port) {
+    DWORD size=0;std::vector<uint8_t> data;DWORD rc=ERROR_INSUFFICIENT_BUFFER;
+    for(int i=0;i<3&&rc==ERROR_INSUFFICIENT_BUFFER;i++){if(size)size+=4096;data.resize(size);rc=GetExtendedTcpTable(size?data.data():nullptr,&size,FALSE,AF_INET,TCP_TABLE_OWNER_PID_ALL,0);}
+    if(rc!=NO_ERROR||data.empty())return true;const auto* t=(const MIB_TCPTABLE_OWNER_PID*)data.data();
+    for(DWORD i=0;i<t->dwNumEntries;i++)if(ntohs((u_short)t->table[i].dwLocalPort)==port)return true;
+    return false;
+}
 static void pruneLoop() {
     while(active) {
         {std::unique_lock lk(retryMutex);if(retryWake.wait_for(lk,std::chrono::seconds(1),[]{return !active;}))break;}
-        if(active){prune();saveTelemetry();}
+        if(active){prune();saveTelemetry();sandboxFirewall::guardPrune(connectionOnPort);}
     }
 }
 static void captureLoop() {
@@ -1491,11 +1561,23 @@ static bool replaceCaptureHandle() { // lifecycleMutex is held, captureFailed is
     catch(...){markCaptureFailed();lastError=ERROR_NOT_ENOUGH_MEMORY;return false;} // Keep replacement intercepting.
     lifecycleEvent("capture-replaced");return true;
 }
+#include "VpnCapture.h"
+static bool deliverDatagram(Flow& f,const uint8_t* payload,size_t length) {
+    if(f.tunnel)return vpn::datagramToProgram(f.key.dst,f.key.dp,f.key.src,f.key.sp,payload,length);
+    std::vector<uint8_t> response(28+length);response[0]=0x45;put16(response.data()+2,(uint16_t)response.size());response[8]=64;response[9]=17;
+    memcpy(response.data()+12,&f.key.dst,4);memcpy(response.data()+16,&f.key.src,4);
+    put16(response.data()+20,f.key.dp);put16(response.data()+22,f.key.sp);put16(response.data()+24,(uint16_t)(8+length));memcpy(response.data()+28,payload,length);
+    auto addr=f.address;addr.Outbound=f.gatewayInterface?1:0;addr.Loopback=0;addr.Impostor=0;
+    if(f.gatewayInterface){addr.Layer=WINDIVERT_LAYER_NETWORK;addr.Network.IfIdx=f.gatewayInterface;addr.Network.SubIfIdx=0;}
+    return inject(response,addr);
+}
 // The service's recovery call. Capture and the accept loop recover independently: an accept or
 // listener problem never keeps a failed capture handle in place, and vice versa. A dead listener
 // is replaced, so success means Core_IsRunning is healthy again.
 API int Core_ReplaceCapture(){
     std::lock_guard lifecycle(lifecycleMutex);
+    // An adapter that is gone needs a new one with a new address for the listener: the service stops and starts again.
+    if(vpn::running)return active&&!captureFailed&&(!acceptFailed||restartAccept())?1:0;
     if(!active||!wdOpen||!wdClose||!wdShutdown){lastError=ERROR_INVALID_STATE;return 0;}
     bool healthy=true;
     if(captureFailed&&!replaceCaptureHandle())healthy=false;
@@ -1503,7 +1585,7 @@ API int Core_ReplaceCapture(){
     return healthy?1:0;
 }
 API int Core_Start(const wchar_t* libraryPath) {
-    std::lock_guard lifecycle(lifecycleMutex);if(active)return Core_IsRunning();
+    std::lock_guard lifecycle(lifecycleMutex);if(active)return !vpn::running&&Core_IsRunning();
     lastError=0;captureFailed=false;acceptFailed=false;stopping=false;if(!queryProcessInfo()){lastError=ERROR_PROC_NOT_FOUND;return 0;}
     WSADATA ws{};int startup=WSAStartup(MAKEWORD(2,2),&ws);if(startup){lastError=startup;return 0;}
     auto failed=[&](){if(listener!=INVALID_SOCKET){closesocket(listener);listener=INVALID_SOCKET;}if(driverLibrary){FreeLibrary(driverLibrary);driverLibrary=nullptr;}WSACleanup();return 0;};
@@ -1525,9 +1607,74 @@ API int Core_Start(const wchar_t* libraryPath) {
     auto safe=[](auto task,bool capture=false){return std::thread([task,capture](){try{task();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;if(capture)markCaptureFailed();}});};
     startTelemetry();active=true;captureThread=safe(captureLoop,true);startAcceptThread();pruneThread=safe(pruneLoop);retryThread=safe(retryLoop);lifecycleEvent("started");return 1;
 }
+// Which other programs have the packet driver open, as the driver itself lists them: its own way to ask, no program is
+// opened or searched. Stopping it under them would keep it from being opened again until the last of them has ended.
+// -1 when it cannot be told. A driver that is not loaded is not loaded for the question.
+API int Core_DriverUsers(const wchar_t* libraryPath,uint32_t* pids,uint32_t capacity) {
+    HMODULE library=LoadLibraryExW(libraryPath,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);if(!library)return -1;
+    const auto open=(decltype(wdOpen))GetProcAddress(library,"WinDivertOpen");const auto receive=(decltype(wdRecv))GetProcAddress(library,"WinDivertRecv");
+    const auto shutdown=(decltype(wdShutdown))GetProcAddress(library,"WinDivertShutdown");const auto close=(decltype(wdClose))GetProcAddress(library,"WinDivertClose");
+    std::vector<uint32_t> users;bool told=false;
+    if(open&&receive&&shutdown&&close) {
+        const HANDLE handle=open("true",WINDIVERT_LAYER_REFLECT,0,WINDIVERT_FLAG_SNIFF|WINDIVERT_FLAG_RECV_ONLY|WINDIVERT_FLAG_NO_INSTALL);
+        if(handle!=INVALID_HANDLE_VALUE) {
+            // The handles open now are queued first. With the queue ended at once, reading stops after them.
+            std::vector<uint8_t> data(65535);WINDIVERT_ADDRESS event{};UINT size=0;told=shutdown(handle,WINDIVERT_SHUTDOWN_RECV)!=0;
+            while(told&&receive(handle,data.data(),(UINT)data.size(),&size,&event))
+                if(event.Event==WINDIVERT_EVENT_REFLECT_OPEN&&event.Reflect.ProcessId!=GetCurrentProcessId()&&std::find(users.begin(),users.end(),event.Reflect.ProcessId)==users.end())users.push_back(event.Reflect.ProcessId);
+            close(handle);
+        }
+    }
+    FreeLibrary(library);if(!told)return -1;
+    for(uint32_t i=0;pids&&i<capacity&&i<users.size();i++)pids[i]=users[i];return (int)users.size();
+}
+// ---- VPN mode: instead of Core_Start, never next to it. WinDivert is not loaded. ----
+API int Core_VpnSupported(){return 1;}
+API int Core_VpnStart(const wchar_t* libraryPath) {
+    std::lock_guard lifecycle(lifecycleMutex);if(active)return vpn::running&&Core_IsRunning();
+    lastError=0;captureFailed=false;acceptFailed=false;stopping=false;
+    WSADATA ws{};if(const int startup=WSAStartup(MAKEWORD(2,2),&ws)){lastError=startup;return 0;}
+    if(!vpn::load(libraryPath)){WSACleanup();return 0;}
+    {std::lock_guard lk(vpn::routeMutex);vpn::removeLanRoutesLocked();} // of a run that was killed
+    vpn::running=true;startTelemetry();
+    if(!vpn::openAdapter()){
+        const uint32_t error=lastError;vpn::closeAdapter();if(listener!=INVALID_SOCKET){closesocket(listener);listener=INVALID_SOCKET;}
+        vpn::running=false;vpn::unload();WSACleanup();lastError=error?error:ERROR_GEN_FAILURE;return 0;}
+    {std::lock_guard lk(retryMutex);deferredPackets.clear();}
+    active=true;vpn::startThreads();startAcceptThread();
+    pruneThread=std::thread([](){try{pruneLoop();}catch(...){lastError=ERROR_UNHANDLED_EXCEPTION;}});lifecycleEvent("vpn-started");return 1;
+}
+// The last step of the start and the first of the end: from here programs use the adapter. The guard comes before it.
+API int Core_VpnRoute(int on,int lanDirect) {
+    std::lock_guard lifecycle(lifecycleMutex);if(!active||!vpn::running||(on&&captureFailed)){lastError=ERROR_INVALID_STATE;return 0;}
+    const bool changed=vpn::routed!=(on!=0);vpn::lanDirect=lanDirect!=0;
+    if(const DWORD rc=vpn::setRoutes(on!=0);rc!=NO_ERROR){lastError=rc;return 0;}
+    if(!changed)return 1;
+    vpn::flushResolverCache();lifecycleEvent(on?"vpn-routed":"vpn-unrouted");return 1;
+}
+API int Core_VpnRunning(){return vpn::running&&active?1:0;}
+// The interface a socket of this process has to use for a destination: 0 while Windows may choose, UINT32_MAX without any.
+API uint32_t Core_VpnInterfaceFor(uint32_t destination) {
+    if(!vpn::running||(ntohl(destination)>>24)==127)return 0;
+    const uint32_t index=vpn::outsideInterface(destination);return index?index:UINT32_MAX;
+}
+// Routes a killed run left on a real interface. The adapter and its own routes end with the process.
+API void Core_VpnCleanup(){if(vpn::running)return;std::lock_guard lk(vpn::routeMutex);vpn::removeLanRoutesLocked();}
+// The image Windows names for a process number, without opening the process.
+API int Core_ProgramPath(uint32_t pid,wchar_t* buffer,int capacity){if(!buffer||capacity<1)return 0;const auto path=vpn::programPath(pid);wcsncpy_s(buffer,capacity,path.c_str(),_TRUNCATE);return path.empty()?0:1;}
+API int Core_VpnMessages(wchar_t* buffer,int capacity) {
+    if(!buffer||capacity<1)return 0;std::wstring all;{std::lock_guard lk(vpn::messageMutex);for(const auto& m:vpn::messages)all+=m+L"\n";}
+    wcsncpy_s(buffer,capacity,all.c_str(),_TRUNCATE);return (int)all.size();
+}
+API int Core_VpnInspect(uint64_t* values,uint32_t capacity) {
+    if(!values||capacity<14)return 0;NET_LUID luid{};luid.Value=vpn::adapterLuid;NET_IFINDEX index=0;if(luid.Value)ConvertInterfaceLuidToIndex(&luid,&index);auto& m=vpn::metrics;
+    size_t direct;{std::lock_guard lk(vpn::directMutex);direct=vpn::directPorts.size();}
+    const uint64_t all[14]={vpn::running,vpn::routed,vpn::address,index,vpn::outsideInterface(inet_addr("1.1.1.1")),m.read,m.written,m.writeFailures,m.fragments,m.resets,m.held,m.direct,vpn::dnsOverTcpAnswers,direct};
+    memcpy(values,all,sizeof(all));return 14;
+}
 // The service may have to end while the core still blocks, when a sandbox cannot be closed. Windows has ended these
 // threads by then; destroying them as still running would turn that exit into a crash. Declared after all of them.
-struct ThreadsAtExit { ~ThreadsAtExit(){for(auto* t:{&captureThread,&acceptThread,&pruneThread,&retryThread,&gatewayForwardThread,&gatewayInboundThread})if(t->joinable())t->detach();} };
+struct ThreadsAtExit { ~ThreadsAtExit(){for(auto* t:{&captureThread,&acceptThread,&pruneThread,&retryThread,&gatewayForwardThread,&gatewayInboundThread,&vpn::networkThread})if(t->joinable())t->detach();} };
 static ThreadsAtExit threadsAtExit;
 API void Core_Stop() {
     if(DWORD error=sandboxFirewall::withdraw()){lastError=error;return;}
@@ -1538,20 +1685,22 @@ API void Core_Stop() {
     // application (or held and dropped) and never reach the real interface after RECV shutdown.
     // No new flow or worker is admitted meanwhile; host traffic keeps flowing.
     stopping=true;
+    if(vpn::running){vpn::setRoutes(false);vpn::closeDirectPorts();} // programs return to the real interface first; whether it lets them is the guard's business
     {std::lock_guard lk(flowMutex);for(auto& [k,f]:flows)f->close(EngineStopped);}
     lifecycleEvent("drain-relays");for(int i=0;workers&&i<500;i++)Sleep(10);
     active=false;
     {std::lock_guard lk(listenerPortMutex);if(const uint16_t port=listenPort)retiredListenerPorts[port]=GetTickCount64();}
     closesocket(listener);listener=INVALID_SOCKET;
     {std::lock_guard lk(flowMutex);for(auto& [k,f]:flows)f->close(EngineStopped);}
-    wdShutdown(divert,WINDIVERT_SHUTDOWN_RECV);
+    sandboxFirewall::guardWithdraw(); // normally cleared before; from here on nothing would hold direct packets
+    if(vpn::running)vpn::closeAdapter();else wdShutdown(divert,WINDIVERT_SHUTDOWN_RECV);
     retryWake.notify_all();
     lifecycleEvent("join-capture");if(captureThread.joinable())captureThread.join();lifecycleEvent("join-listener");if(acceptThread.joinable())acceptThread.join();
     if(pruneThread.joinable())pruneThread.join();if(retryThread.joinable())retryThread.join();
     saveTelemetry();telemetryPath.clear();
     {std::lock_guard lk(retryMutex);deferredPackets.clear();}
     while(workers)Sleep(10);
-    sandboxFirewall::guardWithdraw(); // normally cleared before; from here on nothing holds direct packets
+    if(vpn::running){vpn::running=false;vpn::unload();vpn::flushResolverCache();WSACleanup();stopping=false;lifecycleEvent("vpn-stopped");return;}
     {std::lock_guard lk(sendMutex);wdClose(divert);divert=INVALID_HANDLE_VALUE;}
     // Preserve closed tuple/alias quarantine across an in-process restart.
     if(driverLibrary){FreeLibrary(driverLibrary);driverLibrary=nullptr;}WSACleanup();
@@ -1560,7 +1709,12 @@ API void Core_Stop() {
 API int Core_Connect(SOCKET socket,const char* destination,uint16_t port,const char* user,const char* password) {
     if(!destination||!user||!password||strlen(user)>255||strlen(password)>255)return -1;
     PROXY_CONFIG cfg{};strcpy_s(cfg.username,user);strcpy_s(cfg.password,password);
-    int result=socks5_connect_domain(socket,destination,port,&cfg);SecureZeroMemory(&cfg,sizeof(cfg));return result;
+    // An address is asked for in the same form a relayed program uses, so that both get the same answer.
+    int reply=-1;in_addr address{};const bool literal=inet_pton(AF_INET,destination,&address)==1;WSASetLastError(0);
+    const int result=literal?socks5_connect_reply(socket,address.s_addr,port,&cfg,&reply):socks5_connect_domain_reply(socket,destination,port,&cfg,&reply);
+    const int error=WSAGetLastError();SecureZeroMemory(&cfg,sizeof(cfg));
+    // Positive: the line's RFC 1928 answer. -2: none in time. -1: closed, wrong credentials or an answer that makes no sense.
+    return !result?0:reply>0?reply:error==WSAETIMEDOUT?-2:-1;
 }
 API int Core_Associate(SOCKET socket,const char* user,const char* password,uint32_t* ip,uint16_t* port) {
     if(!user||!password||!ip||!port||strlen(user)>255||strlen(password)>255)return -1;

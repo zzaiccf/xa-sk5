@@ -78,9 +78,20 @@ internal static partial class Program
             dialog.Show(); picker.IsDropDownOpen = true; await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(picker.ItemContainerGenerator.ContainerFromIndex(0) is ComboBoxItem { IsEnabled: false }, "A node held by a sandbox can be chosen as the global one.");
             picker.IsDropDownOpen = false; SaveBulkImage(dialog, Path.Combine(output, "global-node-picker.png")); dialog.Close();
+            // VPN mode is a choice of the user; an older service cannot offer it, and a window with its own line pauses it.
+            var plain = occupied with { SandboxInstances = [], BrowserInstances = [], SupportsVpnMode = true };
+            dialog = new GlobalProxyWindow([browsing], new(), state: plain with { SupportsVpnMode = false });
+            Check(dialog.FindName("VpnMode") is CheckBox { IsEnabled: false, IsChecked: false, ToolTip: string old } && old.Contains("更新"), "An older service offers VPN mode or does not say why it is missing."); dialog.Close();
+            dialog = new GlobalProxyWindow([browsing], new(), state: plain) { ShowInTaskbar = false, Left = -5000, Top = -5000, WindowStartupLocation = WindowStartupLocation.Manual };
+            var vpn = (CheckBox)dialog.FindName("VpnMode"); var chosen = dialog;
+            Check(vpn is { IsEnabled: true, IsChecked: false } && ((TextBlock)dialog.FindName("VpnNote")).Text.Contains("不攔截"), "VPN mode is not offered, or it is on without being chosen.");
+            dialog.Loaded += (_, _) => dialog.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () => { vpn.IsChecked = true; SaveBulkImage(chosen, Path.Combine(output, "global-vpn-mode.png")); ((Button)chosen.FindName("EnableGlobalButton")).RaiseEvent(new(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); });
+            Check(dialog.ShowDialog() == true && dialog.Settings is { VpnMode: true, Enabled: true, BypassRemoteControl: true }, "The chosen VPN mode is not part of the saved settings.");
+            dialog = new GlobalProxyWindow([browsing], new() { Enabled = true, VpnMode = true, ProxyId = browsing.Id }, state: plain with { VpnBlocker = "「遊戲 A」有自己的線路" });
+            Check(dialog.FindName("VpnMode") is CheckBox { IsChecked: true } && ((TextBlock)dialog.FindName("VpnNote")).Text is var note && note.Contains("遊戲 A") && note.Contains("自動回到"), "The window does not say why VPN mode is paused."); dialog.Close();
             File.WriteAllText(Path.Combine(output, "summary.json"), System.Text.Json.JsonSerializer.Serialize(new {
                 version = AppReleasePackage.CurrentVersion, passed = true, perSecondRpcCalls = durationRpcCalls, expiryAlerts = alerts.Count,
-                checks = new[] { "service timestamp with days", "one-second ticks without RPC", "minimum window layout", "interruption and restoration", "offline state", "legacy service", "expiry banner and notification deduplication", "independent host checkbox" },
+                checks = new[] { "service timestamp with days", "one-second ticks without RPC", "minimum window layout", "interruption and restoration", "offline state", "legacy service", "expiry banner and notification deduplication", "independent host checkbox", "VPN mode choice, reason for a pause, older service" },
                 scope = "Isolated WPF with synthetic backend. No live proxy or service changes."
             }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
             Console.WriteLine("Global duration WPF verification passed: " + output);

@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using WindowSocks.Core;
 using Xunit;
 namespace WindowSocks.Tests;
@@ -34,6 +36,20 @@ public sealed class P0UpdateRegressionTests
         string root=Path.Combine(Path.GetTempPath(),"xa-p0-helper-"+Guid.NewGuid());Directory.CreateDirectory(root);
         try {Assert.Throws<IOException>(()=>ProtectedUpdateRunner.RequireProtected(root));}
         finally{Directory.Delete(root,true);}
+    }
+    // 0.1.31–0.1.52 granted WriteData only: "Access to the path …\ready is denied", so no update started without elevation.
+    [Fact] public void TheUpdateWindowCanReportWithoutElevation()
+    {
+        string root=Path.Combine(Path.GetTempPath(),"xa-signal-"+Guid.NewGuid());Directory.CreateDirectory(root);string me=WindowsIdentity.GetCurrent().User!.Value,signal=Path.Combine(root,"ready"),other=Path.Combine(root,"job.json");
+        void Protect(string file){File.WriteAllText(file,"");var acl=new FileSecurity();acl.SetAccessRuleProtection(true,false);
+            foreach(var (sid,rights) in new[]{("S-1-5-18",FileSystemRights.FullControl),("S-1-5-32-544",FileSystemRights.FullControl),("S-1-5-32-545",FileSystemRights.ReadAndExecute)})acl.AddAccessRule(new(new SecurityIdentifier(sid),rights,AccessControlType.Allow));
+            new FileInfo(file).SetAccessControl(acl);}
+        try {
+            Protect(signal);Protect(other);ProtectedUpdateRunner.AllowSignal(signal,me);
+            File.WriteAllText(signal,"ready");Assert.Equal("ready",File.ReadAllText(signal));
+            using var identity=WindowsIdentity.GetCurrent();
+            if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))Assert.Throws<UnauthorizedAccessException>(()=>File.WriteAllText(other,"changed"));
+        }finally{foreach(string file in new[]{signal,other}){var acl=new FileSecurity();acl.AddAccessRule(new(new SecurityIdentifier(me),FileSystemRights.FullControl,AccessControlType.Allow));new FileInfo(file).SetAccessControl(acl);}Directory.Delete(root,true);}
     }
     [Fact] public void P08_ChangedArchiveIsRejectedBeforeExtraction()
     {

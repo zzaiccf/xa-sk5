@@ -21,6 +21,14 @@ No restriction is imposed on modification or reverse engineering for debugging
 modifications to the LGPL-covered library. The original source is available at
 the pinned upstream link above.
 
+Wintun 0.14.1
+https://www.wintun.net/
+Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
+The unmodified, signed wintun.dll is distributed under the Prebuilt Binaries
+License; its text accompanies this package in licenses/Wintun-LICENSE.txt.
+It is used only through the functions of its public header. "WireGuard" and
+"Wintun" are not used to endorse this product.
+
 .NET 10, Windows Desktop Runtime, Microsoft.Extensions.*, System.Management,
 System.Security.Cryptography.ProtectedData, System.IO.Pipes.AccessControl
 Microsoft and .NET Foundation contributors — MIT license and respective notices.

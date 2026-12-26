@@ -146,6 +146,7 @@ internal static partial class Program
         public readonly TaskCompletionSource<VmwareDiscovered[]> Discovery = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource<VmwareAdapter[]> Adapters = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int DiscoverEntered, AdapterEntered, Saves, VmwareWrites, GlobalWrites;
+        public GlobalProxySettings? LastGlobal;
         public bool DiscoverOnWorker;
         public Snapshot State = new([], [], [], [], [], new(true, false, false, false, "0.1.20 預覽版", "synthetic", [])) {
             AutoProxy = new() { Kind = "Process", Pattern = "Login.exe", IncludeChildren = true }, SupportsProcessHandoffs = true,
@@ -163,7 +164,7 @@ internal static partial class Program
                 case "vmwareAdapters": Interlocked.Increment(ref AdapterEntered); return Reply.Success(await Adapters.Task.WaitAsync(ct));
                 case "snapshot": return Reply.Success(State);
                 case "setAutoProxy": State = State with { AutoProxy = Json.Read<AutoProxyRule>(command.Data) }; Saves++; return Reply.Success(true);
-                case "setGlobalProxy": GlobalWrites++; return Reply.Success(true);
+                case "setGlobalProxy": GlobalWrites++; LastGlobal = Json.Read<GlobalProxySettings>(command.Data); return Reply.Success(true);
                 case "setupVmware": VmwareWrites++; return Reply.Success(true);
                 default: return Reply.Success(true);
             }
@@ -211,6 +212,19 @@ internal static partial class Program
             SandboxPreparation.ValidateBatch(profiles); PreparedProfiles = profiles;
             fixture.State = fixture.State with { SandboxInstances = fixture.State.SandboxInstances.Where(p => !profiles.Any(next => next.Id == p.Id)).Concat(profiles).ToArray() };
             return Task.CompletedTask;
+        }
+        public readonly System.Collections.Concurrent.ConcurrentQueue<TargetProbeRequest> TargetProbes = new();
+        public Func<TargetProbeRequest, TargetProbeResult>? TargetAnswer;
+        public int MostProbes; private int probing;
+        public override async Task<TargetProbeResult> ProbeTarget(TargetProbeRequest request, CancellationToken ct) {
+            TargetProbes.Enqueue(request); int now = Interlocked.Increment(ref probing); MostProbes = Math.Max(MostProbes, now);
+            try { await Task.Delay(30, ct); return TargetAnswer!(request); } finally { Interlocked.Decrement(ref probing); }
+        }
+        public readonly System.Collections.Generic.Dictionary<Guid, SandboxGameUpdate> GameUpdates = [];
+        public readonly System.Collections.Generic.List<Guid> GameUpdated = [];
+        public override Task<SandboxGameUpdate> SandboxGameUpdate(SandboxInstanceProfile profile, CancellationToken ct) => Task.FromResult(GameUpdates.GetValueOrDefault(profile.Id) ?? new([], 0));
+        public override Task<SandboxGameUpdate> UpdateSandboxGame(SandboxInstanceProfile profile, IProgress<string>? progress, CancellationToken ct) {
+            GameUpdated.Add(profile.Id); GameUpdates.Remove(profile.Id, out var update); return Task.FromResult(update! with { Kept = ["gameclient.exe"] });
         }
         public void Disconnect() => Online = false;
         public FakeBackend(Fixture fixture) : base(Path.Combine(Output, "fixture-" + Guid.NewGuid().ToString("N")), fixture.Transport) {

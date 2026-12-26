@@ -2,6 +2,15 @@ using System.Text.Json;
 
 namespace WindowSocks.Core;
 
+// Kept: programs the instance still starts in its own, older version.
+public sealed record SandboxGameUpdate(string[] Files, long Bytes)
+{
+    public string[] Kept { get; init; } = [];
+    // Playing the original leaves newer logs, settings and pictures behind; those alone are no new version.
+    public bool NewVersion => Files.Any(f => Path.GetExtension(f).ToLowerInvariant() is not (".log" or ".txt" or ".tmp" or ".dmp" or ".bak" or ".old" or ".ini" or ".cfg" or ".config" or ".xml" or ".json" or ".png" or ".jpg" or ".jpeg" or ".bmp" or ""));
+    public string Size => Bytes >= 1L << 30 ? $"{Bytes / 1073741824d:0.0} GB" : $"{Math.Max(.1, Bytes / 1048576d):0.0} MB";
+}
+
 public static class SandboxPreparation
 {
     public static void CheckCapacity(SandboxInstanceProfile[] profiles, CancellationToken ct)
@@ -15,7 +24,7 @@ public static class SandboxPreparation
             if (SandboxInstances.Within(profile.WorkingDirectory, source) || SandboxInstances.Within(source, profile.WorkingDirectory)) throw new IOException("請選原始遊戲，不能選沙盒副本。");
             string drive = Path.GetPathRoot(profile.WorkingDirectory)!;
             required.TryAdd(drive, 2L * 1024 * 1024 * 1024);
-            foreach (string file in Directory.EnumerateFiles(source, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false })) {
+            foreach (string file in SourceFiles(source)) {
                 ct.ThrowIfCancellationRequested();
                 string destination = Path.Combine(profile.WorkingDirectory, Path.GetRelativePath(source, file));
                 var info = new FileInfo(file);
@@ -85,6 +94,63 @@ public static class SandboxPreparation
         File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(result, Json.Options)); File.Move(path + ".tmp", path, true);
         return result;
     }
+    private static IEnumerable<string> SourceFiles(string source) =>
+        Directory.EnumerateFiles(source, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false });
+    // A cancelled copy leaves the old file in place; the time is set last, so a file without it is copied again.
+    private static async Task CopyFile(FileInfo source, string destination, CancellationToken ct)
+    {
+        string temporary = destination + ".xa-copying";
+        await using (var input = new FileStream(source.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true))
+        await using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 131072, true))
+            await input.CopyToAsync(output, ct);
+        File.Move(temporary, destination, true); File.SetLastWriteTimeUtc(destination, source.LastWriteTimeUtc);
+    }
+    private static bool Prepared(SandboxInstanceProfile profile) =>
+        File.Exists(profile.SourceLauncherPath) && File.Exists(profile.LauncherPath) && File.Exists(Path.Combine(Path.GetDirectoryName(profile.WorkingDirectory)!, "prepared.json"));
+    // Files the original game has newer than the copy, or has and the copy lacks. An instance keeps what it writes itself
+    // in its Box folder, never in the copy, so replacing these files touches no settings or saved games of the instance.
+    public static SandboxGameUpdate GameUpdate(SandboxInstanceProfile profile, CancellationToken ct)
+    {
+        SandboxInstances.Validate(profile);
+        if (!Prepared(profile)) return new([], 0);
+        string source = Path.GetDirectoryName(Path.GetFullPath(profile.SourceLauncherPath))!; var files = new List<string>(); long bytes = 0;
+        foreach (string file in SourceFiles(source)) {
+            ct.ThrowIfCancellationRequested();
+            string relative = Path.GetRelativePath(source, file); var original = new FileInfo(file); var copy = new FileInfo(Path.Combine(profile.WorkingDirectory, relative));
+            if (copy.Exists && original.LastWriteTimeUtc <= copy.LastWriteTimeUtc) continue;
+            files.Add(relative); bytes += original.Length;
+        }
+        return new(files.ToArray(), bytes);
+    }
+    // Nothing is deleted. Cancelled halfway, the rest is still newer in the original and the next run continues there.
+    public static async Task<SandboxGameUpdate> UpdateGame(SandboxInstanceProfile profile, IProgress<string>? progress, CancellationToken ct, string? storageRoot = null)
+    {
+        var update = GameUpdate(profile, ct); if (update.Files.Length == 0) return update;
+        string source = Path.GetDirectoryName(Path.GetFullPath(profile.SourceLauncherPath))!;
+        if (SandboxInstances.Within(profile.WorkingDirectory, source) || SandboxInstances.Within(source, profile.WorkingDirectory)) throw new InvalidOperationException("副本不可位於來源目錄內。");
+        if (!SandboxInstances.Within(profile.WorkingDirectory, storageRoot ?? SandboxInstances.StorageRoot)) throw new InvalidOperationException("副本必須位於 xa sk5 專用沙盒目錄。");
+        if (new DirectoryInfo(source).Attributes.HasFlag(FileAttributes.ReparsePoint)) throw new InvalidOperationException("來源目錄不可使用重新解析點。");
+        AppReleasePackage.RejectLinks(profile.WorkingDirectory);
+        if (new DriveInfo(Path.GetPathRoot(profile.WorkingDirectory)!).AvailableFreeSpace < update.Bytes + 512L * 1024 * 1024)
+            throw new IOException($"磁碟空間不足，同步需要約 {Math.Ceiling(update.Bytes / 1073741824d + .5)} GB。");
+        long done = 0; int lastPercent = -1;
+        foreach (string relative in update.Files) {
+            ct.ThrowIfCancellationRequested(); var original = new FileInfo(Path.Combine(source, relative)); string destination = Path.Combine(profile.WorkingDirectory, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!); AppReleasePackage.RejectLinks(destination);
+            await CopyFile(original, destination, ct).ConfigureAwait(false);
+            done += original.Length; int percent = (int)(done * 100 / Math.Max(1, update.Bytes));
+            if (percent != lastPercent) { lastPercent = percent; progress?.Report($"{profile.Name} · 同步 {percent}% · {Path.GetFileName(relative)}"); }
+        }
+        return update with { Kept = KeptByInstance(profile, update.Files) };
+    }
+    // A program the instance has changed itself lies in its Box folder and goes on hiding the new one in the copy.
+    private static string[] KeptByInstance(SandboxInstanceProfile profile, string[] files)
+    {
+        string game = Path.GetFullPath(profile.WorkingDirectory), user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var layers = new List<string> { Path.Combine(profile.FileRoot, "drive", game[..1], game[3..]) };
+        if (SandboxInstances.Within(game, user)) layers.Add(Path.Combine(profile.FileRoot, "user", "current", Path.GetRelativePath(user, game)));
+        return files.Where(f => Path.GetExtension(f).ToLowerInvariant() is ".exe" or ".dll" && layers.Any(l => File.Exists(Path.Combine(l, f)))).ToArray();
+    }
     public static Task Prepare(string sourceLauncher, SandboxInstanceProfile profile, IProgress<string>? progress, CancellationToken ct) =>
         SandboxConfiguration.Run(() => PrepareCore(sourceLauncher, profile, progress, ct), ct);
     private static async Task PrepareCore(string sourceLauncher, SandboxInstanceProfile profile, IProgress<string>? progress, CancellationToken ct)
@@ -107,7 +173,7 @@ public static class SandboxPreparation
             await File.WriteAllTextAsync(manifest, JsonSerializer.Serialize(profile, Json.Options), ct);
             return;
         }
-        var files = Directory.EnumerateFiles(source, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false }).ToArray();
+        var files = SourceFiles(source).ToArray();
         long total = files.Sum(f => new FileInfo(f).Length), done = 0; int lastPercent = -1;
         if (new DriveInfo(Path.GetPathRoot(profile.WorkingDirectory)!).AvailableFreeSpace < total + 2L * 1024 * 1024 * 1024 && !Directory.Exists(profile.WorkingDirectory))
             throw new IOException("磁碟空間不足，請至少預留遊戲大小加 2 GB。");
@@ -116,13 +182,8 @@ public static class SandboxPreparation
             string destination = Path.Combine(profile.WorkingDirectory, Path.GetRelativePath(source, file));
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             AppReleasePackage.RejectLinks(destination);
-            if (!File.Exists(destination) || new FileInfo(destination).Length != info.Length || File.GetLastWriteTimeUtc(destination) != info.LastWriteTimeUtc) {
-                string temporary = destination + ".xa-copying";
-                await using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true))
-                await using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 131072, true))
-                    await input.CopyToAsync(output, ct);
-                File.Move(temporary, destination, true); File.SetLastWriteTimeUtc(destination, info.LastWriteTimeUtc);
-            }
+            if (!File.Exists(destination) || new FileInfo(destination).Length != info.Length || File.GetLastWriteTimeUtc(destination) != info.LastWriteTimeUtc)
+                await CopyFile(info, destination, ct);
             done += info.Length; int percent = (int)(done * 100 / Math.Max(1, total));
             if (percent != lastPercent) { lastPercent = percent; progress?.Report($"{profile.Name} · 複製 {percent}% · {Path.GetFileName(file)}"); }
         }

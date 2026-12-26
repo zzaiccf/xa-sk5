@@ -103,6 +103,7 @@ public sealed partial class Controller
         foreach (var (raw, e) in events) {
             // A relay that already failed is worth a look at the line now rather than at its next turn.
             if (raw.Stage is 20 or 21 or 24 or 25 or 27 && nativeIds.FirstOrDefault(n => n.Value == raw.Proxy).Key is var node && lineLooks.TryGetValue(node, out var look)) look.At = DateTimeOffset.MinValue;
+            if (raw.Created == 0) { NoteVpnEvent(raw, e); continue; }
             if (bindings is null) {
                 bindings = config.Bindings.ToArray();
                 foreach (var b in bindings) foreach (var p in b.Processes.Concat(b.Descendants).Concat(config.GameGroups.FirstOrDefault(g => g.Key == b.TargetKey)?.Members.Select(m => m.Identity) ?? [])) owners.TryAdd(p, b);
@@ -112,7 +113,7 @@ public sealed partial class Controller
             var process = owner.Pid != 0 ? owner : e.Process;
             bool running = LdPlayer.Identity(process.Pid) == process;
             owners.TryGetValue(process, out var binding);
-            NoteReach(raw, e, process, running, binding);
+            NoteReach(raw, e, running ? ProcessCatalog.ImagePath(process.Pid) : binding?.Path ?? "", binding);
             if (binding is not null) disconnects.Note(e, binding.TargetKey, binding.Name.Length > 0 ? binding.Name : Path.GetFileName(binding.Path), running);
             else if (config.GlobalProxy.Enabled && raw.Proxy == nativeIds.GetValueOrDefault(config.GlobalProxy.ProxyId)) {
                 // Everything on the computer uses this node: servers that end a finished connection are not news, lost lines are.
@@ -123,17 +124,16 @@ public sealed partial class Controller
         }
     }
     // "Proxying" only says that the line works. Whether it gets a program to its server shows here.
-    private void NoteReach(NativeEngine.FlowEvent raw, NetworkFlowEvent e, ProcessIdentity process, bool running, InstanceBinding? binding)
+    private void NoteReach(NativeEngine.FlowEvent raw, NetworkFlowEvent e, string path, InstanceBinding? binding)
     {
         if (raw.Stage is not (2 or 21) || raw.Protocol != 6 || raw.Proxy == 0 || e.DestinationPort == 53) return;
         var node = nativeIds.FirstOrDefault(n => n.Value == raw.Proxy).Key;
         if (node == Guid.Empty) return;
         if (raw.Stage == 2) { unreachable.Reached(node, e.DestinationAddress, e.DestinationPort); return; }
-        string path = running ? ProcessCatalog.ImagePath(process.Pid) : binding?.Path ?? "";
         if (!UnreachableTracker.Concerns(path, binding is not null)) return;
-        string program = Path.GetFileName(path);
-        if (unreachable.Failed(node, e.DestinationAddress, e.DestinationPort, program, e.At) && WorkingNode(node) is { } name)
-            Log($"「{program}」透過節點「{name}」連不到 {e.DestinationAddress}:{e.DestinationPort}，已連續失敗 {UnreachableTracker.Failures} 次。{UnreachableDestination.Advice}未改走直連。");
+        string program = Path.GetFileName(path), reason = LineReply.Reason(e.Error);
+        if (unreachable.Failed(node, e.DestinationAddress, e.DestinationPort, program, e.At, reason) && WorkingNode(node) is { } name)
+            Log($"「{program}」透過節點「{name}」連不到 {e.DestinationAddress}:{e.DestinationPort}，已連續失敗 {UnreachableTracker.Failures} 次：{reason}。{UnreachableDestination.Advice}未改走直連。");
     }
     // The name of a node that is in use and works itself; a line that is away is reported as such.
     private string? WorkingNode(Guid id) =>

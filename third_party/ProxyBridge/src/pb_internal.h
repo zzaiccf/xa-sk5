@@ -322,6 +322,9 @@ void flush_dns_resolver_cache(void);
 int socks5_read_connect_reply(SOCKET s, int *reply);
 int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, const PROXY_CONFIG *cfg);
 int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG *cfg);
+// WindowSocks: as above, and tells the proxy's own answer: the RFC 1928 REP code, or -1 when it gave none.
+int socks5_connect_domain_reply(SOCKET s, const char *hostname, UINT16 dest_port, const PROXY_CONFIG *cfg, int *reply);
+int socks5_connect_reply(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG *cfg, int *reply);
 int socks5_connect_v6(SOCKET s, const UINT8 dest_ip6[16], UINT16 dest_port, const PROXY_CONFIG *cfg);
 int socks5_udp_associate_with_config(SOCKET s, struct sockaddr_in *relay_addr, const PROXY_CONFIG *cfg);
 BOOL establish_udp_associate_for_config(PROXY_CONFIG *cfg);

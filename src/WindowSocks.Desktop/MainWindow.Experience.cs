@@ -102,8 +102,29 @@ public partial class MainWindow
         if (UnreachableText.Text != text) UnreachableText.Text = text;
         UnreachableBanner.ToolTip = brief && full.Length > 0 ? full : null;
         UnreachableBanner.Padding = brief ? new(14, 2, 6, 2) : new(14, 9, 14, 9); UnreachableBanner.Margin = new(0, 0, 0, brief ? 6 : 10);
-        HideUnreachable.Padding = brief ? new(8, 2, 8, 2) : new(10, 5, 10, 5); UnreachableText.VerticalAlignment = brief ? VerticalAlignment.Center : VerticalAlignment.Top;
+        CompareLines.Padding = HideUnreachable.Padding = brief ? new(8, 2, 8, 2) : new(10, 5, 10, 5); UnreachableText.VerticalAlignment = brief ? VerticalAlignment.Center : VerticalAlignment.Top;
         UnreachableBanner.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+    private DateTimeOffset comparedAt = DateTimeOffset.MinValue;
+    // Shows the comparison; a dialog in use, replaced by the UI checks.
+    private Func<LineComparisonWindow, bool?> showComparison = window => window.ShowDialog();
+    private async void CompareLinesClick(object sender, RoutedEventArgs e)
+    {
+        if (snapshot is null || !backend.Online) return;
+        var shown = snapshot.Unreachable.Where(u => !hiddenUnreachable.Contains(u.Key)).ToArray(); if (shown.Length == 0) return;
+        var wait = comparedAt + LineComparison.Cooldown - DateTimeOffset.UtcNow;
+        if (wait > TimeSpan.Zero && wait <= LineComparison.Cooldown) { StatusText.Text = $"剛比對過，請等 {Math.Ceiling(wait.TotalSeconds)} 秒再試，避免對方把連線當成攻擊。"; return; }
+        comparedAt = DateTimeOffset.UtcNow;
+        var window = new LineComparisonWindow(backend, snapshot, shown) { Owner = this };
+        if (showComparison(window) != true || window.SwitchTo is not { } line || snapshot is null) return;
+        string name = snapshot.Proxies.FirstOrDefault(p => p.Id == line) is { } chosen ? new LineAttempt(shown[0], chosen, false).LineName : "";
+        if (!confirmBulkAction($"全局代理換成「{name}」？\n\n使用全局代理的程式會中斷一次，出口 IP 也會改變；遊戲可能要重新登入。", "比對線路")) return;
+        await Run("正在套用全局代理…", async () => {
+            await Refresh(false, skipDiscovery: true);
+            if (snapshot is not { GlobalProxy.Enabled: true }) throw new InvalidOperationException("全局代理已停用，沒有變更節點。");
+            try { await backend.Act("setGlobalProxy", snapshot.GlobalProxy with { ProxyId = line }); }
+            finally { await Refresh(false, skipDiscovery: true); }
+        });
     }
     private void HideUnreachableClick(object sender, RoutedEventArgs e)
     {

@@ -394,7 +394,7 @@ public sealed partial class Controller
             try {
                 if(revision!=sandboxMembershipRevision)throw new InvalidOperationException("沙盒世代已變更，未停止核心。");
                 if(errors.Count>0){config.SandboxInstances=config.SandboxInstances.Select(p=>p with{Enabled=false}).ToList();store.Save(config);throw new InvalidOperationException("沙盒仍在執行，拒絕停止代理服務："+string.Join("；",errors));}
-                if(stopService){ReleaseBindingFirewall();ReleaseGlobalGuard();sandboxFirewall?.WithdrawPermit();SuspendVmwareNetwork();supplementalLifetime.Cancel();if(NativeEngine.Present)NativeEngine.Core_Stop();started=false;stopping=true;}
+                if(stopService){ReleaseBindingFirewall();ReleaseGlobalGuard();sandboxFirewall?.WithdrawPermit();SuspendVmwareNetwork();supplementalLifetime.Cancel();if(NativeEngine.Present)NativeEngine.Core_Stop();started=vpnEngine=vpnRouted=false;stopping=true;}
             } finally {sandboxStopping=false;try{PublishSnapshot();}finally{Gate.Release();}}
         } finally {
             if(sandboxStopping){await Gate.WaitAsync(CancellationToken.None);try{sandboxStopping=false;}finally{Gate.Release();}}

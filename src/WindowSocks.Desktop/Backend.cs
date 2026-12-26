@@ -46,6 +46,8 @@ public partial class Backend
         if (!reply.Ok) throw new InvalidOperationException(reply.Error);
         return Json.Read<T>(reply.Data);
     }
+    // Asks for one address through one line, nothing more; the service does it, so the line's own rules apply.
+    public virtual Task<TargetProbeResult> ProbeTarget(TargetProbeRequest request, CancellationToken ct) => Call<TargetProbeResult>(Command.Create("probeTarget", request), ct);
     public virtual async Task<Snapshot> Snapshot(TargetInstance[] targets)
     {
         try

@@ -38,6 +38,7 @@ public static class DirectDnsResolver
         var servers = new List<IPAddress>();
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces()) {
             if (adapter.OperationalStatus != OperationalStatus.Up || adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+            if (adapter.Description.StartsWith("xa sk5", StringComparison.Ordinal)) continue; // our own adapter asks through the node
             try { servers.AddRange(adapter.GetIPProperties().DnsAddresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork)); }
             catch (NetworkInformationException) { }
         }
@@ -59,7 +60,7 @@ public static class DirectDnsResolver
             ushort id = BinaryPrimitives.ReadUInt16BigEndian(RandomNumberGenerator.GetBytes(2));
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(perServer);
             try {
-                using var udp = new UdpClient(AddressFamily.InterNetwork); udp.Connect(server, 53);
+                using var udp = new UdpClient(AddressFamily.InterNetwork); OutsideNetwork.Bind(udp.Client, server); udp.Connect(server, 53);
                 await udp.SendAsync(BuildQuery(id, name), timeout.Token);
                 while (true) {
                     var reply = await udp.ReceiveAsync(timeout.Token);

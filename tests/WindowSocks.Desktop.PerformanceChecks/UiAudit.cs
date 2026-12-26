@@ -70,6 +70,11 @@ internal static partial class Program
         fixture.State = filled;
         await Open(new SandboxWindow(backend, fixture.State, games[0].SourceLauncherPath), "沙盒多開", () => Task.Delay(300));
         await Open(new SandboxWindow(backend, fixture.State with { SandboxInstances = [], SandboxStatuses = [] }), "沙盒多開-空", () => Task.Delay(300));
+        foreach (var g in games.Take(2)) backend.GameUpdates[g.Id] = new(["gameclient.exe", "data.pak"], 3L << 30);
+        await Open(new SandboxWindow(backend, fixture.State, games[0].SourceLauncherPath), "沙盒多開-原版較新", () => Task.Delay(500)); backend.GameUpdates.Clear();
+        backend.TargetAnswer = request => new("", "", request.ProxyId == nodes[3].Id, 25, false, 0, 4021, "", DateTimeOffset.UtcNow) { Reason = request.ProxyId == nodes[3].Id ? "" : "對方拒絕連線（線路回覆碼 05）" };
+        var compared = new LineComparisonWindow(backend, fixture.State with { GlobalProxy = new() { Enabled = true, ProxyId = nodes[12].Id } }, new[] { 80, 5001, 5502 }.Select(port => new UnreachableDestination(nodes[12].Id, nodes[12].Name, "gameclient.exe", "203.0.113.24", port, 3, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)).ToArray());
+        await Open(compared, "比對線路", async () => { await compared.Finished; Check(((Button)compared.FindName("SwitchLine")).IsVisible || ((TextBlock)compared.FindName("Verdict")).Text.Contains("就連得到"), "The comparison has no verdict."); });
         await Open(new SandboxStorageWindow(backend, games[0].Id), "沙盒儲存空間", () => Task.Delay(200));
         var emulators = Enumerable.Range(0, 8).Select(i => new TargetInstance(LdPlayer.Key(@"C:\LD\ldconsole.exe", i), "雷電 " + i, "LDPlayer", @"C:\LD\ldconsole.exe", i, false, [])).ToArray();
         await Open(new AutoProxyWindow(new() { Kind = "Process", Pattern = "Login.exe" }, @"C:\LD\ldconsole.exe", nodes.Length, nodes, probes, emulators, "", fixture.State.Bindings), "自動代理-程式");

@@ -46,7 +46,7 @@ internal static partial class Program
         }
         catch (Exception ex) {
             if (args.Any(a => a is "--set-startup" or "--start-service" or "--release-network")) { Console.Error.WriteLine(ex.Message); return ex is AggregateException ? 6 : 5; }
-            if (args.Contains("--verify-payload") || args.Contains("--setup-worker")) Console.Error.WriteLine(ex.Message); else MessageBox.Show(ex.Message, args.Contains("--uninstall") ? "xa sk5 解除安裝未完成" : "xa sk5 安裝未完成", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1;
+            if (args.Contains("--verify-payload") || args.Contains("--setup-worker")) Console.Error.WriteLine(ex.Message); else MessageBox.Show(ex.Message.Length > 0 ? ex.Message : ex.GetType().Name, args.Contains("--uninstall") ? "xa sk5 解除安裝未完成" : "xa sk5 安裝未完成", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1;
         }
     }
     private static void NotifyBootstrapReady()
@@ -63,7 +63,7 @@ internal static partial class Program
         string ownerFile = Path.Combine(DataDirectory, "owner.sid");
         if (File.Exists(ownerFile) && File.ReadAllText(ownerFile).Trim() != installOwnerSid) throw new IOException("請由安裝使用者變更開機設定。");
         // Lifts the block a dead service left behind (global proxy on). The next service start decides anew.
-        if (args.Length == 3 && args[0] == "--release-network" && args[1] == "--owner-sid") { using var firewall = new NativeSandboxFirewall(); firewall.ReleaseGlobal(); return; }
+        if (args.Length == 3 && args[0] == "--release-network" && args[1] == "--owner-sid") { using var firewall = new NativeSandboxFirewall(); firewall.ReleaseGlobal(); NativeEngine.VpnCleanup(); return; }
         var service = new WindowsStartupService();
         if (args.Length == 3 && args[0] == "--start-service" && args[1] == "--owner-sid") { service.Start(); return; }
         if (args.Length != 4 || args[0] != "--set-startup" || args[2] != "--owner-sid" || !bool.TryParse(args[1], out bool enabled)) throw new ArgumentException("開機設定參數無效。");
@@ -175,14 +175,16 @@ internal static partial class Program
             if (WinDivertDriver.Release(Path.Combine(InstallDirectory, "WinDivert64.sys")) == WinDivertDriver.Released) WinDivertDriver.WaitUntilStopped(TimeSpan.FromSeconds(10));
             report("正在移除網路保護規則與背景服務…");
             using (var firewall = new NativeSandboxFirewall()) { firewall.Clear(); firewall.ReleaseGlobal(); }
+            NativeEngine.VpnCleanup(); Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\xa sk5", false);
             Run("sc.exe", ["delete", "WindowSocks"], false);
             Run("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=WindowSocks relay"], false);
             foreach (string name in new[] { "xa sk5.lnk", "窗流 WindowSocks.lnk" }) {
                 string shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), name); if (File.Exists(shortcut)) File.Delete(shortcut);
             }
             report("正在刪除程式檔案…");
+            LoadWhatIsStillNeeded();
             removed = InstallationRemover.Remove(InstallDirectory, trash);
-            RemoveStagingCopies();
+            RemoveOwnFolders(trash, "setup-stage-", "update-stage-", "uninstall-");
             Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WindowSocks", false);
         });
         if (removed.Moved > 0) EmptyTrashAfterExit(trash);
@@ -190,6 +192,16 @@ internal static partial class Program
         if (removed.Left.Count == 0) { MessageBox.Show("xa sk5 已解除安裝。\n\n" + kept, "xa sk5", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
         MessageBox.Show($"xa sk5 已解除安裝，但有 {removed.Left.Count} 個項目正被其他程式使用，暫時無法刪除：\n" + string.Join("\n", removed.Left.Take(5)) + (removed.Left.Count > 5 ? "\n…" : "") +
             $"\n\n請關閉使用中的程式或重新開機後，手動刪除 {InstallDirectory}。\n" + kept, "xa sk5", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+    // This process runs from the folder it removes. A library that is first needed afterwards would be missing, and a
+    // finished removal would end in an error without a text.
+    private static void LoadWhatIsStillNeeded()
+    {
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var open = new Queue<Assembly>([Assembly.GetExecutingAssembly()]);
+        while (open.TryDequeue(out var assembly))
+            foreach (var name in assembly.GetReferencedAssemblies())
+                if (known.Add(name.FullName)) try { open.Enqueue(Assembly.Load(name)); } catch (Exception ex) when (ex is IOException or BadImageFormatException) { }
+        NativeLibrary.TryLoad(Path.Combine(AppContext.BaseDirectory, "mscorrc.dll"), out _); // the runtime's own messages
     }
     // Returns false when the user declines to close the interface.
     private static bool CloseInstalledDesktop()
@@ -213,15 +225,17 @@ internal static partial class Program
         finally { foreach (var process in all) process.Dispose(); }
     }
     // Installer and updater staging folders hold program copies and settings backups for rollback;
-    // without the program they are only used disk space. settings.dpapi itself stays.
-    private static void RemoveStagingCopies()
+    // without the program they are only used disk space. settings.dpapi itself stays. Up to 0.1.52 every uninstall
+    // also left its folder of files that were in use at the time.
+    private static void RemoveOwnFolders(string keep, params string[] prefixes)
     {
-        if (!Directory.Exists(DataDirectory)) return;
-        foreach (string stage in Directory.EnumerateDirectories(DataDirectory, "*-stage-*")) {
-            string name = Path.GetFileName(stage);
-            if (!name.StartsWith("setup-stage-", StringComparison.Ordinal) && !name.StartsWith("update-stage-", StringComparison.Ordinal)) continue;
-            if ((File.GetAttributes(stage) & FileAttributes.ReparsePoint) != 0) continue;
-            try { Directory.Delete(stage, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        string[] folders;
+        try { folders = Directory.GetDirectories(DataDirectory); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+        foreach (string folder in folders) {
+            string name = Path.GetFileName(folder);
+            if (!prefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal) && Guid.TryParseExact(name[prefix.Length..], "N", out _)) || folder.Equals(keep, StringComparison.OrdinalIgnoreCase)) continue;
+            // It may be removed at this moment by the command its uninstaller left running.
+            try { if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) == 0) Directory.Delete(folder, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
     // Files this process (and a non-elevated parent waiting for it) still maps can only be deleted

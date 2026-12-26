@@ -55,7 +55,7 @@ public sealed class GlobalGuardTests : IDisposable
         firewall.Guarded = true; engine.Starts = false;
         var service = Start(On);
         Assert.True(firewall.Guarded); Assert.Equal(0, firewall.Changes); // still no capture: nothing may leave directly
-        engine.Starts = true; typeof(Controller).GetMethod("EnsureEngine", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, []);
+        engine.Starts = true; typeof(Controller).GetMethod("EnsureEngine", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [null]);
         Assert.True(firewall.Guarded); Assert.Equal(1, firewall.Changes);
         service.Dispose(); Assert.False(firewall.Guarded);
     }

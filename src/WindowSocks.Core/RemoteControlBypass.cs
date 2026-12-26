@@ -6,21 +6,22 @@ namespace WindowSocks.Core;
 public static class RemoteControlBypass
 {
     public static IReadOnlyList<string> ExecutableNames { get; } = Array.AsReadOnly(new[] {
-        "AnyDesk.exe", "remoting_host.exe", "remote_assistance_host.exe", "DeskIn.exe", "DeskInService.exe", "RdViewer.exe", "RdServer.exe",
+        "AnyDesk.exe", "remoting_host.exe", "remote_assistance_host.exe", "DeskIn.exe", "DeskInService.exe", "RdViewer.exe", "RdServer.exe", "rdClient.exe", "rdService.exe", // the last two: RdViewer for companies
         "TeamViewer.exe", "TeamViewer_Service.exe", "TeamViewer_Desktop.exe", "TeamViewer_Host.exe", "TeamViewerQS.exe",
         "rustdesk.exe", "RDxaomao.exe", "RDxaomaoHost.exe", "RDxaomaoControl.exe", "HopToDesk.exe", "ToDesk.exe", "ToDesk_Service.exe", "ToDesk_Session.exe", "ToDesk_Lite.exe",
         "SunloginClient.exe", "SunloginClient_Desktop.exe", "SunloginRemote.exe", "SunloginClientLite.exe", "AweSun.exe",
         "mstsc.exe", "msrdc.exe", "RemoteDesktop.exe", "WindowsApp.exe", "parsecd.exe", "parsec.exe",
         "SRManager.exe", "SRServer.exe", "SRService.exe", "strwinclt.exe", "SplashtopSOS.exe",
         "winvnc.exe", "vncserver.exe", "vncviewer.exe", "tvnserver.exe", "tvnviewer.exe",
+        "ldremote.exe", "ldremoteservice.exe", "ldremoteevent.exe", // OSLink
         "ScreenConnect.ClientService.exe", "ScreenConnect.WindowsClient.exe", "UltraViewer_Desktop.exe", "UltraViewer_Service.exe"
     });
     // Service domains of those tools. Under the global proxy their DNS goes direct like their traffic, so a node
     // outage never stops a remote tool from resolving its servers and reconnecting.
     public static IReadOnlyList<string> DnsDomains { get; } = Array.AsReadOnly(new[] {
-        "xaomao.tw", "deskin.io", "todesk.com", "todesk.cn", "anydesk.com", "teamviewer.com", "teamviewer.cn",
+        "xaomao.tw", "deskin.io", "deskin.sg", "todesk.com", "todesk.cn", "anydesk.com", "teamviewer.com", "teamviewer.cn",
         "oray.com", "oray.net", "rustdesk.com", "hoptodesk.com", "parsec.app", "parsecgaming.com", "splashtop.com",
-        "ultraviewer.net", "screenconnect.com"
+        "ultraviewer.net", "screenconnect.com", "oswjql.com", "coolzcloud.com", "coolgcloud.com" // the last three: OSLink and its media servers
     });
     public static string[] NormalizeCustom(IEnumerable<string> paths)
     {
@@ -59,6 +60,9 @@ public static class RemoteControlBypass
                 .Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RDxaomaoHost"));
             foreach (string dir in installs) images.Add(Path.Combine(dir, "RuntimeBroker_rustdesk.exe"));
         }
+        // The agent that keeps this computer online in 小貓科技雲電腦: an outage of the node must not make it look switched off.
+        if (settings.BypassRemoteControl || settings.RdHostDirect)
+            images.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RmmAgent", "Rmm.Agent.exe"));
         return images;
     }
     public static string? PinnedAddressForPolicyChange(GlobalProxySettings previous, GlobalProxySettings next)

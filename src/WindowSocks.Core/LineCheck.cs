@@ -17,7 +17,8 @@ public static class LineCheck
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct); limit.CancelAfter(Timeout);
         try {
             using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-            await socket.ConnectAsync(await AddressAsync(node.Host, limit.Token), node.Port, limit.Token);
+            var address = await AddressAsync(node.Host, limit.Token); OutsideNetwork.Bind(socket, address);
+            await socket.ConnectAsync(address, node.Port, limit.Token);
             byte[] hello = [5, 1, node.Username.Length > 0 ? (byte)2 : (byte)0], answer = new byte[2];
             await socket.SendAsync(hello, limit.Token);
             for (int read = 0; read < answer.Length;) {
@@ -50,7 +51,7 @@ public static class LineCheck
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct); limit.CancelAfter(TimeSpan.FromSeconds(3));
         var waiting = publicAddresses.Select(async target => {
-            try { using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp); await socket.ConnectAsync(IPAddress.Parse(target.Address), target.Port, limit.Token); return true; }
+            try { using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp); OutsideNetwork.Bind(socket, target.Address); await socket.ConnectAsync(IPAddress.Parse(target.Address), target.Port, limit.Token); return true; }
             catch (Exception ex) when (ex is SocketException or OperationCanceledException) { return false; }
         }).ToList();
         while (waiting.Count > 0) {

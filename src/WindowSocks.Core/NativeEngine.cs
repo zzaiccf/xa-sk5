@@ -80,6 +80,46 @@ public static class NativeEngine
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] public static extern int Core_Start(string path);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void Core_Stop();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_ReplaceCapture();
+    // VPN mode: the adapter instead of the driver. wintun.dll is the official signed file next to this program.
+    public const string VpnLibrary = "wintun.dll";
+    private static readonly Lazy<bool> vpnSupport = new(() => {
+        if (!NativeLibrary.TryLoad(Path.Combine(AppContext.BaseDirectory, Dll), out var library)) return false;
+        try { return NativeLibrary.TryGetExport(library, "Core_VpnSupported", out _); } finally { NativeLibrary.Free(library); }
+    });
+    private static bool VpnCore => Present && vpnSupport.Value;
+    public static bool SupportsVpn => VpnCore && File.Exists(Path.Combine(AppContext.BaseDirectory, VpnLibrary));
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] public static extern int Core_VpnStart(string path);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_VpnRoute(int on, int lanDirect);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_VpnRunning();
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern uint Core_VpnInterfaceFor(uint destination);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void Core_VpnCleanup();
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] private static extern int Core_ProgramPath(uint pid, System.Text.StringBuilder buffer, int capacity);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] private static extern int Core_VpnMessages(System.Text.StringBuilder buffer, int capacity);
+    // 0 while Windows may choose the interface, uint.MaxValue while none leads there.
+    public static uint VpnInterfaceFor(System.Net.IPAddress destination) => VpnCore ? Core_VpnInterfaceFor(BitConverter.ToUInt32(destination.GetAddressBytes())) : 0;
+    // Routes a killed service left on a real interface; the adapter itself ends with the process.
+    public static void VpnCleanup() { if (VpnCore) Core_VpnCleanup(); }
+    // The image Windows names for a process number. The process is not opened.
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] private static extern int Core_DriverUsers(string library, [Out] uint[] pids, uint capacity);
+    // Other programs that have the packet driver open, as the driver lists them. Empty also when it cannot be told.
+    public static uint[] DriverUsers(string library)
+    {
+        if (!VpnCore || !File.Exists(library)) return [];
+        var pids = new uint[64]; int count = Core_DriverUsers(library, pids, (uint)pids.Length);
+        return count <= 0 ? [] : pids[..Math.Min(count, pids.Length)];
+    }
+    public static string ProgramPath(uint pid)
+    {
+        if (!VpnCore) return "";
+        var buffer = new System.Text.StringBuilder(2048); return Core_ProgramPath(pid, buffer, buffer.Capacity) != 0 ? buffer.ToString() : "";
+    }
+    // The last thing the adapter's library reported, for the log when it does not start.
+    public static string VpnMessage()
+    {
+        if (!VpnCore) return "";
+        var buffer = new System.Text.StringBuilder(8192); Core_VpnMessages(buffer, buffer.Capacity);
+        return buffer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault(m => m.StartsWith("error", StringComparison.Ordinal)) ?? "";
+    }
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int Core_IsRunning();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern uint Core_LiveFlows();
     // Older cores lack the export; they report no live flows.

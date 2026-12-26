@@ -79,6 +79,20 @@ public partial class Backend
         }, ct).ConfigureAwait(false);
         foreach (var profile in pair) await PrepareSandbox(profile, progress, ct).ConfigureAwait(false);
     }
+    public virtual Task<SandboxGameUpdate> SandboxGameUpdate(SandboxInstanceProfile profile, CancellationToken ct) => Task.Run(() => SandboxPreparation.GameUpdate(profile, ct), ct);
+    public virtual async Task<SandboxGameUpdate> UpdateSandboxGame(SandboxInstanceProfile profile, IProgress<string>? progress, CancellationToken ct)
+    {
+        if (!await sandboxPreparationGate.WaitAsync(0, ct).ConfigureAwait(false)) throw new InvalidOperationException("先前的準備或取消尚未完成，請稍後重試。");
+        try {
+            var state = await SandboxSnapshot(ct).ConfigureAwait(false);
+            if (state.SandboxInstances.FirstOrDefault(p => p.Id == profile.Id) is not { RemovalPending: false } saved) throw new InvalidOperationException("找不到這個實例，請重新整理。");
+            if (state.SandboxStatuses.Any(s => s.Id == saved.Id && s.Processes.Length > 0)) throw new InvalidOperationException("請先停止 " + saved.Name + " 再同步。");
+            return await Task.Run(async () => {
+                if (SandboxieRuntime.Installed) { using var runtime = new SandboxieRuntime(); if (runtime.Processes(saved.BoxName).Length > 0) throw new InvalidOperationException("請先停止 " + saved.Name + " 再同步。"); }
+                return await SandboxPreparation.UpdateGame(saved, progress, ct).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
+        } finally { sandboxPreparationGate.Release(); }
+    }
     public async Task<Snapshot> SandboxSnapshot(CancellationToken ct = default)
     {
         var state = await Call<Snapshot>(Command.Create("snapshot", new { }), ct).ConfigureAwait(false);

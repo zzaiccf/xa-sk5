@@ -13,17 +13,17 @@ public static class SocksClient
         ProxyImport.Validate(profile);
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
         { NoDelay = true, ReceiveTimeout = 5000, SendTimeout = 5000 };
-        try { await socket.ConnectAsync(profile.Host, profile.Port, ct); return socket; } catch { socket.Dispose(); throw; }
+        try { OutsideNetwork.Bind(socket, profile.Host); await socket.ConnectAsync(profile.Host, profile.Port, ct); return socket; } catch { socket.Dispose(); throw; }
     }
-    public static async Task<NetworkStream> ConnectAsync(ProxyProfile profile, string host, int port, CancellationToken ct)
+    public static async Task<NetworkStream> ConnectAsync(ProxyProfile profile, string host, int port, CancellationToken ct, Action? proxyOpened = null)
     {
-        var socket = await OpenProxyAsync(profile, ct);
+        var socket = await OpenProxyAsync(profile, ct); proxyOpened?.Invoke();
         try
         {
             using var registration = ct.Register(socket.Dispose);
             var code = await Task.Run(() => NativeEngine.Core_Connect((nuint)socket.Handle, host, checked((ushort)port), profile.Username, profile.Password), CancellationToken.None);
             ct.ThrowIfCancellationRequested();
-            if (code != 0) throw new IOException("SOCKS5 協商、驗證或目的端連線失敗。");
+            if (code != 0) throw new SocksConnectException(code);
             return new NetworkStream(socket, ownsSocket: true);
         }
         catch { socket.Dispose(); throw; }
@@ -38,7 +38,7 @@ public static class SocksClient
             ct.ThrowIfCancellationRequested();
             if (result.code != 0 || result.port == 0) throw new IOException("UDP ASSOCIATE 未成功。");
             var address = result.ip == 0 ? ((IPEndPoint)socket.RemoteEndPoint!).Address : new IPAddress(BitConverter.GetBytes(result.ip));
-            var udp = new UdpClient(AddressFamily.InterNetwork); udp.Connect(new IPEndPoint(address, result.port));
+            var udp = new UdpClient(AddressFamily.InterNetwork); OutsideNetwork.Bind(udp.Client, address); udp.Connect(new IPEndPoint(address, result.port));
             return new(socket, udp);
         }
         catch { socket.Dispose(); throw; }

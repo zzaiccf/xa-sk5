@@ -73,7 +73,7 @@ internal static partial class Program
             Run("sc.exe", ["start", "WindowSocks"]);
             report(95, "正在驗證背景服務連線與版本…");
             WaitForInstalledServiceAsync(report).GetAwaiter().GetResult();
-            transaction.Commit();
+            transaction.Commit(); RemoveOwnFolders("", "uninstall-");
             File.WriteAllText(Path.Combine(DataDirectory, "last-update.json"), JsonSerializer.Serialize(new { version = ProductVersion, success = true, backup = transaction.BackupDirectory, at = DateTimeOffset.Now }));
         }
         catch (Exception ex) {

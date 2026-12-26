@@ -85,6 +85,20 @@ internal static partial class Program
             ((Button)window.FindName("CancelWork")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await work;
             Check(((Button)window.FindName("StartAllButton")).IsEnabled, "Cancel did not restore controls.");
             Check(fixture.Saves == 0 && fixture.VmwareWrites == 0, "Opening/cancelling wrote unrelated rules.");
+            // The original game was updated: stopped copies follow on request, a running one is named and left alone.
+            var updateBar = (FrameworkElement)window.FindName("GameUpdateBar"); var updateButton = (Button)window.FindName("GameUpdateButton"); string UpdateText() => ((TextBlock)window.FindName("GameUpdateText")).Text; string Said() => ((TextBlock)window.FindName("ProgressText")).Text;
+            Task LookForUpdates() => (Task)typeof(SandboxWindow).GetMethod("InspectGameUpdates", Private)!.Invoke(window, [])!;
+            Check(updateBar.Visibility == Visibility.Collapsed, "Copies without a newer original are called old.");
+            var before = fixture.State.SandboxStatuses; fixture.State = fixture.State with { SandboxStatuses = [new(a.Id, "未啟動", "", []), new(b.Id, "代理執行中", "", [new ProcessIdentity(4243, 1)])] };
+            backend.GameUpdates[a.Id] = new(["gameclient.exe", "data.pak"], 128L << 20); backend.GameUpdates[b.Id] = new(["gameclient.exe"], 2L << 30); backend.GameUpdates[c.Id] = new(["launcherError.txt"], 10);
+            await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!; await LookForUpdates();
+            Check(updateBar.Visibility == Visibility.Visible && UpdateText().Contains("遊戲 A（2 個檔案，128.0 MB）") && UpdateText().Contains("遊戲 B（1 個檔案，2.0 GB）") && !UpdateText().Contains("遊戲 C") && UpdateText().Contains("要先停止 遊戲 B"), "The update hint is wrong: " + UpdateText());
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle); SaveImage(window, "sandbox-game-update.png");
+            updateButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await Until(() => Said().Contains("已同步"));
+            Check(backend.GameUpdated.SequenceEqual(new[] { a.Id }) && Said().Contains("遊戲 A：已同步 2 個檔案") && Said().Contains("自己的 gameclient.exe"), "The wrong copies were synced or a hidden old program was not named: " + Said());
+            await LookForUpdates(); Check(!UpdateText().Contains("遊戲 A") && UpdateText().Contains("遊戲 B") && !updateButton.IsEnabled, "A synced copy is still called old, or a running one can be synced: " + UpdateText());
+            fixture.State = fixture.State with { SandboxStatuses = before }; await (Task)typeof(SandboxWindow).GetMethod("RefreshState", Private)!.Invoke(window, [])!; Check(updateButton.IsEnabled, "A stopped copy cannot be synced.");
+            backend.GameUpdates.Clear(); await LookForUpdates(); Check(updateBar.Visibility == Visibility.Collapsed && fixture.Saves == 0, "The hint outlives its cause.");
             ((CheckBox)window.FindName("YongCompatibility")).IsChecked = false;
             await Task.Delay(300);
             Check(((CheckBox)window.FindName("YongCompatibility")).IsChecked == false, "Background detection overrode the user's choice.");

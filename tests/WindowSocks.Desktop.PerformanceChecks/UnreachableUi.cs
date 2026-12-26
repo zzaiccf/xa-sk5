@@ -58,6 +58,42 @@ internal static partial class Program
             Check(banner.Visibility == Visibility.Visible && text.Text.Contains("c.exe") && !text.Text.Contains("gameclient.exe"), "A new address is not shown on its own: " + text.Text);
             fixture.State = fixture.State with { Unreachable = [] }; await Refresh(); Check(banner.Visibility == Visibility.Collapsed && text.Text == "", "The warning outlives its cause.");
             fixture.State = fixture.State with { Unreachable = [game] }; await Refresh(); Check(banner.Visibility == Visibility.Visible, "An address that fails again stays hidden.");
+
+            // Comparing: every line is asked once, the difference is named, and nothing changes without the user's yes.
+            var other = new ProxyProfile { Name = "線路 2", Host = "192.0.2.2", Port = 21822, Username = "demo" }; var old = new ProxyProfile { Name = "過期", Host = "192.0.2.3", Port = 1, ExpiresOn = DateOnly.FromDateTime(DateTime.Now) };
+            main.Width = 1180; main.Height = 820; fixture.State = fixture.State with { Proxies = [node, other, old], Unreachable = [game, update], SupportsRemoteControlBypass = true, SupportsGlobalExpiryFallback = true }; await Refresh(); main.UpdateLayout();
+            var compare = (Button)main.FindName("CompareLines"); Check(compare.IsVisible && compare.ActualWidth > 50, "The banner offers no comparison.");
+            string question = ""; bool agree = false; var confirm = typeof(MainWindow).GetField("confirmBulkAction", Private)!; confirm.SetValue(main, new Func<string, string, bool>((message, _) => { question = message; return agree; }));
+            bool otherWorks = true; backend.TargetAnswer = request => new("", request.Address + ":" + request.Port, request.ProxyId == other.Id && otherWorks, 21, false, 0, 1021, "", t) { Reason = request.ProxyId == other.Id && otherWorks ? "" : "對方拒絕連線（線路回覆碼 05）" };
+            LineComparisonWindow? shown = null; bool takeSwitch = false;
+            typeof(MainWindow).GetField("showComparison", Private)!.SetValue(main, new Func<LineComparisonWindow, bool?>(window => {
+                shown = window; window.ShowInTaskbar = false; window.WindowStartupLocation = WindowStartupLocation.Manual; window.Left = window.Top = -5000;
+                window.Loaded += async (_, _) => {
+                    await Dispatcher.Yield(DispatcherPriority.Background); await window.Finished; window.UpdateLayout(); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    SaveBulkImage(window, Path.Combine(output, otherWorks ? "compare-other-line.png" : "compare-no-line.png"));
+                    if (takeSwitch) ((Button)window.FindName("SwitchLine")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); else window.Close();
+                };
+                return window.ShowDialog();
+            }));
+            async Task Compare() { typeof(MainWindow).GetField("comparedAt", Private)!.SetValue(main, DateTimeOffset.MinValue); compare.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); await Task.Delay(200); }
+            string Verdict() => ((TextBlock)shown!.FindName("Verdict")).Text;
+            await Compare(); var asked = backend.TargetProbes.ToArray();
+            Check(asked.Length == 4 && asked.All(r => r.ProxyId != old.Id && r.ObserveSeconds == 1 && r.LimitSeconds == LineComparison.LimitSeconds) && asked.Select(r => (r.ProxyId, r.Port)).Distinct().Count() == 4, "Not every usable line was asked exactly once: " + asked.Length);
+            Check(Verdict().Contains("換成「線路 2」就連得到") && ((Button)shown!.FindName("SwitchLine")).Visibility == Visibility.Visible, "The line that works is not offered: " + Verdict());
+            var results = ((DataGrid)shown!.FindName("Results")).Items.Cast<LineComparisonWindow.Row>().ToArray();
+            Check(results[0].Line.Contains("目前使用") && results[0].Result.Contains("對方拒絕連線") && results[1].Result.Contains("線路回報已連上") && results[1].Milliseconds == "21", "Wrong rows: " + string.Join("|", results.Select(r => r.ToString())));
+            Check(fixture.GlobalWrites == 0 && question == "", "Looking at the comparison changed the proxy.");
+            compare.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); Check(backend.TargetProbes.Count == 4 && ((TextBlock)main.FindName("StatusText")).Text.Contains("剛比對過"), "The addresses can be asked again and again without a pause.");
+            takeSwitch = true; await Compare(); Check(question.Contains("線路 2") && question.Contains("重新登入") && fixture.GlobalWrites == 0, "The line was changed without the user's consent: " + question);
+            agree = true; await Compare(); await Until(() => fixture.GlobalWrites == 1); Check(fixture.LastGlobal is { Enabled: true } applied && applied.ProxyId == other.Id, "The wrong line was applied.");
+            otherWorks = takeSwitch = false; await Compare(); Check(Verdict().Contains("2 條線路都連不上") && Verdict().Contains("分不出是哪一種") && ((Button)shown!.FindName("SwitchLine")).Visibility == Visibility.Collapsed, "A cause is claimed that cannot be known: " + Verdict());
+            // Many lines: a few at a time, and it says what was left out.
+            var many = Enumerable.Range(1, 12).Select(i => new ProxyProfile { Name = "線路 " + i, Host = "192.0.2." + i, Port = 21000 + i }).ToArray(); fixture.State = fixture.State with { Proxies = [node, .. many] }; await Refresh();
+            backend.MostProbes = 0; backend.TargetProbes.Clear(); await Compare(); Check(backend.TargetProbes.Count == 16 && backend.MostProbes <= LineComparison.AtOnce && ((TextBlock)shown!.FindName("Intro")).Text.Contains("另有 5 條沒有測"), $"Too many connections at once: {backend.TargetProbes.Count}, {backend.MostProbes}");
+            // One line that cannot be asked does not hide the others; closing the window ends the rest.
+            backend.TargetAnswer = request => request.ProxyId == node.Id ? throw new InvalidOperationException("合成：服務忙碌") : new("", "", true, 5, false, 0, 5, "", t); await Compare();
+            Check(((DataGrid)shown!.FindName("Results")).Items.Cast<LineComparisonWindow.Row>().First().Result.Contains("合成：服務忙碌") && Verdict().Contains("就連得到"), "One failed question ended the comparison: " + Verdict());
+            backend.Disconnect(); backend.TargetProbes.Clear(); await Compare(); Check(backend.TargetProbes.IsEmpty, "The comparison ran without the service.");
             Console.WriteLine("Unreachable address WPF verification passed: " + output);
         } finally { typeof(MainWindow).GetField("quitting", Private)!.SetValue(main, true); main.Close(); }
     }

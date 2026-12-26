@@ -16,7 +16,7 @@ public sealed class ReviewEngineTests
             File.WriteAllText(Path.Combine(root,"owner.sid"),WindowsIdentity.GetCurrent().User!.Value);
             using var controller=new Controller(root,sandboxRuntime:new Runtime(),engineLifecycle:engine,sandboxFirewall:firewall);
             engine.Calls.Clear();typeof(Controller).GetField("started",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(controller,true);
-            typeof(Controller).GetMethod("EnsureEngine",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(controller,null);
+            typeof(Controller).GetMethod("EnsureEngine",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(controller,[null]);
             Assert.Equal(new[]{"withdraw","replace","permit"},engine.Calls);
         } finally {Directory.Delete(root,true);}
     }
@@ -28,7 +28,7 @@ public sealed class ReviewEngineTests
             File.WriteAllText(Path.Combine(root,"owner.sid"),WindowsIdentity.GetCurrent().User!.Value);
             using var controller=new Controller(root,sandboxRuntime:new Runtime(),engineLifecycle:engine,sandboxFirewall:firewall);
             engine.Calls.Clear();typeof(Controller).GetField("started",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(controller,true);
-            Assert.Throws<TargetInvocationException>(()=>typeof(Controller).GetMethod("EnsureEngine",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(controller,null));
+            Assert.Throws<TargetInvocationException>(()=>typeof(Controller).GetMethod("EnsureEngine",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(controller,[null]));
             Assert.Equal(new[]{"withdraw","replace"},engine.Calls);
         } finally {Directory.Delete(root,true);}
     }
@@ -53,7 +53,7 @@ public sealed class ReviewEngineTests
             new ConfigStore(root).Save(new() { SandboxInstances = savedBox ? [SandboxInstances.Create("inactive", @"C:\Fixture\Launcher.exe", Guid.NewGuid())] : [] });
             using var controller = new Controller(root, sandboxRuntime: new Runtime(), engineLifecycle: engine);
             typeof(Controller).GetField("started", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(controller, true);
-            var error = Record.Exception(() => typeof(Controller).GetMethod("EnsureEngine", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(controller, null));
+            var error = Record.Exception(() => typeof(Controller).GetMethod("EnsureEngine", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(controller, [null]));
             Assert.Null(error);
             Assert.Equal(new[] { "replace" }, engine.Calls);
         } finally { Directory.Delete(root, true); }

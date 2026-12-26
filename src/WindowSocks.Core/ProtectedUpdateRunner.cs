@@ -60,10 +60,15 @@ public static class ProtectedUpdateRunner
         string helper=Path.Combine(work,"helper");CreateProtected(helper);UpdateHelperPackage.Stage(UpdatePaths.Installed,helper);
         string fileName=Path.Combine(work,"job.json");File.WriteAllText(fileName,JsonSerializer.Serialize(job,Json.Options));
         foreach(string name in new[]{"cancel","ready"}){
-            string signal=Path.Combine(work,name);File.WriteAllText(signal,"");
-            var acl=new FileInfo(signal).GetAccessControl();acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(ownerSid),FileSystemRights.WriteData|FileSystemRights.ReadData,AccessControlType.Allow));new FileInfo(signal).SetAccessControl(acl);
+            string signal=Path.Combine(work,name);File.WriteAllText(signal,"");AllowSignal(signal,ownerSid);
         }
         return new(fileName,AppReleasePackage.Hash(fileName));
+    }
+    // The update window runs without elevation and reports through these two files. Opening a file for writing asks for
+    // every write right; with WriteData alone Windows refuses it, and no update could start from a normal desktop.
+    internal static void AllowSignal(string signal,string ownerSid)
+    {
+        var acl=new FileInfo(signal).GetAccessControl();acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(ownerSid),FileSystemRights.Write|FileSystemRights.Read,AccessControlType.Allow));new FileInfo(signal).SetAccessControl(acl);
     }
     public static UpdateJob ReadTicket(UpdateRunnerTicket ticket,string executable)
     {

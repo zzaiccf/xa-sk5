@@ -21,7 +21,7 @@ public partial class SandboxWindow : Window
     private bool busy, refreshing;
     private bool ready, compatibilityChoiceMade, applyingSource;
     private CancellationTokenSource? sourceInspection;
-    private string completionText = "操作完成。";
+    private string completionText = "操作完成。", cancelledText = "";
     private readonly CancellationTokenSource lifetime = new();
     private CancellationTokenSource? operation;
     // Starts clicked while another instance is launching run next, in click order.
@@ -75,14 +75,14 @@ public partial class SandboxWindow : Window
         Loaded += async (_, _) => {
             // Returning users come here to start or stop instances; setup stays one scroll up.
             if (CurrentProfiles().Length > 0) InstancesCard.BringIntoView();
-            await CheckEnvironmentState(); await RefreshState(); await InspectSource();
+            await CheckEnvironmentState(); await RefreshState(); await InspectSource(); await InspectGameUpdates();
         };
         Closing += (_, e) => {
             string? lost = busy ? "還有工作在進行，關閉視窗會取消它；已完成的副本與已啟動的實例會保留。"
                 : NetworkChanges().Length is > 0 and var count ? $"有 {count} 個實例換了節點但還沒保存，關閉會放棄這些變更。" : null;
             if (lost is not null && MessageBox.Show(this, lost + "\n\n確定關閉？", "沙盒多開", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) e.Cancel = true;
         };
-        Closed += (_, _) => { lifetime.Cancel(); sourceInspection?.Cancel(); operation?.Cancel(); timer.Stop(); };
+        Closed += (_, _) => { lifetime.Cancel(); sourceInspection?.Cancel(); gameInspection?.Cancel(); operation?.Cancel(); timer.Stop(); };
     }
     private SandboxInstanceProfile[] CurrentProfiles() => state.SandboxInstances.Where(p => p.SourceLauncherPath.Equals(ProgramRuleInput.Normalize(SourcePath.Text), StringComparison.OrdinalIgnoreCase)).OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Id).ToArray();
     private LineOption[] Lines()
@@ -189,7 +189,7 @@ public partial class SandboxWindow : Window
         EmptyInstances.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         Instances.Visibility = rows.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         StartAllButton.IsEnabled = !busy && rows.Length > 0;
-        UpdateAssignmentButtons();
+        UpdateAssignmentButtons(); RenderGameUpdates();
     }
     private async Task RefreshState()
     {
@@ -212,22 +212,63 @@ public partial class SandboxWindow : Window
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) ShowStatus(ex.Message, true); }
         finally { refreshing = false; }
     }
+    // After the game's own updater has run in the original, the copies are still the old version and can be refused by the server.
+    private Dictionary<Guid, SandboxGameUpdate> gameUpdates = [];
+    private CancellationTokenSource? gameInspection;
+    private async Task InspectGameUpdates()
+    {
+        gameInspection?.Cancel(); using var check = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token); gameInspection = check;
+        try {
+            var found = new Dictionary<Guid, SandboxGameUpdate>();
+            foreach (var profile in CurrentProfiles()) {
+                // An original that cannot be read (moved, removed, in use) is nothing to act on here.
+                try { if (await backend.SandboxGameUpdate(profile, check.Token) is { NewVersion: true } update) found[profile.Id] = update; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+            }
+            if (check.IsCancellationRequested) return;
+            gameUpdates = found; RenderGameUpdates();
+        } catch (OperationCanceledException) { }
+        finally { if (ReferenceEquals(gameInspection, check)) gameInspection = null; }
+    }
+    private bool Stopped(Guid id) => !state.SandboxStatuses.Any(s => s.Id == id && s.Processes.Length > 0);
+    private void RenderGameUpdates()
+    {
+        var behind = CurrentProfiles().Where(p => gameUpdates.ContainsKey(p.Id)).ToArray(); var running = behind.Where(p => !Stopped(p.Id)).ToArray();
+        string text = behind.Length == 0 ? "" : "原版遊戲比副本新：" + string.Join("、", behind.Select(p => $"{p.Name}（{gameUpdates[p.Id].Files.Length} 個檔案，{gameUpdates[p.Id].Size}）")) +
+            "。副本版本太舊時，遊戲可能連不上或登不進去。" + (running.Length > 0 ? "要先停止 " + string.Join("、", running.Select(p => p.Name)) + " 才能同步。" : "");
+        if (GameUpdateText.Text != text) GameUpdateText.Text = text;
+        GameUpdateBar.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        GameUpdateButton.IsEnabled = !busy && behind.Length > running.Length;
+    }
+    private async void UpdateGameClick(object sender, RoutedEventArgs e) => await Work(async ct => {
+        var ready = CurrentProfiles().Where(p => gameUpdates.ContainsKey(p.Id) && Stopped(p.Id)).ToArray(); if (ready.Length == 0) return;
+        var progress = new Progress<string>(text => { if (!lifetime.IsCancellationRequested) ShowStatus(text); }); var done = new List<string>(); var kept = new List<string>();
+        cancelledText = "同步已取消，還沒完成的副本請先不要啟動；再按一次「同步到副本」會接著補完。"; ShowStatus("正在比對檔案…");
+        foreach (var profile in ready) {
+            SandboxGameUpdate update;
+            try { update = await backend.UpdateSandboxGame(profile, progress, ct); }
+            catch (IOException ex) { throw new IOException($"{profile.Name} 還沒同步完，請先不要啟動。請關閉原版遊戲後再按一次「同步到副本」。{ex.Message}", ex); }
+            gameUpdates.Remove(profile.Id); done.Add($"{profile.Name}：已同步 {update.Files.Length} 個檔案");
+            if (update.Kept.Length > 0) kept.Add($"{profile.Name} 在沙盒內有自己的 {string.Join("、", update.Kept.Take(3))}{(update.Kept.Length > 3 ? $" 等 {update.Kept.Length} 個檔案" : "")}，啟動時仍會用那個版本。");
+        }
+        completionText = string.Join("\n", done.Concat(kept));
+    });
     private async Task Work(Func<CancellationToken, Task> action)
     {
         if (busy) return; busy = true; operation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        completionText = "操作完成。"; sourceInspection?.Cancel();
+        completionText = "操作完成。"; cancelledText = "已取消未完成的工作；已完成的副本與先前啟動的實例保留。"; sourceInspection?.Cancel(); gameInspection?.Cancel();
         PrepareButton.IsEnabled = StartAllButton.IsEnabled = false; Render();
         InstallSandboxButton.IsEnabled = false;
         SourcePath.IsEnabled = LineAssignments.IsEnabled = SimulateAdmin.IsEnabled = YongCompatibility.IsEnabled = LaunchInterval.IsEnabled = false;
         UpdateAssignmentButtons();
         CancelWork.IsEnabled = true;
         try { await Dispatcher.Yield(DispatcherPriority.Background); await action(operation.Token); if (!lifetime.IsCancellationRequested) ShowStatus(completionText); }
-        catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) ShowStatus("已取消未完成的工作；已完成的副本與先前啟動的實例保留。"); }
+        catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) ShowStatus(cancelledText); }
         catch (Exception ex) { if (!lifetime.IsCancellationRequested) ShowStatus(ex.Message, true); }
         finally { operation.Dispose(); operation = null; busy = false; if (!lifetime.IsCancellationRequested) {
             PrepareButton.IsEnabled = true; CancelWork.IsEnabled = false;
             SourcePath.IsEnabled = LineAssignments.IsEnabled = SimulateAdmin.IsEnabled = YongCompatibility.IsEnabled = LaunchInterval.IsEnabled = true;
-            await RefreshState();
+            await RefreshState(); _ = InspectGameUpdates();
             await CheckEnvironmentState();
         } }
     }
@@ -315,7 +356,7 @@ public partial class SandboxWindow : Window
     }
     private void IntervalLostFocus(object sender, RoutedEventArgs e) => ReadInterval();
     private void IntervalKeyDown(object sender, System.Windows.Input.KeyEventArgs e) { if (e.Key == System.Windows.Input.Key.Enter) { ReadInterval(); e.Handled = true; } }
-    private async void RefreshClick(object sender, RoutedEventArgs e) => await RefreshState();
+    private async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshState(); if (!busy) await InspectGameUpdates(); }
     private async void ManageStorage(object sender, RoutedEventArgs e)
     {
         if (busy) return;
@@ -331,7 +372,7 @@ public partial class SandboxWindow : Window
         if (dialog.ShowDialog(this) == true) await ImportFile([dialog.FileName]);
     }
     private async Task ImportFile(string[] paths) { try { string path = await Task.Run(() => SandboxCompatibility.PreferLauncher(ProgramFileImport.Resolve(paths)), lifetime.Token); if (!lifetime.IsCancellationRequested) SourcePath.Text = path; } catch (Exception ex) { if (!lifetime.IsCancellationRequested) ShowStatus(ex.Message, true); } }
-    private async void SourceChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) { if (ready && !busy) { compatibilityChoiceMade = false; LoadAssignments(); Render(); await InspectSource(); } }
+    private async void SourceChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) { if (ready && !busy) { compatibilityChoiceMade = false; LoadAssignments(); Render(); await InspectSource(); await InspectGameUpdates(); } }
     private async Task InspectSource() {
         sourceInspection?.Cancel();
         using var check = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token); sourceInspection = check;

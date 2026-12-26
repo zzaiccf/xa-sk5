@@ -29,8 +29,13 @@ static std::vector<HANDLE> retiredPermitSessions;
 // The global guard (see guardSet): installed by this process, its lease, and what it was installed with.
 static bool guardInstalled=false,guardLanDirect=false;
 static HANDLE guardLease=nullptr;
+static UINT64 guardLeaseAdapter=0; // VPN mode: the lease covers this adapter only; 0 everything
 static std::vector<std::wstring> guardExempt;
-static std::vector<UINT16> relayPorts;
+// Listener ports of the relay. Windows goes on with the last packets of a connection for a while after its relay ended, so a
+// port stays listed until those connections are gone, and no longer: then Windows may give its number to another program.
+struct RelayPort{UINT16 port;ULONGLONG until;}; // until 0: in use
+static std::vector<RelayPort> relayPorts;
+static constexpr ULONGLONG relayLeftoverMs=240000;
 static const GUID* layers[]={&FWPM_LAYER_ALE_AUTH_CONNECT_V4,&FWPM_LAYER_ALE_AUTH_CONNECT_V6,&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
 struct Error{DWORD code;};
 static void check(DWORD result){if(result!=ERROR_SUCCESS)throw Error{result};}
@@ -100,7 +105,12 @@ static void ensureProvider(HANDLE handle){
     FWPM_SUBLAYER0 s{};s.subLayerKey=sublayer;s.flags=FWPM_SUBLAYER_FLAG_PERSISTENT;s.providerKey=&provider;s.weight=0x7000;s.displayData.name=p.displayData.name;
     error=FwpmSubLayerAdd0(handle,&s,nullptr);if(error!=FWP_E_ALREADY_EXISTS)check(error);
 }
-struct OwnedFilter{UINT64 id;bool persistent;FWP_ACTION_TYPE action;UINT32 conditions;};
+struct OwnedFilter{UINT64 id;bool persistent;FWP_ACTION_TYPE action;bool lease;std::vector<UINT16> localPorts;};
+static constexpr UINT64 leaseWeight=8; // only a lease of the global guard has it
+static std::vector<UINT16> localPorts(const FWPM_FILTER0& f){
+    std::vector<UINT16> ports;for(UINT32 i=0;f.filterCondition&&i<f.numFilterConditions;i++){const auto& c=f.filterCondition[i];if(IsEqualGUID(c.fieldKey,FWPM_CONDITION_IP_LOCAL_PORT)&&c.conditionValue.type==FWP_UINT16)ports.push_back(c.conditionValue.uint16);}
+    return ports;
+}
 static std::vector<OwnedFilter> owned(HANDLE handle,GUID& owner=provider,const GUID& place=sublayer,const std::vector<const GUID*>& where={layers,layers+4}){
     std::vector<OwnedFilter> result;
     for(auto layer:where){
@@ -109,7 +119,7 @@ static std::vector<OwnedFilter> owned(HANDLE handle,GUID& owner=provider,const G
     scope.flags=FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
     HANDLE enumeration=nullptr;check(FwpmFilterCreateEnumHandle0(handle,&scope,&enumeration));
     try {for(;;){FWPM_FILTER0** page=nullptr;UINT32 count=0;check(FwpmFilterEnum0(handle,enumeration,256,&page,&count));
-        try {for(UINT32 i=0;i<count;i++){auto f=page[i];if(f->providerKey&&IsEqualGUID(*f->providerKey,owner)&&IsEqualGUID(f->subLayerKey,place))result.push_back({f->filterId,(f->flags&FWPM_FILTER_FLAG_PERSISTENT)!=0,f->action.type,f->numFilterConditions});}}
+        try {for(UINT32 i=0;i<count;i++){auto f=page[i];if(f->providerKey&&IsEqualGUID(*f->providerKey,owner)&&IsEqualGUID(f->subLayerKey,place))result.push_back({f->filterId,(f->flags&FWPM_FILTER_FLAG_PERSISTENT)!=0,f->action.type,f->weight.type==FWP_UINT64&&f->weight.uint64&&*f->weight.uint64==leaseWeight,localPorts(*f)});}}
         catch(...){FwpmFreeMemory0((void**)&page);throw;}
         FwpmFreeMemory0((void**)&page);if(count<256)break;
     }}catch(...){FwpmFilterDestroyEnumHandle0(handle,enumeration);throw;}
@@ -137,13 +147,15 @@ static void add(HANDLE handle,const std::wstring& path,bool permit){
 // itself and the remote-control programs the user excluded. DNS is refused even to a local router, as it would tell
 // the outside which servers are used. The filters are not persistent: a restart of the computer always removes them.
 struct Conditions {
-    std::vector<FWPM_FILTER_CONDITION0> list;std::vector<FWP_V4_ADDR_AND_MASK> v4;std::vector<FWP_V6_ADDR_AND_MASK> v6;
+    std::vector<FWPM_FILTER_CONDITION0> list;std::vector<FWP_V4_ADDR_AND_MASK> v4;std::vector<FWP_V6_ADDR_AND_MASK> v6;UINT64 luid=0;
     Conditions(){v4.reserve(8);v6.reserve(8);} // conditions point into these
+    Conditions(const Conditions&)=delete;
     FWPM_FILTER_CONDITION0& next(const GUID& field,FWP_MATCH_TYPE match,FWP_DATA_TYPE type){list.push_back({});auto& c=list.back();c.fieldKey=field;c.matchType=match;c.conditionValue.type=type;return c;}
     Conditions& outside(){next(FWPM_CONDITION_FLAGS,FWP_MATCH_FLAGS_NONE_SET,FWP_UINT32).conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;return *this;}
     Conditions& protocol(UINT8 value){next(FWPM_CONDITION_IP_PROTOCOL,FWP_MATCH_EQUAL,FWP_UINT8).conditionValue.uint8=value;return *this;}
     Conditions& port(UINT16 value){next(FWPM_CONDITION_IP_REMOTE_PORT,FWP_MATCH_EQUAL,FWP_UINT16).conditionValue.uint16=value;return *this;}
     Conditions& localPort(UINT16 value){next(FWPM_CONDITION_IP_LOCAL_PORT,FWP_MATCH_EQUAL,FWP_UINT16).conditionValue.uint16=value;return *this;}
+    Conditions& throughAdapter(UINT64 value){luid=value;next(FWPM_CONDITION_IP_LOCAL_INTERFACE,FWP_MATCH_EQUAL,FWP_UINT64).conditionValue.uint64=&luid;return *this;}
     Conditions& app(Blob& value){next(FWPM_CONDITION_ALE_APP_ID,FWP_MATCH_EQUAL,FWP_BYTE_BLOB_TYPE).conditionValue.byteBlob=value.value;return *this;}
     Conditions& net4(UINT32 address,UINT32 mask){v4.push_back({address,mask});next(FWPM_CONDITION_IP_REMOTE_ADDRESS,FWP_MATCH_EQUAL,FWP_V4_ADDR_MASK).conditionValue.v4AddrMask=&v4.back();return *this;}
     Conditions& net6(UINT8 first,UINT8 second,UINT8 prefix){FWP_V6_ADDR_AND_MASK net{};net.addr[0]=first;net.addr[1]=second;net.prefixLength=prefix;v6.push_back(net);next(FWPM_CONDITION_IP_REMOTE_ADDRESS,FWP_MATCH_EQUAL,FWP_V6_ADDR_MASK).conditionValue.v6AddrMask=&v6.back();return *this;}
@@ -159,12 +171,17 @@ static void addGuard(HANDLE handle,const GUID& layer,FWP_ACTION_TYPE action,UINT
     filter.numFilterConditions=(UINT32)conditions.list.size();filter.filterCondition=conditions.list.empty()?nullptr:conditions.list.data();
     check(FwpmFilterAdd0(handle,&filter,nullptr,nullptr));
 }
+// With WinDivert the driver sees every packet, so all may pass. In VPN mode it is the adapter that leads to the node:
+// whatever a program sends through a real interface instead, also names asked there, stays blocked.
 static void leaseGuardLocked(){
-    if(!guardInstalled||guardLease)return;
+    const UINT64 adapter=vpn::running?vpn::adapterLuid.load():0;
+    if(!guardInstalled||(vpn::running&&!adapter)||(guardLease&&guardLeaseAdapter==adapter))return;
     Session session(true);Transaction transaction(session.handle);
-    for(auto layer:guardLayers){Conditions all;addGuard(session.handle,*layer,FWP_ACTION_PERMIT,8,all,L"xa sk5 global proxy running");}
+    if(adapter)for(auto layer:{&FWPM_LAYER_ALE_AUTH_CONNECT_V4,&FWPM_LAYER_OUTBOUND_TRANSPORT_V4}){Conditions tunnel;tunnel.throughAdapter(adapter);addGuard(session.handle,*layer,FWP_ACTION_PERMIT,leaseWeight,tunnel,L"xa sk5 global proxy running: VPN adapter");}
+    else for(auto layer:guardLayers){Conditions all;addGuard(session.handle,*layer,FWP_ACTION_PERMIT,leaseWeight,all,L"xa sk5 global proxy running");}
     transaction.commit();
-    guardLease=session.handle;session.handle=nullptr;
+    if(guardLease)retiredPermitSessions.push_back(guardLease);
+    guardLease=session.handle;session.handle=nullptr;guardLeaseAdapter=adapter;
 }
 static void allowLocked(bool identityAllowed=true){
     if(!active||captureFailed){revokeImagesLocked();throw Error{ERROR_INVALID_STATE};}
@@ -219,13 +236,17 @@ static void installGuardLocked(bool lanDirect,const std::vector<std::wstring>& e
             transaction.commit();}
         const bool before=guardInstalled;guardInstalled=true;
         try {
-            leaseGuardLocked();
+            // A new relay port is announced before the driver is open. Passing packets then would let them leave directly.
+            if(active&&!captureFailed)leaseGuardLocked();
             Session session;Transaction transaction(session.handle);
-            // The lease is the only filter without conditions; it stays.
-            for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))if(f.conditions)check(FwpmFilterDeleteById0(session.handle,f.id));
+            for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))if(!f.lease){
+                // A run that was killed left its relay ports in the filter that is replaced here.
+                if(!before)for(auto port:f.localPorts)if(relayPorts.size()<16&&std::none_of(relayPorts.begin(),relayPorts.end(),[&](const auto& r){return r.port==port;}))relayPorts.push_back({port,GetTickCount64()+relayLeftoverMs});
+                check(FwpmFilterDeleteById0(session.handle,f.id));
+            }
             // The relay answers programs under the address of the server they talk to. When it dies, Windows still sends
             // the last packets of those connections, which no program owns any more.
-            if(!relayPorts.empty()){Conditions relay;relay.outside().protocol(IPPROTO_TCP);for(auto port:relayPorts)relay.localPort(port);addGuard(session.handle,FWPM_LAYER_OUTBOUND_TRANSPORT_V4,FWP_ACTION_BLOCK,1,relay,L"xa sk5 global proxy not running: relay leftovers");}
+            if(!relayPorts.empty()){Conditions relay;relay.outside().protocol(IPPROTO_TCP);for(const auto& r:relayPorts)relay.localPort(r.port);addGuard(session.handle,FWPM_LAYER_OUTBOUND_TRANSPORT_V4,FWP_ACTION_BLOCK,1,relay,L"xa sk5 global proxy not running: relay leftovers");}
             for(bool v6:{false,true}){
                 const GUID& six=v6?FWPM_LAYER_ALE_AUTH_CONNECT_V6:FWPM_LAYER_ALE_AUTH_CONNECT_V4;
                 Conditions all;all.outside().protocol(IPPROTO_TCP).protocol(IPPROTO_UDP);addGuard(session.handle,six,FWP_ACTION_BLOCK,1,all,L"xa sk5 global proxy not running: no direct connection");
@@ -251,23 +272,33 @@ static DWORD guardSet(bool lanDirect,const wchar_t* exemptPaths) noexcept {
 // A new listener port of the relay; connections through earlier ones may still be open.
 [[maybe_unused]] static DWORD guardRelay(UINT16 port) noexcept {
     try {std::lock_guard lk(mutex);
-        if(std::find(relayPorts.begin(),relayPorts.end(),port)!=relayPorts.end())return 0;
+        auto known=std::find_if(relayPorts.begin(),relayPorts.end(),[&](const auto& r){return r.port==port;});if(known!=relayPorts.end()){known->until=0;return 0;}
         if(relayPorts.size()>=16)relayPorts.erase(relayPorts.begin());
-        relayPorts.push_back(port);
+        relayPorts.push_back({port,0});
         if(guardInstalled)installGuardLocked(guardLanDirect,guardExempt);
         return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
-// Capture is about to close while the guard is still wanted (it was not cleared first).
+// Capture is about to end while the guard is still wanted (it was not cleared first). To be called before the driver stops
+// taking packets: what Windows still lets through after that leaves directly.
 [[maybe_unused]] static DWORD guardWithdraw() noexcept {
-    try {std::lock_guard lk(mutex);if(guardLease){retiredPermitSessions.push_back(guardLease);guardLease=nullptr;}closeRetiredLocked();return 0;
+    try {std::lock_guard lk(mutex);for(auto& r:relayPorts)if(!r.until)r.until=GetTickCount64()+relayLeftoverMs;
+        if(guardLease){retiredPermitSessions.push_back(guardLease);guardLease=nullptr;}closeRetiredLocked();return 0;
+    }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
+}
+// Forgets the ports whose last connections have ended. Asked every second; `connected` only for a port of an earlier relay.
+[[maybe_unused]] static DWORD guardPrune(const std::function<bool(UINT16)>& connected) noexcept {
+    try {std::lock_guard lk(mutex);const ULONGLONG now=GetTickCount64();
+        if(!std::erase_if(relayPorts,[&](const auto& r){return r.until&&(now>=r.until||!connected(r.port));}))return 0;
+        if(guardInstalled)installGuardLocked(guardLanDirect,guardExempt);
+        return 0;
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 // The user's own decision (global proxy off, program closed, uninstall): the block goes first, then the lease.
 static DWORD guardClear() noexcept {
     try {std::lock_guard lk(mutex);
         {Session session;Transaction transaction(session.handle);
-            for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))if(f.conditions)check(FwpmFilterDeleteById0(session.handle,f.id));
+            for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))if(!f.lease)check(FwpmFilterDeleteById0(session.handle,f.id));
             transaction.commit();}
         guardInstalled=false;
         if(guardLease){retiredPermitSessions.push_back(guardLease);guardLease=nullptr;}
@@ -277,7 +308,7 @@ static DWORD guardClear() noexcept {
     }catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 static DWORD guardInspect(UINT32* rules,UINT32* leases) noexcept {
-    try {std::lock_guard lk(mutex);Session session;UINT32 r=0,l=0;for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))(f.conditions?r:l)++;if(rules)*rules=r;if(leases)*leases=l;return 0;}
+    try {std::lock_guard lk(mutex);Session session;UINT32 r=0,l=0;for(const auto& f:owned(session.handle,guardProvider,guardSublayer,guardLayers))(f.lease?l:r)++;if(rules)*rules=r;if(leases)*leases=l;return 0;}
     catch(const Error& e){return e.code;}catch(...){return ERROR_UNHANDLED_EXCEPTION;}
 }
 static DWORD inspect(UINT32* blocks,UINT32* permits) noexcept {

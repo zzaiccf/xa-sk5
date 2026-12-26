@@ -11,6 +11,7 @@
 - `pb_util.c`：`send_all` 對零進度／錯誤返回失敗，避免無限迴圈。
 - `pb_socks5.c`：兩處已限長至 255 位元組的帳密傳送長度顯式轉成 `int`，消除 x64 編譯警告。
 - `pb_socks5.c`：協議寫入改用 send_all；指定帳密時拒絕降級成無帳密模式，避免把未驗證帳密標記為成功；驗證 CONNECT 保留欄位。
+- `pb_socks5.c`、`pb_internal.h`：新增 `socks5_connect_reply`、`socks5_connect_domain_reply`，把 RFC 1928 回覆碼交給呼叫端；原函式改為呼叫它們，行為不變。
 - 上游日誌 callback 不啟用；應用程式記錄中文結果，不記錄帳密與完整匯入行。
 - `native/WindowSocksNative.cpp` 是新增的 C++ 路由、生命週期與 ABI 層，並非宣稱上游已提供以下功能。
 

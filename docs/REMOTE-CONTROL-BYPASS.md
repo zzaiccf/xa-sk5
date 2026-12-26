@@ -10,6 +10,7 @@
 - [Microsoft RDP 說明](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/remotepc/change-listening-port)：預設監聽埠為 3389，使用者可修改登錄中的 PortNumber。因此 RDP 服務端例外須讀取實際監聽埠，並確認 TermService 的程序身分。
 - [RustDesk 官方部署說明](https://rustdesk.com/docs/en/self-host/client-deployment/)：Windows 客戶端可作為背景服務執行。全局例外必須涵蓋遠端程式的服務程序，不能只掃描目前登入使用者的可見窗口。
 - 本機唯讀程序清單確認有 AnyDesk、Chrome remoting_host、DeskIn 與 RdViewer。沒有更動或重新啟動這些遠端程式。
+- 0.1.53 依實機補上：OSLink（`ldremote.exe`、`ldremoteservice.exe`、`ldremoteevent.exe`）、RdViewer 企業版（`rdClient.exe`、`rdService.exe`），以及 `Program Files\RmmAgent\Rmm.Agent.exe`（小貓科技雲電腦的在線狀態）。網域補上 `deskin.sg`、`oswjql.com`、`coolzcloud.com`、`coolgcloud.com`，這些名稱直接解析，停線時才能重新連上。
 
 實作採程序辨識，讓遠端程式的 TCP／UDP 直接沿用原網路，不依目的埠或雲端 IP 全面放行。內建常見遠端程序名稱；可在「其他遠端程式」加入改名版或未內建程式的完整本機 .exe 路徑。自訂例外針對該執行檔的全部連線，不辨識瀏覽器中的個別分頁。
 

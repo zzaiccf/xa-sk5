@@ -142,7 +142,7 @@ public sealed partial class Controller : IDisposable
         InitializeBrowserRoot();
         ApplyRules();
         gameObserver = new(config.AutoProxy, config.GameGroups, IsOwned);
-        if (EngineNeeded && NativeEngine.DriverPresent) {
+        if (EngineNeeded && EngineFilesPresent) {
             try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; }
         } else if (!EngineNeeded) engineError = EngineIdleText;
         LoadOutages();
@@ -380,11 +380,18 @@ public sealed partial class Controller : IDisposable
         if (item.Target.Processes.Length == 0 || !item.Target.Processes.All(members.Contains)) return item.Target;
         return item.Target with { Processes = previous.Processes, Running = members.Any(p => LdPlayer.Identity(p.Pid) == p && IsOwned(p.Pid)) };
     }
-    private void EnsureEngine()
+    // vpn: the engine the settings being applied will need; otherwise the one the current settings need.
+    private void EnsureEngine(bool? vpn = null)
     {
         if (stopping) throw new InvalidOperationException("代理服務正在結束。");
+        bool adapter = vpn ?? VpnWanted;
+        if (started && vpnEngine != adapter) LeaveEngine();
         if (started && engineLifecycle.Healthy) {engineFailureSince=null;return;}
         if (!engineLifecycle.Present) throw new InvalidOperationException("缺少 WindowSocksNative.dll，尚未啟用代理。");
+        if (adapter) {
+            try { StartVpnEngine(); return; }
+            catch (InvalidOperationException) when (vpn is null) { if (!GiveUpVpn()) throw; }
+        }
         if (!engineLifecycle.DriverPresent) throw new InvalidOperationException("缺少官方 WinDivert.dll／WinDivert64.sys，無法攔截流量。代理尚未啟用。");
         if (!engineLifecycle.Compatible) throw new InvalidOperationException("請一併更新至 0.1.31 原生核心，舊核心不支援目前的封鎖規則。");
         globalSession.Synchronize(null, DateTimeOffset.UtcNow);
@@ -402,7 +409,7 @@ public sealed partial class Controller : IDisposable
             throw new InvalidOperationException($"擷取恢復失敗（{engineLifecycle.Error}）；保留原擷取 handle，沒有切換為直連。");
         }
         sandboxFirewall?.WithdrawPermit();
-        if (!engineLifecycle.Start(Path.Combine(AppContext.BaseDirectory, "WinDivert.dll"))) { engineError = $"驅動啟動失敗，Windows 錯誤 {engineLifecycle.Error}。"; throw new InvalidOperationException(engineError); }
+        if (!engineLifecycle.Start(Path.Combine(AppContext.BaseDirectory, "WinDivert.dll"))) { engineError = $"驅動啟動失敗，Windows 錯誤 {engineLifecycle.Error}。" + (engineLifecycle.Error == 433 ? "另一個使用 WinDivert 的程式還開著，驅動正在等它結束；關閉它後會自動恢復。" : ""); throw new InvalidOperationException(engineError); }
         started = true;engineFailureSince=null; engineError = "核心執行中（實機相容性須驗收）";
         sandboxFirewall?.AllowWhileHealthy();
         SyncGlobalGuard(); // takes over a block left by a crashed run at once
@@ -427,9 +434,21 @@ public sealed partial class Controller : IDisposable
         if (engineLifecycle.Healthy) { engineError = $"停止閒置攔截失敗（{engineLifecycle.Error}），核心保持執行。"; return; }
         started = false; engineIdleSince = null; engineFailureSince = null; engineError = EngineIdleText;
         Log("沒有任何規則或實例需要代理，已停止攔截。");
-        try { if (engineLifecycle.ReleaseDriver() is { } released) Log(released); }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { Log("卸載 WinDivert 驅動未完成：" + ex.Message); }
+        ReleaseDriver(now);
     }
+    private bool driverKept;
+    private DateTimeOffset nextDriverCheck;
+    // Under Gate, with the capture closed. A driver that another program still uses is taken away once that program has ended.
+    private void ReleaseDriver(DateTimeOffset now)
+    {
+        nextDriverCheck = now.AddSeconds(30); bool before = driverKept; driverKept = false;
+        try {
+            if (engineLifecycle.ReleaseDriver() is not { } line) return;
+            driverKept = line.EndsWith(WinDivertDriver.StillUsed, StringComparison.Ordinal);
+            if (!before || !driverKept) Log(line);
+        } catch (Exception ex) when (ex is not OutOfMemoryException) { Log("卸載 WinDivert 驅動未完成：" + ex.Message); }
+    }
+    private void ReleaseKeptDriver(DateTimeOffset now) { if (driverKept && now >= nextDriverCheck && (!started || vpnEngine)) ReleaseDriver(now); }
     private DateOnly LocalToday => DateOnly.FromDateTime(handoffClock().LocalDateTime);
     private void ReconcileGlobalExpiry()
     {
@@ -472,7 +491,9 @@ public sealed partial class Controller : IDisposable
         RejectGlobalExitConflict(settings.ProxyId);
         // Availability is a read-only preflight. A missing driver must not start
         // network probes, and must not open capture before the exit is validated.
-        if(!engineLifecycle.Present||!engineLifecycle.DriverPresent||!engineLifecycle.Compatible)
+        bool adapter = VpnChosen(settings);
+        if (adapter && !engineLifecycle.VpnPresent) throw new InvalidOperationException("缺少 wintun.dll，或核心版本不支援 VPN 模式。請重新安裝 xa sk5。");
+        if(!engineLifecycle.Present||!adapter&&!engineLifecycle.DriverPresent||!engineLifecycle.Compatible)
             throw new InvalidOperationException("缺少相容的 WinDivert 代理元件，請先安裝／修復元件。");
         if ((settings.BypassRemoteControl || settings.RdHostDirect) && !NativeEngine.SupportsRemoteControlBypass) throw new InvalidOperationException("遠端控制直連需要相容的背景服務與原生核心，請先更新元件。");
         // Resolve before interception, then retain this numeric address across service restarts.
@@ -488,7 +509,9 @@ public sealed partial class Controller : IDisposable
         RecordProbe(profile, measured);
         RejectGlobalExitConflict(profile.Id);
         RequireUnexpiredGlobal(profile);
-        EnsureEngine();
+        string unavailable = vpnUnavailable; if (adapter) { vpnUnavailable = ""; vpnFailures = 0; }
+        try { EnsureEngine(adapter); }
+        catch when (config.GlobalProxy.Enabled) { vpnUnavailable = unavailable; try { EnsureEngine(); } catch (Exception ex) when (ex is not OutOfMemoryException) { engineError = ex.Message; } throw; } // keep what worked before
         var previous = config.GlobalProxy;
         config.GlobalProxy = settings with { ResolvedHost = resolved, ExpiryFallbackOn = null };
         try { ConfigureProxies(); ApplyRules(); store.Save(config); }
@@ -866,6 +889,7 @@ public sealed partial class Controller : IDisposable
     {
         routingPolicyRevision++;
         if (stopping) return;
+        SyncEngineMode();
         if (!NativeEngine.Present) { sessions.Synchronize([], DateTimeOffset.UtcNow); globalSession.Synchronize(null, DateTimeOffset.UtcNow); return; }
         // Build then atomically replace the quarantine set; releasing a binding must release its guard too.
         var guardPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -973,7 +997,7 @@ public sealed partial class Controller : IDisposable
             .Concat(config.Bindings.Where(b => b.Kind == "MuMu").Select(b => (b.TargetKey, (string?)b.EmulatorProcessPath)))
             .Concat(config.GameGroups.Where(g => config.Bindings.Any(b => b.TargetKey == g.Key)).SelectMany(g => new[] { (g.Key, (string?)g.LauncherPath), (g.Key, (string?)g.ClientPath) })));
         if(started&&engineLifecycle.Healthy)sandboxFirewall?.AllowWhileHealthy();
-        SyncGlobalGuard();
+        SyncGlobalGuard(); SyncVpnRoute();
         ApplyVmwareRules(); UpdateSessions();
     }
     private void RefreshBindingChildren()
@@ -1024,8 +1048,9 @@ public sealed partial class Controller : IDisposable
             if (gap) BeginRecoveryLocked("背景排程中斷後恢復（可能為休眠／睡眠）", now);
             // Capture recovery runs first and never waits behind discovery or network checks.
             if (!EngineNeeded) StopIdleEngine(now);
-            else if (NativeEngine.DriverPresent && (!started || NativeEngine.Core_IsRunning() == 0)) { engineIdleSince = null; try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; } }
+            else if (EngineFilesPresent && (!started || NativeEngine.Core_IsRunning() == 0)) { engineIdleSince = null; try { EnsureEngine(); } catch (Exception ex) { engineError = ex.Message; } }
             else engineIdleSince = null;
+            ReleaseKeptDriver(now);
             try {
                 SaveNetworkEvents();
                 await CompleteVmwareSetup(ct);
@@ -1293,7 +1318,7 @@ public sealed partial class Controller : IDisposable
         var visibleProbes = probes.Values.Where(p => !probeViews.ContainsKey(p.ProxyId)).Concat(probeViews.Values).ToArray();
         return new(config.Proxies.Select(p => p.Redacted()).ToArray(), config.Bindings.ToArray(), visibleTargets, visibleProbes, statuses,
             new(true, NativeEngine.DriverPresent, NativeEngine.Present, running, AppReleasePackage.CurrentVersion + " 預覽版", NativeEngine.DriverPresent ? engineError : "缺少 WinDivert 驅動，未啟用攔截。", logs.ToArray()))
-            { GlobalGuarded = GlobalGuarded, SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(), SupportsOutageLog = true, Outages = outageLog.ToArray(), ComputerOffline = outages.ComputerDown, Unreachable = unreachable.Current(handoffClock(), WorkingNode),
+            { GlobalGuarded = GlobalGuarded, SupportsVpnMode = engineLifecycle.VpnPresent, VpnActive = running && vpnEngine && vpnRouted, VpnBlocker = config.GlobalProxy is { Enabled: true, VpnMode: true } ? VpnBlocker() : "", SupportsBrowserInstances = NativeEngine.SupportsSandboxGuards, BrowserInstances = config.BrowserInstances.ToArray(), BrowserStatuses = BrowserStatuses(), SupportsGlobalExpiryFallback = true, SupportsSandboxRemoval = true, SupportsSandboxLocalNetwork = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxInstances = NativeEngine.SupportsSandboxGuards, SupportsSandboxSafety = NativeEngine.SupportsP0RoutingSafety, SupportsSandboxExperience = true, SandboxInstances = config.SandboxInstances.ToArray(), SandboxStatuses = SandboxStatuses(), SupportsBulkActions = true, SupportsProxyCapacities = true, SupportsIdleLaunchers = true, SupportsProcessHandoffs = NativeEngine.SupportsProcessHandoffs, SupportsVmware = NativeEngine.SupportsVmwareGateway, SupportsVmwareQuickSetup = true, SupportsVmwareLocalNetwork = NativeEngine.SupportsVmwareLocalNetwork, SupportsRuleManagement = true, Vmware = VmwareSnapshot(), SupportsProxyEditing = true, SupportsProxyExpiration = true, SupportsFixedEmulators = true, SupportsSequentialEmulators = true, SupportsRemoteControlBypass = NativeEngine.SupportsRemoteControlBypass, SupportsLowFrequencyProbes = true, SupportsTcpFirstProbes = true, AutoProxy = config.AutoProxy, AutoProxyStatus = autoStatus, GlobalProxy = config.GlobalProxy, GlobalProxyStatus = GlobalStatus(), GlobalProxyConnectedAt = globalSession.ConnectedAt, GlobalProxyRouting = config.GlobalProxy.Enabled && running && Healthy(config.GlobalProxy.ProxyId), FlowEvents = ReadNetworkEvents().TakeLast(64).ToArray(), SupportsOutageLog = true, Outages = outageLog.ToArray(), ComputerOffline = outages.ComputerDown, Unreachable = unreachable.Current(handoffClock(), WorkingNode),
               ProxyHealthStatuses = HealthStatuses(), NetworkRecoveryUntil = health.RecoveryUntil(healthClock()) + HealthToWall() };
     }
     // Health timestamps live on the monotonic clock; the window shows wall-clock times.
@@ -1314,7 +1339,7 @@ public sealed partial class Controller : IDisposable
         string name = config.Proxies.FirstOrDefault(p => p.Id == g.ProxyId)?.Name ?? "未知節點";
         string state = !started || NativeEngine.Core_IsRunning() == 0 ? "核心未啟用" : Healthy(g.ProxyId) ? "代理執行中" + RoutingNote(g.ProxyId) : NodeUnchecked(g.ProxyId) ? "正在檢測節點，外網保持封鎖" : "代理未通過檢測，外網保持封鎖";
         string remote = !g.BypassRemoteControl ? "" : NativeEngine.SupportsRemoteControlBypass ? "遠端控制直連 · 其餘" : "遠端直連待更新核心 · ";
-        return $"全局：{name} · {state} · IPv4 TCP／UDP · {(g.BypassLan ? "區網直連" : "區網也走代理")} · {remote}外網 IPv6 封鎖";
+        return $"全局：{name} · {state} · {(vpnEngine ? "VPN 模式 · " : "")}IPv4 TCP／UDP · {(g.BypassLan ? "區網直連" : "區網也走代理")} · {remote}外網 IPv6 封鎖";
     }
     private NetworkFlowEvent[] ReadNetworkEvents() => NativeEngine.FlowEvents().Select(ToNetworkEvent).ToArray();
     private NetworkFlowEvent ToNetworkEvent(NativeEngine.FlowEvent e) => new(e.Sequence, e.Flow,
@@ -1428,7 +1453,7 @@ public sealed partial class Controller : IDisposable
         sandboxFirewall?.Dispose();
         try { SuspendVmwareNetwork(); } catch (Exception ex) { Log("暫停 VMware 轉送未完成：" + ex.Message); }
         if (NativeEngine.Present && started && sandboxesStopped) {
-            NativeEngine.Core_Stop();
+            NativeEngine.Core_Stop(); vpnEngine = vpnRouted = false;
             // The driver stays loaded after its last handle closes; release it with the service.
             if (NativeEngine.Core_IsRunning() == 0)
                 try { if (engineLifecycle.ReleaseDriver() is { } released) Log(released); }

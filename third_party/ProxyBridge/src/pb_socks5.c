@@ -86,6 +86,13 @@ static void socks5_log_connect_failure(const char *kind, const char *dest, UINT1
 
 int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, const PROXY_CONFIG *cfg)
 {
+    int reply;
+    return socks5_connect_domain_reply(s, hostname, dest_port, cfg, &reply);
+}
+
+int socks5_connect_domain_reply(SOCKET s, const char *hostname, UINT16 dest_port, const PROXY_CONFIG *cfg, int *reply)
+{
+    *reply = -1;
     unsigned char buf[SOCKS5_BUFFER_SIZE];
     int len;
     BOOL use_auth = (cfg != NULL && cfg->username[0] != '\0');
@@ -130,10 +137,9 @@ int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, cons
 
     if (send_all(s, (char*)buf, req_len) != req_len) return -1;
 
-    int reply;
-    if (socks5_read_connect_reply(s, &reply) != 0)
+    if (socks5_read_connect_reply(s, reply) != 0)
     {
-        socks5_log_connect_failure("domain", hostname, dest_port, reply);
+        socks5_log_connect_failure("domain", hostname, dest_port, *reply);
         return -1;
     }
     return 0;
@@ -141,6 +147,13 @@ int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, cons
 
 int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG *cfg)
 {
+    int reply;
+    return socks5_connect_reply(s, dest_ip, dest_port, cfg, &reply);
+}
+
+int socks5_connect_reply(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG *cfg, int *reply)
+{
+    *reply = -1;
     unsigned char buf[SOCKS5_BUFFER_SIZE];
     int len;
     BOOL use_auth = (cfg != NULL && cfg->username[0] != '\0');
@@ -237,12 +250,11 @@ int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFI
         return -1;
     }
 
-    int reply;
-    if (socks5_read_connect_reply(s, &reply) != 0)
+    if (socks5_read_connect_reply(s, reply) != 0)
     {
         char ds[32];
         snprintf(ds, sizeof(ds), "%u.%u.%u.%u", (dest_ip >> 0) & 0xFF, (dest_ip >> 8) & 0xFF, (dest_ip >> 16) & 0xFF, (dest_ip >> 24) & 0xFF);
-        socks5_log_connect_failure("IPv4", ds, dest_port, reply);
+        socks5_log_connect_failure("IPv4", ds, dest_port, *reply);
         return -1;
     }
 

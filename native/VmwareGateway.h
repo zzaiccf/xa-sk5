@@ -81,7 +81,7 @@ API int Core_GatewayTranslationForTest(uint8_t* packet,uint32_t length,uint32_t 
 API int Core_StartGateway(uint32_t network,uint32_t mask,uint32_t host,uint32_t index) {
     std::lock_guard mainLifecycle(lifecycleMutex);
     std::lock_guard lk(gatewayLifecycle);
-    if(!active||!index||mask!=inet_addr("255.255.255.0")||(host&mask)!=network||host==network||host==(network|~mask))return 0;
+    if(!active||vpn::running||!index||mask!=inet_addr("255.255.255.0")||(host&mask)!=network||host==network||host==(network|~mask))return 0;
     if(gatewayActive){std::shared_lock state(stateMutex);return network==gatewayNetwork&&host==gatewayHost&&index==gatewayInterface?1:0;}
     char begin[INET_ADDRSTRLEN],end[INET_ADDRSTRLEN];IN_ADDR a{},b{};a.s_addr=network;b.s_addr=network|~mask;InetNtopA(AF_INET,&a,begin,sizeof(begin));InetNtopA(AF_INET,&b,end,sizeof(end));
     std::string filter="ip and ip.SrcAddr > "+std::string(begin)+" and ip.SrcAddr < "+end;
